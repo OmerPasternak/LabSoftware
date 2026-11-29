@@ -58,11 +58,15 @@ workflows, preserved source variants and independent launchers. See the
 
 ## TC motor
 
-Launch `src/hhg_control/tc_motor/run_TC_motor.bat` or `python -m hhg_control.tc_motor.gui` for the independent
-Newport LTA-HS/SMC100 interface. It starts disconnected in mock mode. Physical
-inspection and reviewed motion profiles, STOP/close behavior, calibration, and
-measurement-loop examples are described in [the motor guide](src/hhg_control/tc_motor/docs/motor_smc100.md).
-No physical motor validation has been performed; the camera interface is separate.
+Launch [run_TC_motor.vbs](src/hhg_control/tc_motor/run_TC_motor.vbs) for the
+independent Newport LTA-HS/SMC100 interface. It starts disconnected in Mock mode.
+
+- [Operator guide](src/hhg_control/tc_motor/docs/motor_smc100.md) covers lab setup,
+  serial checks, STOP and physical acceptance.
+- [Development handoff](src/hhg_control/tc_motor/docs/motor_development_handoff.md)
+  defines the parallel workstreams for the open COM21 fault.
+- [Serial evidence](src/hhg_control/tc_motor/docs/motor_serial_evidence.md) records
+  the reproduced corruption, exact reply bytes and diagnostic history.
 
 ## Validation
 

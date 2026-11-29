@@ -1,0 +1,132 @@
+# TC motor serial diagnostics and evidence
+
+Updated November 29, 2026. Start with the
+[development handoff](motor_development_handoff.md) for current work.
+
+## November 29 · Query-order comparison
+
+Source `TC_motor_visa_sequence_20261129T0818544235006Z.json`.
+`ASRL21::INSTR`, axis 1, 64-bit PowerShell, VISA Shared Components DLL
+`7.2.7619.0`. The three phases used fresh exclusive sessions, lock-after-open,
+synchronous LF reads, and one second between sends. Host configuration was
+57600 baud, 8N1, XON/XOFF and a 300 ms timeout. Each phase planned 20 sessions
+of ten queries. A failed query ended the phase. All three phases ran and the
+report recorded successful port release.
+
+| Phase | Valid replies before fault | Failed session | Query index | TS index | Raw failed `1TS` reply |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `position_first` | 5 | 1 | 6 | 5 | `B1 D5 05 82 82 82 9A 9A 6A 0A` |
+| `status_only` | 138 | 14 | 9 | 9 | `99 D5 05 82 82 82 9A 9A 6A 0A` |
+| `position_late` | 18 | 2 | 9 | 8 | `4C D5 05 82 82 82 9A 9A 6A 0A` |
+
+All three failed exchanges report write and read status `0x00000000`, five
+bytes written and ten received. A clean status reply was
+`31 54 53 30 30 30 30 33 33 0D 0A` (`1TS000033` plus CRLF). The status-only
+failure shows `TP` is unnecessary. The differing indexes disprove a fixed
+sixth-status or seventh-command trigger for these observations. Mode 3
+runs phases in a fixed order and stops them at the first fault, so the counts
+cannot estimate the comparative effect of the first command. Mode 4 alternates
+the arms and repeats each condition.
+
+## November 26 · Software-path comparisons
+
+| Report and path | Observation |
+| --- | --- |
+| `TC_motor_comprehensive_20261126T130728790011Z.json`, standard Python VISA and Direct serial | Corrupt `1TP` after 30 and 134 valid replies respectively. |
+| Same report, counted LabVIEW-reference VISA at 130 ms and 1 s pacing | Corrupt `1TS` after 101 and 5 valid replies respectively. |
+| `TC_motor_native_visa_20261126T1328517291186Z.json`, synchronous native LF | Status-only passed 20 queries. Mixed traffic failed after 128 valid replies with `99 D5 05 82 82 82 9A 9A 6A 0A`. |
+| `TC_motor_visa_software_20261126T1411346476088Z.json`, full native comparison | Status-only passed 20 queries. Mixed phases failed after 128 (LF lock-at-open), 146 (LF lock-after-open), 116 (counted CR/LF sync), and 46 (counted CR/LF async) valid replies. Port release succeeded. |
+
+All three lock-after-open phases in the full comparison failed at session
+command 7, the sixth `TS`. The November 29 report expands that observation
+with counterexamples. In native VISA, `0x3FFF009B` (`VI_SUCCESS_SYNC`)
+identifies an async API submission that completed synchronously. Use both
+submission and completion codes when interpreting scheduling.
+[NI viReadAsync reference](https://www.ni.com/docs/en-US/bundle/ni-visa-api-ref/page/ni-visa-api-ref/vireadasync.html)
+
+The malformed pattern appears in both native VISA and Windows Direct serial.
+This places the corruption upstream of Python text decoding in these
+observations. Some bytes match a shifted form of the expected frame, which is
+consistent with serial character-boundary problems. Location remains open
+across the shared Windows serial stack, adapter, cable/electrical path and
+controller transmit path. Keep the captured bytes verbatim.
+
+## Legacy LabVIEW and October evidence
+
+- The lab operator reported that the existing LabVIEW program worked. The two
+  COM21 sessions in `Capture.nitrace` contained 20 query replies in total.
+  Each session started with motion, and its 16 status replies reported
+  `000028` (MOVING). Valid stationary diagnostics reported `000033`
+  (READY from MOVING). Compare the traffic and controller states separately.
+- The trace showed matching `1TS\r\n` and `1TP\r\n` writes, 57600/8N1/XON/XOFF,
+  timeout 300 ms, and CR termination. LabVIEW checked bytes available about
+  99–103 ms after sending and read through CR, then read LF about 7–12 ms
+  later. Status sends were about 130 ms apart. No COM21 buffer resize or
+  flush was captured. The sessions opened with access mode 0 and timeout 0.
+  The diagnostic retains an exclusive lock during configuration and I/O.
+  The trace labels VISA reads and writes without identifying native sync
+  or async calls. [Historical call-by-call notes](https://github.com/OmerPasternak/LabSoftware/blob/424b1c8f588e0b922ccd1b9ff0234e7ae02ed815/src/hhg_control/tc_motor/docs/motor_smc100.md#what-the-labview-trace-showed)
+- `TC_motor_serial_check_20261026T140749759187Z.json` received two plausible
+  positions before a malformed third `TP` reply
+  (`4C 15 25 CA 72 CA CA CA CA CA 6A 0A`). It released the port. Related
+  physical log notes report `SMC_CC` firmware 3.1.2, `LTA-HS` and native
+  settings `SU=3.53932e-05`, `VA=5`, `AC=20`, `SL=0`, `SR=50`, `BA=0`,
+  `BH=0`. These are readbacks. Verify units, the installed pairing and
+  mounted limits separately.
+- The COM21 device was reported as ATEN USB to Serial Bridge,
+  `USB\VID_0557&PID_2008&REV_0300`, driver `3.8.15.5`. Record actual
+  adapter and driver details if a cross-check changes this setup.
+- The October `TC_motor_setup_report.json` was a Mock export with
+  `simulation: true`. Its COM and axis fields were GUI inputs. Its READY
+  status, movement permission and limits describe the emulator.
+
+The raw reports and trace were available as lab downloads and are outside Git.
+When exchanging copies, keep the original filename and identify the source
+commit when known. SHA-256 fingerprints for the two comparison reports
+reviewed here:
+
+| Report | SHA-256 |
+| --- | --- |
+| November 29 query order | `3C616A8886B6658E914FC34F4BA4AC83DC803B7F5FF17C9460410A7567E2624A` |
+| November 26 full native | `E2A94E68DE6D45AFE84ED737104FE58129C322817241AADC1C076864D19DC5B1` |
+
+## Diagnostic reference
+
+Run only with lab authorization, the stage stationary and other applications
+off the port. Use the [operator procedure](motor_smc100.md#check-the-serial-link-on-the-lab-pc)
+for mode selection. Native modes send only `1TS` and `1TP`. Reading `TS`
+clears the controller error buffer.
+
+| Entry point | Purpose |
+| --- | --- |
+| **Mode 3** or `wscript.exe .\check_serial_link.vbs 21 sequence` | Three phases of up to 20 sessions each. Sequences are `TP + 8×TS + TP`, `10×TS`, and `7×TS + TP + TS + TP`. |
+| **Mode 4** or `wscript.exe .\check_serial_link.vbs 21 paired` | Paired test that changes the first exchange only. See the [analysis procedure](motor_development_handoff.md#p0--analyze-the-paired-report). |
+| `wscript.exe .\check_serial_link.vbs 21 full` | Full native comparison across lock timing, LF versus counted CR/LF, and sync versus async APIs. Saves `TC_motor_visa_software_*.json`. |
+| [check_ni_max_comparison.vbs](../check_ni_max_comparison.vbs) | First runs 20 LF status queries, then mixed LF and counted CR/LF phases while the preceding phase passes. Saves `TC_motor_native_visa_*.json`. |
+
+Run the VBS commands from the motor folder. For the Python comprehensive probe
+from the repository root:
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+.\.venv\Scripts\python.exe -m hhg_control.tc_motor.check_serial_link --physical --port 21 --transport comprehensive
+```
+
+The report prefix is `TC_motor_comprehensive_`. The same module supports
+`visa`, `serial`, `compare` and `labview-reference`. Python's reference
+path waits 100 ms before its first read, uses a 130 ms default send gap,
+and validates the assembled CRLF frame. The production VISA and Direct serial
+paths use a 60 ms minimum query gap, shared strict framing, and a separate
+bounded receive budget. STOP writes bypass query pacing. A VISA attribute
+readback and pySerial's configured attributes describe the host settings;
+an electrical capture would provide independent on-wire evidence.
+
+## Implementation and validation history
+
+- [Driver survey](https://github.com/OmerPasternak/LabSoftware/blob/424b1c8f588e0b922ccd1b9ff0234e7ae02ed815/src/hhg_control/tc_motor/docs/motor_smc100.md#driver-survey-and-protocol-references)
+  records why the project kept an independent guarded driver and mock.
+- The Qt close regression in `3c6fde0` waits for the window to finish closing
+  after the worker exits. See the [historical Actions run](https://github.com/OmerPasternak/LabSoftware/actions/runs/45839217095).
+- [Original development handoff](https://github.com/OmerPasternak/LabSoftware/blob/424b1c8f588e0b922ccd1b9ff0234e7ae02ed815/src/hhg_control/tc_motor/docs/motor_development_handoff.md)
+  preserves dated validation counts and the earlier checkpoints. Check CI
+  afresh for the exact commit under review.
