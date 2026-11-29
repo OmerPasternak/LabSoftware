@@ -56,7 +56,7 @@ this camera schema. Do not silently mix the two layouts in one analysis path;
 introduce a new schema version and reader migration if the storage hierarchy
 changes.
 
-## GUI measurement pipeline (4F/4G conclusions)
+## GUI measurement pipeline and completion
 
 The measurement button calls `CameraScanManager.execute_scan`. This path uses
 uncompressed HDF5 and batches of four frames by default, preserving the existing
@@ -70,17 +70,18 @@ For a GUI measurement, a dedicated reader owns one SDK iterator across its
 files, including the final FIFO/error check and stop. It retrieves continuously into a bounded RAM queue;
 hashing, HDF5 writes and closed-file work do not run in that reader. The GUI's
 16 GiB RAM budget is shared between this queue and a one-batch HDF5 queue.
-The GUI has no RAM-buffer control; agents can change `APPLICATION_WRITER_QUEUE_GIB`
-in `src/hhg_control/gui/camera/camera_panel.py`. The separate 16 GiB memory reserve remains enforced for physical acquisition.
+The GUI sets the budget internally. Physical acquisition enforces a separate
+16 GiB memory reserve.
 A long run planning the full buffer therefore needs roughly 32 GiB free plus working
 arrays; a smaller acquisition plans only the memory needed for its frame count.
 Buffers allocate only as data arrives, and expanded buffers enforce the
 existing physical-memory reserve. FIFO/recorder errors, frame-ID gaps, exhausted
 RAM and physical queue overflow fail explicitly and retain partial files.
 
-One frame is copied for the existing step-completion preview. Pixels are never
-display-scaled or binned for storage. Exposure, ROI, shutter and trigger remain
-the selected, verified settings. The current GUI labels metadata setpoints;
+Main copies one frame for the step-completion preview. See the
+[agent handoff](camera_agent_handoff.md) for branch-specific measurement-preview behavior.
+Storage preserves the original pixel values and records verified exposure, ROI,
+shutter and trigger settings. The current GUI labels metadata setpoints;
 it explicitly selects `execute_scan(continuous=True)`, so camera reads can
 advance ahead of the next file's metadata callback. Default API calls keep
 `continuous=False`: a new reader starts after each step-start callback, preserving
@@ -120,8 +121,9 @@ Existing step-completed GUI signals mean the file has closed. The existing
 scan-finished signal is emitted only after every completed step passes sync
 and verification. Errors use the existing GUI error path. STOP stops retrieval
 and retains a partial step, then completes checks for already closed steps.
-Frames already buffered ahead of the stopped file are counted as unsaved in
-reader diagnostics; they are never relabelled as a completed measurement step.
+Reader diagnostics count frames buffered beyond the stopped file as unsaved.
+The [recovery path](acquisition_recovery.md) preserves returned payloads where
+storage permits. Read-ahead tails stay explicitly unassigned.
 
 Successful completion also logs `Durable FPS: <value>`: total synced frames in
 the current scan segment divided by first-file acquisition preparation through

@@ -38,3 +38,31 @@ print(record)
 
 Frame indices start at zero. Scan parameter units are currently embedded in
 the parameter name; check that name before comparing setpoints across files.
+
+## Host timing and MATLAB
+
+For frame numbering and host read intervals, inspect a completed file:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.inspect_scan_timing data/example.h5
+```
+
+Host read intervals describe delivery through the SDK. For camera exposure
+cadence and electrical trigger acceptance, see [4H](external_trigger_validation.md).
+
+In MATLAB, run [analyze_camera_axis_g2.m](../scripts/analyze_camera_axis_g2.m).
+Set `inputFolder` to a folder of completed HDF5 files from one scan step.
+An unset or stale folder falls back to the repository's `data` folder.
+Check the resulting `filesAnalyzed` before interpreting the outputs. Use
+`yRange = [first last]` for a band in local ROI pixels and `binWidth` to set
+the number of x pixels per matrix bin. The default `binWidth = 1` uses
+one pixel per bin.
+
+The script reads in batches and leaves `g2Pixel(x,y)`, `g2X` and
+`pearsonMatrix(x1,x2)` in the workspace. `g2Pixel` is the per-pixel second
+intensity moment divided by the squared mean. The x statistics use
+intensities summed over y in each frame. `g2X` uses the same moment ratio
+for each x trace, and Pearson compares pairs of traces. These are zero-lag
+ADU intensity statistics. See the [HDF5 schema](hdf5_camera_schema.md)
+for dimension ordering and [spectral analysis](spectral_covariance_and_harmonic_ranges.md)
+for additional derived methods.

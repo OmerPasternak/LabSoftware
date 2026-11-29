@@ -15,22 +15,23 @@ See [external-trigger rate and scope timing](external_trigger_validation.md).
 4F/4G Auto Sequence benchmarks and the legacy section 8 count check alone do not
 measure electrical trigger-to-exposure delay.
 
-Use this at the first physical-camera session. Recheck the code and rerun the
-offline tests after further edits. The evidence below is from 2026-09-24 and
-is not a hardware acceptance result. The notebook now defaults to a centered
-2560 × 128 ROI; the older 1740 × 128 results below are historical comparisons.
+Use this plan for a reviewed physical-camera session. Recheck the installed
+revision, current settings, and short-test results before a sustained run.
+The [camera handoff](camera_agent_handoff.md#historical-evidence) records
+later physical measurements and outstanding issues. The notebook defaults to
+a centered 2560 × 128 ROI.
 
-## Current evidence
+## Historical baseline
 
 - Camera target: pco.edge 5.5 USB 3.0, Global Shutter. The manufacturer lists
   455 fps at **2560 × 128** with a centered ROI; this is a reference, not an
   exact specification for our 1740 × 128 ROI. See the
   [manufacturer datasheet](https://www.excelitas.com/assets/product/document/pcoedge-55-usb-datasheet.pdf?file=26806.pdf).
-- A GUI run at 1740 × 128, 1 ms exposure, 2 × 1,000 frames took 6.47 s, but
-  its HDF5 files identify the source as `pco.edge 5.5 USB (EMULATOR)` with
+- A September 2026 GUI run at 1740 × 128, 1 ms exposure and 2 × 1,000 frames
+  took 6.47 s. Its HDF5 files identify the source as `pco.edge 5.5 USB (EMULATOR)` with
   simulated timestamps. Its 309 fps overall rate says nothing about physical
   camera throughput. The emulator also synthesizes noisy images on the CPU.
-- On the current test PC, prepared frames paced at 455 fps through the
+- On the September test PC, prepared frames paced at 455 fps through the
   production HDF5 writer completed in 4.62 s for 2,000 frames (433 fps
   including startup/close). IDs and image markers were intact. The report is
   `data/test_data/paced_pipeline_20260923T215529_483238Z.json`. The replay
@@ -38,7 +39,7 @@ is not a hardware acceptance result. The notebook now defaults to a centered
   a physical FIFO can absorb every stall. Windows caching may affect results.
 - Completed scan steps are uncompressed HDF5 (`uint16`, `[frame, y, x]`) with
   frame metadata. A physical scan fails on FIFO overflow, frame-number gaps,
-  or a full writer queue, retaining an incomplete `.h5.partial` file.
+  or a full writer queue. Keep partial and [recovery artifacts](acquisition_recovery.md).
 - The **External trigger** checkbox beside exposure selects the PCO SDK's
   *External Exposure Start* mode: one fixed-duration exposure is requested per
   accepted trigger pulse. The exposure field still sets that duration. The
@@ -61,7 +62,7 @@ is not a hardware acceptance result. The notebook now defaults to a centered
 ## Before the lab session
 
 1. Recheck branch/status and run `./.venv/Scripts/python.exe -m pytest -q`
-   after tomorrow's code work. Keep unrelated changes out of the validation.
+   on the exact revision intended for lab use.
 2. Use the intended acquisition drive; confirm free space for the full run.
    Repeat the paced writer benchmark on the **final PC and drive** if either
    differs from this test PC.
@@ -95,10 +96,10 @@ is not a hardware acceptance result. The notebook now defaults to a centered
    .\.venv\Scripts\python.exe -m scripts.inspect_scan_timing data\<scan_step>.h5
    ```
 
-   Check `complete`, requested/written counts, consecutive recorder frame IDs,
-   timestamp source, host-read median/p99 intervals, FIFO/queue errors, and
-   any `.h5.partial` file. Host-read intervals are software observations, not
-   sensor exposure or laser timestamps. Use camera or trigger timestamps/counts
+   Check `complete`, verification sidecars, requested/written counts,
+   consecutive recorder frame IDs, timestamp source, host-read median/p99
+   intervals, FIFO/queue errors and any partial or recovery artifact. Host-read
+   intervals describe SDK delivery. Use camera or trigger timestamps and counts
    to test pulse synchronization.
 4. Separate camera acquisition rate from total GUI scan duration, which also
    includes file close, display updates, and scan-step overhead. If physical
@@ -120,18 +121,19 @@ same-settings camera baseline. For one frame per laser shot, additionally
 require verified trigger timing and one-to-one shot/frame accounting. Do not
 use emulator scan duration or the 455 fps paced replay alone as acceptance.
 
-The current sequencer records scan setpoints as metadata; it does not command
-a physical delay stage. Validate any stage integration separately.
+Main's ordinary camera measurement records metadata-only setpoints. Review
+the [actuator workflow notes](camera_agent_handoff.md#behavior-references) before
+validating a separate stage integration.
 
-## Approved software safeguards
+## Software safeguards
 
-The GUI owns camera configuration; the vendor SDK default reset on connection is intentional.
-Enter the physical camera serial from its label once. After a verified connection,
-the GUI remembers it in `data/camera_selection.json` and uses it in later sessions;
-an unavailable saved camera produces an error rather than selecting another device.
-Shutter changes reboot
-that same camera and restore verified ROI, exposure and triggering. Physical commands
-run in workers under the sequencer lock. Failed cleanup is reported as an unknown state.
+The main GUI uses the configured pco.edge 5.5 USB serial **61008541**.
+Confirm the label and readback before recording. The vendor SDK resets settings
+on connection. Rolling Shutter ↔ Global Shutter transitions reboot and restore
+the supported settings on that same camera. See the
+[readout switching guide](camera_readout_switching.md) for the restoration
+contract and timing logs. A failed cleanup is reported as an unknown state.
+
 Configuration blocks conflicting button clicks and mouse/keyboard edits until completion,
 while retaining the image, live labels and control appearance. STOP remains available.
 The camera reader briefly pauses where required; Qt painting and STOP remain responsive.

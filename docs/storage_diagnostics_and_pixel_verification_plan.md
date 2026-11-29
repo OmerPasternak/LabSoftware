@@ -12,6 +12,33 @@ PCO native-file reader described below remain planned work.
 The synthetic 4D control already compares every saved pixel against its known
 source and checks metadata IDs; it is not a physical camera acceptance test.
 
+## Offline storage and paced replay
+
+Run from the repository root with the checkout's virtual environment. Use an
+approved scratch folder on the target drive for performance comparisons.
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.stress_camera_storage --output-dir data/test_data --frames 20 --width 64 --height 32
+.\.venv\Scripts\python.exe -m scripts.benchmark_capture_pipeline --output-dir data/test_data --frames 20 --width 2560 --height 128 --fps 455
+```
+
+Both commands retain labelled benchmark files and JSON reports. The first
+compares discard, the application writer, compressed/uncompressed HDF5 and
+single-file/per-frame raw output. Its default noise pattern stresses compression.
+Remove the width and height overrides to use the full sensor size.
+One full-resolution frame is about 11.06 MB raw, so a 1,000-frame case writes
+about 11.06 GB before overhead. Check output budgets before increasing counts.
+
+The paced benchmark feeds synthetic frames through
+`CameraScanManager.acquire_and_save_step`. It verifies frame IDs and one pixel
+marker per saved frame. `pipeline_fps` ends after HDF5 close and publication.
+`durable_fps` includes an explicit HDF5 fsync. Inspect
+`max_schedule_late_s`, queue occupancy and stage timings to see where replay
+waited. Compare repeated runs to account for system and drive caching.
+The production GUI additionally uses continuous recording, source manifests and
+independent full-pixel verification. For hardware evidence, use the
+[lab validation plan](camera_lab_validation_plan.md).
+
 ## Run the new diagnostics
 
 ### 4E: production HDF5 source pixels and readback
