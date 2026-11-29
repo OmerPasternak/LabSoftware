@@ -33,6 +33,8 @@ Qt launcher, MATLAB implementation, source archive, launchers, feature guide and
 remain aliases. The camera button imports the new module; camera acquisition,
 drivers and sequencing remain in their established packages. The installed
 `hhg-analysis` entry point and `run_hhg_analysis.vbs/.bat` open it independently.
+The [offline analysis overview](analysis.md) maps user-facing entry points to
+the MATLAB and Python workflows.
 
 No acquisition logic, numerical processing, hardware settings, data format or
 GUI appearance changes are part of this reorganization. The raw-data integrity

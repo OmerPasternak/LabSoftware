@@ -1,4 +1,7 @@
-# Offline validation — 2026-11-04
+# Historical offline validation — 2026-11-04
+
+This report describes the initial integration. For the current checkout and
+reproduction commands, see the [agent handoff](../../../docs/analysis_agent_handoff.md).
 
 The current acquisition schema 2.0 is the primary input. The supplied MATLAB
 equations and display conventions are authoritative for overlapping analysis.
@@ -47,5 +50,3 @@ Processing and Curve Fitting Toolbox functions. Their full-data behavior was
 not executed here. Unknown historical Fourier aggregation, empty controls and
 the missing-helper calibration route are documented in
 [`INACTIVE_FEATURES.txt`](../INACTIVE_FEATURES.txt).
-
-Suggestions for further work are in [the feature guide](feature_guide.md).

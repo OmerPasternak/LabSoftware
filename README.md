@@ -48,13 +48,13 @@ troubleshooting: it leaves a console open when startup fails.
 
 ## HHG analysis
 
-Double-click `run_hhg_analysis.vbs` (or `.bat`) to open the independent analysis
-window. The camera GUI's **Fundamental Analysis** button opens the same window.
-The self-contained feature lives in [`src/HHG analysis`](src/HHG%20analysis/).
-It includes the selected original MATLAB scan analyzer, parameterized lab
-workflows, preserved source variants and independent launchers. See the
-[feature guide](src/HHG%20analysis/docs/feature_guide.md) and the durable
-[inactive-feature checklist](src/HHG%20analysis/INACTIVE_FEATURES.txt).
+Double-click `run_hhg_analysis.vbs` (or `.bat`) to open ShowScanGUI. The camera
+GUI's **Fundamental Analysis** button opens the same analyzer.
+
+- Choose a workflow for saved scans, covariance, harmonic windows or intensity
+  g² in the [offline analysis overview](docs/analysis.md).
+- See the current baseline, open scientific questions and parallel work
+  assignments in the [analysis agent handoff](docs/analysis_agent_handoff.md).
 
 ## TC motor
 
@@ -115,23 +115,6 @@ The current camera-file layout and MATLAB reading notes are documented in
 bounded frame batches, per-frame HDF5 chunks, and a separate file per
 scan step; changing to a different HDF5 hierarchy would require a reader
 migration and a new schema version.
-
-For camera intensity correlations, open `scripts/analyze_camera_axis_g2.m` in
-MATLAB and Run it. With no `inputFolder` set, it analyzes completed `.h5`
-files directly in this repository's `data` folder. Set `inputFolder` before
-running to analyze a different folder. If a stale `inputFolder` points to a
-folder that no longer exists, the script warns and uses the repository's
-`data` folder. The script checks that the step index,
-setpoint, ROI, exposure, and frame dimensions agree. It reads frames in
-bounded batches and uses matrix multiplication for the x-x calculation.
-It computes `g2Pixel(x,y)` at each pixel, sums over `y` in each frame, then
-computes `pearsonMatrix(x1,x2)` across those summed x traces. `g2X` is the
-separate intensity g²(0) of each x trace. Set `yRange` to `[first last]` to
-limit the summed y band. `binWidth` defaults to 1 for a pixel-by-pixel x-x
-matrix; increase it to reduce matrix size. Results and the analyzed file
-list remain in the MATLAB workspace. These are zero-lag **ADU intensity**
-statistics across frames, not time-delay correlations or photon-count
-coincidences.
 
 New scans use uncompressed HDF5 and a bounded writer queue so saving can overlap
 continuous camera acquisition. A simulated camera waits if storage is slower;
