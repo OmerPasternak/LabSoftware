@@ -100,7 +100,7 @@ class MotorWorker(QThread):
         self._busy = False
         self._stop_generation = 0
         self._poll_faulted = False
-        self._logged_inspection_recovery = False
+        self._logged_inspection_recovery = None
 
     @property
     def is_busy(self) -> bool:
@@ -190,7 +190,7 @@ class MotorWorker(QThread):
                 self.activity.emit("Serial transport: " + args[0].transport)
             seq = self._factory(args[0])
             self._connection_settings = args[0]
-            self._logged_inspection_recovery = False
+            self._logged_inspection_recovery = None
             with self._condition:
                 self._sequencer = seq
                 if self._cancel.is_set() and (not seq.query_only or self._pending_disconnect or self._pending_stop):
@@ -277,10 +277,10 @@ class MotorWorker(QThread):
             self.activity.emit("Move complete; motor is stationary.")
         else:
             raise ValueError(f"Unknown operation: {operation}")
-        if self._sequencer is not None and not self._logged_inspection_recovery:
+        if self._sequencer is not None:
             recovery = getattr(self._sequencer.driver, "recovered_exchange", None)
-            if recovery is not None:
-                self._logged_inspection_recovery = True
+            if recovery is not None and recovery is not self._logged_inspection_recovery:
+                self._logged_inspection_recovery = recovery
                 self.activity.emit("Inspection recovered on a fresh session: " + recovery["error"])
         self._publish_connection()
         return False

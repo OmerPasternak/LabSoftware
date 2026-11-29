@@ -91,14 +91,16 @@ The original corruption remains in the report and makes the overall run fail.
    and it identifies whether the source is Mock or Physical.
 
 **VISA (LabVIEW inspection)** is a separate inspection-only option. It reads in
-short exclusive windows using LabVIEW-style timing. After READY it reports
+short exclusive windows using LabVIEW-style timing. Each poll sends one
+status query. After READY it reports
 position only when two of up to three new readings agree in controller units.
 If all three differ, the display shows that position is unconfirmed and polling
-continues. On an eligible corrupt reply it can make one fresh-session attempt
-after a 300 ms quiet period and gather new readings in that session. It
-retains the original error. Recurrence pauses polling. Timeouts, setting drift,
-unverified identity changes and failed cleanup fail closed. Record recovery
-messages and save the setup report if still connected. This mode never commands
+continues. Each poll can retry one eligible corrupt reply after a 300 ms quiet
+period, reopening the port exclusively, verifying identity and taking fresh
+readings. The activity log records each successful recovery and the setup
+report includes their count and the latest corrupt exchange. A failed retry,
+timeout, setting drift, identity change or failed cleanup pauses polling.
+This mode never commands
 motion and disconnects without sending STOP.
 
 ## STOP, serial faults and window close

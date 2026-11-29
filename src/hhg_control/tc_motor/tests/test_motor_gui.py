@@ -339,7 +339,7 @@ def test_inspection_serial_fault_pauses_polling_and_closes_without_stop(qtbot, m
     qtbot.waitUntil(lambda: not panel.worker.isRunning())
 
 
-def test_labview_inspection_recovers_once_and_then_pauses(qtbot, motor_window, monkeypatch):
+def test_labview_inspection_recovers_on_separate_polls_and_pauses_on_failed_retry(qtbot, motor_window, monkeypatch):
     from hhg_control.tc_motor.drivers import labview_inspection
 
     frame = "b1 d5 05 82 82 82 9a 9a 6a 0a"
@@ -347,7 +347,7 @@ def test_labview_inspection_recovers_once_and_then_pauses(qtbot, motor_window, m
     class InspectionPeer(SyntheticSerial):
         opens = 0
         last_exchange = {}
-        corrupt_status = False
+        corrupt_status = 0
 
         def open(self):
             self.opens += 1
@@ -356,7 +356,7 @@ def test_labview_inspection_recovers_once_and_then_pauses(qtbot, motor_window, m
         def query(self, text):
             if text == "1TS" and self.corrupt_status:
                 self.commands.append(text)
-                self.corrupt_status = False
+                self.corrupt_status -= 1
                 self.last_exchange = {"command": text, "rx_hex": frame}
                 raise InvalidSerialBytes(f"RX hex={frame}")
             return super().query(text)
@@ -374,22 +374,29 @@ def test_labview_inspection_recovers_once_and_then_pauses(qtbot, motor_window, m
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
     assert peer.opens == 2 and not panel.move_button.isEnabled() and not panel.stop_button.isEnabled()
-    burst = ["1VE", "1ZX?", "1TP"] + ["1TS"] * 8 + ["1TP"] * 2
-    assert peer.commands[-len(burst):] == burst
+    snapshot = ["1VE", "1ZX?", "1TS", "1TP", "1TP"]
+    assert peer.commands[-len(snapshot):] == snapshot
 
-    peer.corrupt_status = True
+    peer.corrupt_status = 1
     peer.responses["TP"] = "2.125"
     assert panel.worker.submit("snapshot")
     qtbot.waitUntil(lambda: "Inspection recovered on a fresh session:" in panel.log.toPlainText())
     assert peer.opens == 4 and "2.125000 controller units" in panel.position_label.text()
-    assert peer.commands[-len(burst):] == burst
+    assert peer.commands[-len(snapshot):] == snapshot
     assert frame in panel.log.toPlainText()
     qtbot.waitUntil(lambda: not panel.worker.is_busy)
 
-    peer.corrupt_status = True
+    peer.corrupt_status = 1
+    assert panel.worker.submit("snapshot")
+    qtbot.waitUntil(lambda: panel.log.toPlainText().count("Inspection recovered on a fresh session:") == 2
+                   and not panel.worker.is_busy)
+    assert peer.opens == 6 and panel.poll_timer.isActive()
+
+    peer.corrupt_status = 2
     assert panel.worker.submit("snapshot")
     qtbot.waitUntil(lambda: panel._connection.communication_uncertain and not panel.worker.is_busy)
-    assert peer.opens == 5 and not panel.poll_timer.isActive()
+    assert peer.opens == 8 and not panel.poll_timer.isActive()
+    assert "fresh inspection read failed" in panel.log.toPlainText()
     assert "Position unknown" in panel.position_label.text()
     assert not panel.worker.submit("snapshot")
     qtbot.mouseClick(panel.disconnect_button, Qt.MouseButton.LeftButton)
@@ -397,7 +404,7 @@ def test_labview_inspection_recovers_once_and_then_pauses(qtbot, motor_window, m
     assert peer.closed
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
-    assert peer.opens == 7 and panel.poll_timer.isActive()
+    assert peer.opens == 10 and panel.poll_timer.isActive()
     panel.close()
     qtbot.waitUntil(lambda: not panel.worker.isRunning())
     # Qt can deliver the queued finished signal after the worker has stopped.
@@ -464,7 +471,7 @@ def test_labview_inspection_confirms_stationary_position(stationary_reads, confi
     driver = LabviewInspectionMotor("COM21", transport_factory=lambda: peer)
     seq = MotorSequencer(driver)
     seq.connect()
-    positions = iter(["2", *stationary_reads])
+    positions = iter(stationary_reads)
     query = peer.query
 
     def read(command):
@@ -478,7 +485,7 @@ def test_labview_inspection_confirms_stationary_position(stationary_reads, confi
     assert not seq.communication_uncertain and not seq.motion_enabled
     if confirmed is None:
         assert "position unconfirmed" in status.state
-    assert peer.commands.count("1TP") == 2 + len(stationary_reads)
+    assert peer.commands.count("1TP") == 1 + len(stationary_reads)
     seq.disconnect()
 
 
@@ -488,7 +495,7 @@ def test_labview_inspection_restarts_position_agreement_after_corrupt_read(monke
     seq = MotorSequencer(driver)
     seq.connect()
     frame = "4c 15 d5 0a"
-    reads = iter(["2", "9", InvalidSerialBytes(frame), "2", "2", "2"])
+    reads = iter(["9", InvalidSerialBytes(frame), "2", "2"])
     sent = []
     query = peer.query
 
@@ -505,8 +512,9 @@ def test_labview_inspection_restarts_position_agreement_after_corrupt_read(monke
     monkeypatch.setattr(peer, "query", read)
     monkeypatch.setattr(driver, "FAULT_QUIET_S", 0)
     assert seq.snapshot().native_position == 2
-    assert sent[:2] == ["2", "9"] and sent[3:] == ["2", "2", "2"]
+    assert sent[0] == "9" and sent[2:] == ["2", "2"]
     assert driver.recovered_exchange["wire"]["rx_hex"] == frame
+    assert driver.transport_details["inspection_recovery_count"] == 1
     seq.disconnect()
 
 

@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 from .base import MotorError, MotorInfo, MotorSafetyError, MotorStatus
-from .labview_reference import TRACE_STATUS_POLLS, LabviewReferenceTransport
+from .labview_reference import LabviewReferenceTransport
 from .serial_framing import InvalidSerialBytes
 from .smc100 import SMC100Motor
 
@@ -22,9 +22,9 @@ class LabviewInspectionTransport(LabviewReferenceTransport):
 class LabviewInspectionMotor(SMC100Motor):
     """Inspect native positions using short, exclusive VISA windows.
 
-    A single corrupt-byte reply may trigger a fresh session over the same
-    backend. Only a stationary session without a preceding controller fault
-    can recover. The failed frame is retained and only fresh readback is shown.
+    Each stationary snapshot can try one fresh session after corrupt bytes.
+    A controller fault or a failed retry pauses inspection. The failed frame
+    is retained and only fresh readback is shown.
     """
 
     query_only = True
@@ -37,13 +37,14 @@ class LabviewInspectionMotor(SMC100Motor):
         ))
         self._monitoring = False
         self._renewals = 0
-        self._failed_exchange = None
         self.recovered_exchange = None
+        self._recoveries = 0
 
     @property
     def transport_details(self) -> dict:
-        """Expose the session count and any recovered exchange without I/O."""
+        """Expose the session and recovery counts and latest recovered exchange."""
         return {**super().transport_details, "inspection_window_renewals": self._renewals,
+                "inspection_recovery_count": self._recoveries,
                 "inspection_recovery": self.recovered_exchange}
 
     def connect(self) -> MotorInfo:
@@ -53,33 +54,33 @@ class LabviewInspectionMotor(SMC100Motor):
                 raise MotorError("Already connected; disconnect before reconnecting.")
             self._monitoring = False
             self._renewals = 0
-            self._failed_exchange = None
             self.recovered_exchange = None
+            self._recoveries = 0
             try:
                 info = super().connect()
             except MotorError as original:
                 if self.is_connected or not self._can_recover(original):
                     raise
-                self._remember_failure(original)
+                failed_exchange = self._failure_record(original)
                 try:
                     self._wait_for_clean_window()
                     info = super().connect()
                 except Exception as recovery:
                     raise MotorError(f"{original}; fresh inspection connection failed: {recovery}") from recovery
                 self._renewals += 1
-                self.recovered_exchange = self._failed_exchange
+                self.recovered_exchange = failed_exchange
+                self._recoveries += 1
             self._monitoring = True
             return info
 
     def _can_recover(self, error: MotorError) -> bool:
-        """Reject repeated faults, cancelled work, and a preceding controller error."""
+        """Restrict a fresh-session attempt to corrupt bytes without a preceding controller error."""
         cause = error.__cause__
-        return (self._failed_exchange is None and isinstance(cause, InvalidSerialBytes)
-                and self._fault == str(cause) and not self.stop_requested)
+        return isinstance(cause, InvalidSerialBytes) and self._fault == str(cause) and not self.stop_requested
 
-    def _remember_failure(self, error: MotorError) -> None:
+    def _failure_record(self, error: MotorError) -> dict:
         """Keep the original raw exchange before a new query can replace it."""
-        self._failed_exchange = {
+        return {
             "error": str(error), "wire": dict(getattr(self._transport, "last_exchange", {})),
         }
 
@@ -109,38 +110,35 @@ class LabviewInspectionMotor(SMC100Motor):
         self._renewals += 1
 
     def get_status(self) -> MotorStatus:
-        """Return fresh status, with at most one recovered corrupt-byte exchange."""
+        """Return fresh status, with at most one reconnect per inspection snapshot."""
         with self._lock:
             if not self._monitoring:
                 return super().get_status()
             if self.stop_requested:
                 raise MotorError("Inspection read cancelled.")
+            if not self._fault and not self.communication_uncertain and not self._last_status_moving:
+                self._renew_window()
             try:
-                if not self._fault and not self.communication_uncertain and not self._last_status_moving:
-                    self._renew_window()
-                status = self._read_trace_snapshot()
+                return self._read_snapshot()
             except MotorError as original:
                 if self._last_status_moving or not self._can_recover(original):
                     raise
-                self._remember_failure(original)
+                failed_exchange = self._failure_record(original)
                 try:
                     self._renew_window(after_fault=True)
                     self._fault = ""
-                    status = self._read_trace_snapshot()
+                    status = self._read_snapshot()
                 except Exception as recovery:
                     self._fail(str(recovery), stream=True)
                     raise MotorError(f"{original}; fresh inspection read failed: {recovery}") from recovery
-                self.recovered_exchange = self._failed_exchange
-            return status
+                self.recovered_exchange = failed_exchange
+                self._recoveries += 1
+                return status
 
-    def _read_trace_snapshot(self) -> MotorStatus:
-        """Follow the status burst with up to three stationary native position reads."""
+    def _read_snapshot(self) -> MotorStatus:
+        """Read one state, then up to three stationary positions in controller units."""
         self.require_connected()
-        self._number("TP")
-        for _ in range(TRACE_STATUS_POLLS):
-            state, error = self._read_controller_state()
-            if error or state not in self.READY:
-                break
+        state, error = self._read_controller_state()
         first = self._status_with_position(state, error)
         if not first.is_ready:
             return first
