@@ -18,6 +18,41 @@ phases. A leading `TP` could affect risk, but corruption occurs without it.
 The paired mode is ready for authorized lab use. The paired report was
 unavailable at this checkpoint.
 
+## Copy-paste prompt for a fresh agent swarm
+
+```text
+Continue the Newport LTA-HS/SMC100 COM21 corruption investigation in LabSoftware.
+Work from the current tip of codex/smc100-motor-control or its successor. Check
+the branch, HEAD and working tree, and preserve existing user edits. Read
+AGENTS.md and the motor operator guide, serial evidence and development handoff
+under src/hhg_control/tc_motor/docs/.
+
+The November 29 physical report failed in all three query sequences. Its
+status-only phase had 138 valid replies before corruption. The fault has also
+reproduced over Direct serial and native VISA. The root cause remains open.
+Mode 4 is already implemented for COM21, axis 1. It changes only the first
+query of paired exclusive sessions and alternates which arm runs first.
+
+Act as the coordinator and delegate the handoff's four workstreams in parallel.
+Give each worker the same committed baseline and a distinct scope. Have evidence
+and host-path workers start read-only. Use mocks and fake serial peers to audit
+fault containment and the launcher. Coordinate any edits before integrating them.
+
+Look for TC_motor_visa_paired_*.json among the supplied files and in the motor
+reports folder. If available, analyze it per the handoff. Include first-query
+failures, both arms' eligible counts, discordant pairs and incomplete sessions.
+If unavailable, ask the lab operator for the mode 4 report and the checkout SHA,
+then continue the offline work while waiting. Keep physical access and pushes
+subject to explicit authorization. Keep motion locked during the investigation.
+
+Implement and test any reproducible in-scope software fix. Preserve raw replies,
+strict parsing, exclusive port ownership, bounded deadlines and STOP/close
+behavior. If the cause remains open, deliver one discriminating next experiment
+with its changed variable, expected outcomes, report format and abort condition.
+Hand back the evidence, exact commits, remaining questions and validation results.
+Report offline tests, GitHub Actions and physical observations separately.
+```
+
 ## Parallel workstreams
 
 A coordinating agent should assign the following workstreams to subagents.
