@@ -214,6 +214,38 @@ def test_scan_preserves_order_readbacks_and_unchanged_results(rig):
     assert [point.status.position_mm for point in points] == observed
 
 
+@pytest.mark.parametrize(("positions", "expected"), [
+    ([2.0002, 2.0003], 2.0003),
+    ([2.0002, 2.4, 2.0003], 2.0003),
+    ([1.9991, 2.0009, 2.4], None),
+])
+def test_scan_waits_for_two_agreeing_readbacks_at_target(rig, monkeypatch, positions, expected):
+    _, motor, seq = rig
+    original = motor.get_status
+    awaiting_arrival = iter(positions)
+    stationary_readbacks = []
+    measured = []
+
+    def read_status():
+        status = original()
+        if motor.moves and status.is_ready and not motor.stops:
+            position = next(awaiting_arrival)
+            stationary_readbacks.append(position)
+            return replace(status, position_mm=position)
+        return status
+
+    monkeypatch.setattr(motor, "get_status", read_status)
+    if expected is None:
+        with pytest.raises(MotorError, match="two agreeing") as caught:
+            seq.scan([2, 3], measured.append)
+        assert measured == [] and caught.value.partial_results == ()
+        assert seq.stop_requested and motor.stops == 1
+    else:
+        seq.scan([2], lambda status: measured.append(status.position_mm))
+        assert measured == [expected] and motor.stops == 0
+    assert motor.moves == [2] and stationary_readbacks == positions
+
+
 def test_scan_callback_abort_prevents_later_moves(rig):
     _, motor, seq = rig
     def measure(status):

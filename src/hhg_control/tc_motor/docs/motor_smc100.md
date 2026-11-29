@@ -91,8 +91,11 @@ The original corruption remains in the report and makes the overall run fail.
    and it identifies whether the source is Mock or Physical.
 
 **VISA (LabVIEW inspection)** is a separate inspection-only option. It reads in
-short exclusive windows using LabVIEW-style timing. On an eligible corrupt
-reply it can make one fresh-session attempt after a 300 ms quiet period and
+short exclusive windows using LabVIEW-style timing. After READY it reports
+position only when two of up to three new readings agree in controller units.
+If all three differ, the display shows that position is unconfirmed and polling
+continues. On an eligible corrupt reply it can make one fresh-session attempt
+after a 300 ms quiet period and gather new readings in that session. It
 retains the original error. Recurrence pauses polling. Timeouts, setting drift,
 unverified identity changes and failed cleanup fail closed. Record recovery
 messages and save the setup report if still connected. This mode never commands
@@ -174,7 +177,11 @@ finally:
 For a reviewed physical setup, the equivalent driver is
 `SMC100Motor(resource, axis=1, profile=SafetyProfile.from_json(path))`.
 `MotorSequencer.scan(positions_mm, measure_callback, ...)` prevalidates the
-path and calls the detector after verified arrival and settling. It keeps
+path and calls the detector after verified arrival and settling. Moves require
+two of up to three READY positions to agree within the configured arrival
+tolerance and both to be within that tolerance of the target. Settling starts
+once arrival is confirmed. A communication or controller fault still goes
+through STOP and verification. The sequencer keeps
 callback results unmodified and retains completed results on failure. Detector
 callbacks need their own bounded waits and cancellation. `request_stop()`
 latches cancellation from another thread without performing I/O, and an external
