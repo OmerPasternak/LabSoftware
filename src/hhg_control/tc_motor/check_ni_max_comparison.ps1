@@ -4,7 +4,8 @@ param(
     [switch]$LockAfterOpen,
     [switch]$FullComparison,
     [switch]$SequenceComparison,
-    [switch]$PairedComparison
+    [switch]$PairedComparison,
+    [switch]$ReopenCheck
 )
 
 $ErrorActionPreference = 'Stop'
@@ -245,7 +246,9 @@ function Read-Reply($Api, $Handle, $Phase, $Row) {
 }
 
 function Invoke-NiMaxQuery($Api, $Handle, [ValidateSet('1TS', '1TP')][string]$Query, $Phase, $Row) {
-    if ($Phase.counted -and (& $Api.Get $Handle 0x3FFF00AC) -ne 0) { throw 'Unexpected input before request.' }
+    if (($Phase.counted -or $Phase.reopen_probe) -and (& $Api.Get $Handle 0x3FFF00AC) -ne 0) {
+        throw 'Unexpected input before request.'
+    }
     $buffer = [Text.Encoding]::ASCII.GetBytes($Query + "`r`n")
     $write = & $Api.Write $Handle $buffer $Phase.async
     $Row.write_status = ('0x{0:X8}' -f [int]$write.code)
@@ -257,11 +260,15 @@ function Invoke-NiMaxQuery($Api, $Handle, [ValidateSet('1TS', '1TP')][string]$Qu
     $pattern = if ($Query -eq '1TS') { '\A1TS[0-9A-Fa-f]{6}\r\n\z' } else {
         '\A1TP[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?\r\n\z'
     }
-    if (-not [regex]::IsMatch($reply, $pattern)) { throw 'Malformed reply. See raw bytes in the report.' }
+    if (-not [regex]::IsMatch($reply, $pattern)) {
+        $Row.malformed_reply = $true
+        throw 'Malformed reply. See raw bytes in the report.'
+    }
     if ($Query -eq '1TP') {
         $position = [double]::Parse($reply.Substring(3), [Globalization.CultureInfo]::InvariantCulture)
         if ([double]::IsInfinity($position) -or [double]::IsNaN($position)) { throw 'Invalid position.' }
     }
+    if ($Phase.reopen_probe -and (& $Api.Get $Handle 0x3FFF00AC) -ne 0) { throw 'Unexpected trailing input.' }
     $Row.reply = $reply.TrimEnd([char[]]"`r`n")
 }
 
@@ -278,11 +285,12 @@ function Save-NiMaxReport($Report, [string]$OutputPath) {
 function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
                                 [int]$StatusReads = 20, [int]$Windows = 20, [int]$GapMs = 1000,
                                 [switch]$LockAfterOpen, [switch]$FullComparison, [switch]$SequenceComparison,
-                                [switch]$PairedComparison) {
+                                [switch]$PairedComparison, [switch]$ReopenCheck) {
     # The only instrument writes are the fixed TS and TP queries below.
     $resource = "ASRL${PortNumber}::INSTR"
-    $compare = $FullComparison -or $SequenceComparison -or $PairedComparison
-    $reportType = if ($PairedComparison) { 'tc_motor_visa_paired_comparison' }
+    $compare = $FullComparison -or $SequenceComparison -or $PairedComparison -or $ReopenCheck
+    $reportType = if ($ReopenCheck) { 'tc_motor_visa_reopen_check' }
+                  elseif ($PairedComparison) { 'tc_motor_visa_paired_comparison' }
                   elseif ($SequenceComparison) { 'tc_motor_visa_sequence_comparison' }
                   elseif ($FullComparison) { 'tc_motor_visa_software_comparison' }
                   else { 'tc_motor_native_visa_comparison' }
@@ -303,7 +311,15 @@ function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
     $mixedCommands = @('1TP') + (@('1TS') * 8) + @('1TP')
     $phases = @(@{ name = 'status_only_lf'; commands = @('1TS') * $StatusReads; windows = 1; counted = $false;
                    deferred = [bool]$LockAfterOpen; async = $false })
-    if ($PairedComparison) {
+    if ($ReopenCheck) {
+        $report.recovery_outcome = 'not_attempted'
+        $phases = @(
+            @{ name = 'mixed_lf_until_fault'; commands = $mixedCommands
+               deferred = $true; counted = $false; async = $false }
+            @{ name = 'reopen_probe'; windows = 1; reopen_probe = $true
+               deferred = $true; counted = $false; async = $false }
+        )
+    } elseif ($PairedComparison) {
         $report.planned_pairs = $Windows
         $statusFirstCommands = @('1TS') + $mixedCommands[1..9]
         $phases = @(
@@ -344,7 +360,7 @@ function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
         )
     }
     foreach ($phase in $phases) {
-        if (-not $phase.ContainsKey('commands')) { $phase.commands = $mixedCommands }
+        if (-not $phase.ContainsKey('commands') -and -not $phase.reopen_probe) { $phase.commands = $mixedCommands }
         if (-not $phase.ContainsKey('windows')) { $phase.windows = $Windows }
     }
     $report.planned_runs = @($phases | ForEach-Object { $_.name })
@@ -368,6 +384,11 @@ function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
             $report.visa_dll_error = $_.Exception.Message
         }
         foreach ($phase in $phases) {
+            if ($phase.reopen_probe) {
+                # A delayed reply to the failed command cannot satisfy the first check.
+                $failedCommand = $report.runs[0].exchanges[-1].command
+                $phase.commands = if ($failedCommand -eq '1TS') { @('1TP', '1TS') } else { @('1TS', '1TP') }
+            }
             $accessMode = if ($phase.deferred) { 0 } else { 1 }
             $openTimeoutMs = if ($phase.deferred) { 0 } else { 300 }
             $visaOpen = @{ access_mode = $accessMode; timeout_ms = $openTimeoutMs
@@ -453,10 +474,22 @@ function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
             if ($phase.counted -and -not $compare) {
                 $report.follow_up = if ($run.ok) { 'passed' } else { 'failed' }
             }
+            if ($ReopenCheck) {
+                if ($phase.reopen_probe) {
+                    $report.recovery_outcome = if ($run.ok) { 'recovered' } else { 'failed' }
+                } elseif ($run.ok) {
+                    $report.recovery_outcome = 'no_fault'
+                } elseif ($report.port_released -and $row -and $row.malformed_reply -and
+                          $row.rx_hex.EndsWith('0A')) {
+                    # Only probe after a completed LF read and successful session closure.
+                    $report.recovery_outcome = 'pending'
+                }
+            }
             Write-Host "  $($run.valid_replies) valid replies. Pass: $($run.ok)."
             if ($run.error) { Write-Host "  $($run.error)" }
             if ($run.cleanup_error) { Write-Host "  $($run.cleanup_error)" }
             Save-NiMaxReport $report $OutputPath
+            if ($ReopenCheck -and -not $phase.reopen_probe -and $report.recovery_outcome -ne 'pending') { break }
             # A query failure is data for the comparison. Always release its handle
             # before moving to the next fixed phase. Setup or cleanup failure aborts.
             if (-not $run.ok -and (-not $compare -or -not $report.port_released -or
@@ -473,8 +506,10 @@ function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
             }
         }
         if ($report.follow_up -eq 'pending') { $report.follow_up = 'skipped because the LF comparison did not pass' }
+        if ($ReopenCheck -and $report.recovery_outcome -eq 'pending') { $report.recovery_outcome = 'not_attempted' }
+        $expectedRuns = if ($ReopenCheck -and $report.recovery_outcome -eq 'no_fault') { 1 } else { $phases.Count }
         $report.ok = $report.port_released -and -not $report.manager_cleanup_error -and -not $report.error -and
-                     $report.runs.Count -eq $phases.Count -and -not ($report.runs | Where-Object { -not $_.ok })
+                     $report.runs.Count -eq $expectedRuns -and -not ($report.runs | Where-Object { -not $_.ok })
         Save-NiMaxReport $report $OutputPath
     }
     return $report
@@ -482,29 +517,33 @@ function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
 
 if ($MyInvocation.InvocationName -ne '.') {
     if (-not $Physical) { throw 'Explicit -Physical authorization required for the query-only test.' }
-    $options = @($FullComparison, $SequenceComparison, $PairedComparison, $LockAfterOpen)
+    $options = @($FullComparison, $SequenceComparison, $PairedComparison, $ReopenCheck, $LockAfterOpen)
     if (@($options | Where-Object { $_ }).Count -gt 1) {
         throw 'Choose only one comparison option.'
     }
     $folder = Join-Path $PSScriptRoot 'reports'
     [IO.Directory]::CreateDirectory($folder) | Out-Null
     $stamp = [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffffff'Z'")
-    $prefix = if ($PairedComparison) { 'TC_motor_visa_paired' }
+    $prefix = if ($ReopenCheck) { 'TC_motor_visa_reopen' }
+              elseif ($PairedComparison) { 'TC_motor_visa_paired' }
               elseif ($SequenceComparison) { 'TC_motor_visa_sequence' }
               elseif ($FullComparison) { 'TC_motor_visa_software' }
               else { 'TC_motor_native_visa' }
     $output = Join-Path $folder "${prefix}_${stamp}.json"
-    $minutes = if ($SequenceComparison) { 10 } elseif ($FullComparison) { 15 } else { 7 }
+    $minutes = if ($ReopenCheck) { 4 } elseif ($SequenceComparison) { 10 } elseif ($FullComparison) { 15 } else { 7 }
+    $comparison = $FullComparison -or $SequenceComparison -or $PairedComparison -or $ReopenCheck
     Write-Host "Query-only comparison on COM$Port, axis 1. Allow up to about $minutes minutes."
     try {
         $result = Invoke-NiMaxComparison $null $Port $output -LockAfterOpen:$LockAfterOpen `
-            -FullComparison:$FullComparison -SequenceComparison:$SequenceComparison -PairedComparison:$PairedComparison
+            -FullComparison:$FullComparison -SequenceComparison:$SequenceComparison -PairedComparison:$PairedComparison `
+            -ReopenCheck:$ReopenCheck
         if ($result.error) { Write-Host $result.error }
         if ($result.manager_cleanup_error) { Write-Host $result.manager_cleanup_error }
+        if ($ReopenCheck) { Write-Host "Fresh-session recovery: $($result.recovery_outcome)." }
         Write-Host "Report saved: $output"
-        if (($FullComparison -or $SequenceComparison -or $PairedComparison) -and -not $result.ok) { exit 1 }
+        if ($comparison -and -not $result.ok) { exit 1 }
     } catch {
         Write-Host "Diagnostic error: $($_.Exception.Message)"
-        if ($FullComparison -or $SequenceComparison -or $PairedComparison) { exit 1 }
+        if ($comparison) { exit 1 }
     }
 }

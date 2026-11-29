@@ -1,5 +1,7 @@
 """Short VISA sessions for read-only TC motor inspection in the GUI."""
 
+from dataclasses import replace
+
 from .base import MotorError, MotorInfo, MotorSafetyError, MotorStatus
 from .labview_reference import TRACE_STATUS_POLLS, LabviewReferenceTransport
 from .serial_framing import InvalidSerialBytes
@@ -132,14 +134,23 @@ class LabviewInspectionMotor(SMC100Motor):
             return status
 
     def _read_trace_snapshot(self) -> MotorStatus:
-        """Follow TP, a status burst, then fresh TP without an intervening write."""
+        """Follow the status burst with up to three stationary native position reads."""
         self.require_connected()
         self._number("TP")
         for _ in range(TRACE_STATUS_POLLS):
             state, error = self._read_controller_state()
             if error or state not in self.READY:
                 break
-        return self._status_with_position(state, error)
+        first = self._status_with_position(state, error)
+        if not first.is_ready:
+            return first
+        second = self._status_with_position(state, error)
+        if second.native_position == first.native_position:
+            return second
+        third = self._status_with_position(state, error)
+        if third.native_position in (first.native_position, second.native_position):
+            return third
+        return replace(third, native_position=None, state="READY (position unconfirmed)")
 
     def _query(self, command: str) -> str:
         """Abort between read queries when the user requests disconnect."""

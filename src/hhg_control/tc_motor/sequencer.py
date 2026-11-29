@@ -312,7 +312,7 @@ class MotorSequencer:
         on_status: Callable[[MotorStatus], None] | None,
         *, deadline: float | None = None, initial: MotorStatus | None = None,
     ) -> MotorStatus:
-        """Run one already-validated target while owning the operation lock."""
+        """Run one target and confirm arrival with two agreeing READY readbacks in mm."""
         if deadline is None:
             deadline = time.monotonic() + timeout_s
         self._check_motion_deadline(deadline, cancel_event)
@@ -324,6 +324,8 @@ class MotorSequencer:
         self._check_motion_deadline(deadline, cancel_event)
         with self.driver.motion_guard(lambda: self._check_motion_deadline(deadline, cancel_event)):
             self.driver.move_to(target_mm)
+        arrival_positions: list[float] = []
+        confirmed_position: float | None = None
         settled_since: float | None = None
         while True:
             self._check_cancel(cancel_event)
@@ -331,22 +333,39 @@ class MotorSequencer:
             now = time.monotonic()
             if now >= deadline:
                 raise MotionTimeout("Motion/settling timed out.")
-            if on_status is not None:
-                on_status(status)
-            self._check_motion_deadline(deadline, cancel_event)
-            now = time.monotonic()
-            if not status.is_moving:
+            if status.is_moving:
+                if arrival_positions:
+                    raise MotorError("Motor resumed motion after reporting READY.")
+            else:
                 if not status.is_ready:
                     raise MotorError(f"Motor stopped without READY (state {status.state_code}: {status.state}).")
                 assert status.position_mm is not None
-                if abs(status.position_mm - target_mm) > self.position_tolerance_mm:
-                    raise MotorError(f"Motor stopped at {status.position_mm:g} mm before reaching {target_mm:g} mm.")
+                position = status.position_mm
+                tolerance = self.position_tolerance_mm
+                at_target = abs(position - target_mm) <= tolerance
                 if settled_since is None:
+                    agrees = at_target and any(
+                        abs(previous - target_mm) <= tolerance and abs(previous - position) <= tolerance
+                        for previous in arrival_positions
+                    )
+                    arrival_positions.append(position)
+                    if not agrees:
+                        if len(arrival_positions) == 3:
+                            raise MotorError(f"Arrival at {target_mm:g} mm could not be confirmed by two agreeing "
+                                             f"READY readings. Readbacks (mm): {arrival_positions}.")
+                        self._wait(deadline, cancel_event)
+                        continue
+                    confirmed_position = position
                     settled_since = now
-                if now - settled_since >= settle_s:
-                    return status
-            elif settled_since is not None:
-                raise MotorError("Motor resumed motion while settling.")
+                else:
+                    assert confirmed_position is not None
+                    if not at_target or abs(position - confirmed_position) > tolerance:
+                        raise MotorError(f"Position changed while settling at {target_mm:g} mm: {position:g} mm.")
+            if on_status is not None:
+                on_status(status)
+            self._check_motion_deadline(deadline, cancel_event)
+            if settled_since is not None and now - settled_since >= settle_s:
+                return status
             self._wait(deadline, cancel_event)
 
     def move_to(

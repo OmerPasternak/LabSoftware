@@ -122,6 +122,7 @@ def test_vbs_setup_passes_setup_to_own_bat_with_spaces(tmp_path):
     (["full"], "check-link-software"),
     (["sequence"], "check-link-sequence"),
     (["paired"], "check-link-paired"),
+    (["reopen"], "check-link-reopen"),
 ])
 def test_vbs_link_check_passes_numeric_com_to_own_bat(tmp_path, options, mode):
     """Run only harmless launcher stubs; a numeric argument avoids InputBox UI."""
@@ -167,7 +168,7 @@ def test_bat_link_check_uses_project_python_with_spaces(tmp_path, mode, transpor
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows BAT launcher")
-@pytest.mark.parametrize("mode", ["software", "sequence", "paired"])
+@pytest.mark.parametrize("mode", ["software", "sequence", "paired", "reopen"])
 def test_software_comparison_bat_invokes_native_script_without_python(tmp_path, mode):
     """Exercise the native comparison paths through a harmless PowerShell stub."""
     package = tmp_path / "TC lab checkout" / "src" / "hhg_control" / "tc_motor"
@@ -176,9 +177,10 @@ def test_software_comparison_bat_invokes_native_script_without_python(tmp_path, 
     shutil.copyfile(Path(__file__).resolve().parents[1] / launcher.name, launcher)
     (package / "check_ni_max_comparison.ps1").write_text(
         "param([int]$Port, [switch]$Physical, [switch]$FullComparison, "
-        "[switch]$SequenceComparison, [switch]$PairedComparison)\n"
+        "[switch]$SequenceComparison, [switch]$PairedComparison, [switch]$ReopenCheck)\n"
         "@{port=$Port; physical=[bool]$Physical; full=[bool]$FullComparison; "
-        "sequence=[bool]$SequenceComparison; paired=[bool]$PairedComparison} | ConvertTo-Json -Compress\n",
+        "sequence=[bool]$SequenceComparison; paired=[bool]$PairedComparison; reopen=[bool]$ReopenCheck}"
+        " | ConvertTo-Json -Compress\n",
         encoding="ascii",
     )
     result = subprocess.run(
@@ -189,6 +191,7 @@ def test_software_comparison_bat_invokes_native_script_without_python(tmp_path, 
     assert json.loads(result.stdout.splitlines()[0]) == {
         "port": 21, "physical": True, "full": mode == "software", "sequence": mode == "sequence",
         "paired": mode == "paired",
+        "reopen": mode == "reopen",
     }
 
 

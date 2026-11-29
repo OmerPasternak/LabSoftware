@@ -41,14 +41,14 @@ and choose a mode. The launcher uses axis **1**.
 | **2** | LabVIEW-style VISA query bursts, up to two minutes | `TC_motor_serial_check_*.json` |
 | **3** | Three native VISA query sequences, up to about 10 minutes | `TC_motor_visa_sequence_*.json` |
 | **4** | Paired TP-first versus TS-first native VISA sessions, up to about seven minutes | `TC_motor_visa_paired_*.json` |
+| **5** | Native VISA readback after reopening on corruption, up to about four minutes | `TC_motor_visa_reopen_*.json` |
 
-**For the current COM21 investigation, choose 4.** Both arms use the same
+Mode 4 compares first-query effects. Both arms use the same
 commands after the first exchange, with a fresh exclusive session per arm and
-alternating arm order. Save the JSON even if the run reports a failure. The
-console prints its path. Include the checkout commit and any lab setup change
-when handing off the report. See the [analysis instructions](motor_development_handoff.md#p0--analyze-the-paired-report).
+alternating arm order. Include the checkout commit and any lab setup change
+when handing off a report. The console prints its path.
 
-The checkers send queries only. Modes 3 and 4 send only `1TS` and `1TP`.
+The checkers send queries only. Modes 3–5 send only `1TS` and `1TP`.
 `TS` reads and clears the controller's error buffer. The workload preserves
 controller settings and the coordinate reference. A clean report establishes
 readback under that workload. Port release and successful readback each leave
@@ -56,6 +56,23 @@ physical standstill, calibration and motion acceptance to separate checks.
 
 [Historical comparisons and command-line entry points](motor_serial_evidence.md#diagnostic-reference)
 remain available for targeted follow-up.
+
+### Check readback after reopening
+
+Choose **5** to check a possible software recovery. It runs up to 20 sessions of
+`TP + 8×TS + TP` with synchronous LF reads and a one-second send gap. At the
+first malformed reply ending in LF, it records the raw bytes and closes the
+session. After successful closure, it tries one fresh exclusive session with the
+same settings and pacing. It checks for unexpected bytes before sending and
+after each reply. It sends the other query type first, so a late reply from the
+failed query cannot pass the first check. Then it checks the original query type.
+Setup, cleanup, timeout, and incomplete-reply failures end the test.
+
+Send the JSON even when the console reports a fault. `recovery_outcome` records
+`recovered` when both new replies validate, `failed` when the probe fails,
+`no_fault` when the workload ran clean, or `not_attempted` when the test stops
+before the probe. A successful probe establishes fresh readback for that event.
+The original corruption remains in the report and makes the overall run fail.
 
 ## Connect for physical inspection
 
@@ -74,8 +91,11 @@ remain available for targeted follow-up.
    and it identifies whether the source is Mock or Physical.
 
 **VISA (LabVIEW inspection)** is a separate inspection-only option. It reads in
-short exclusive windows using LabVIEW-style timing. On an eligible corrupt
-reply it can make one fresh-session attempt after a 300 ms quiet period and
+short exclusive windows using LabVIEW-style timing. After READY it reports
+position only when two of up to three new readings agree in controller units.
+If all three differ, the display shows that position is unconfirmed and polling
+continues. On an eligible corrupt reply it can make one fresh-session attempt
+after a 300 ms quiet period and gather new readings in that session. It
 retains the original error. Recurrence pauses polling. Timeouts, setting drift,
 unverified identity changes and failed cleanup fail closed. Record recovery
 messages and save the setup report if still connected. This mode never commands
@@ -157,7 +177,11 @@ finally:
 For a reviewed physical setup, the equivalent driver is
 `SMC100Motor(resource, axis=1, profile=SafetyProfile.from_json(path))`.
 `MotorSequencer.scan(positions_mm, measure_callback, ...)` prevalidates the
-path and calls the detector after verified arrival and settling. It keeps
+path and calls the detector after verified arrival and settling. Moves require
+two of up to three READY positions to agree within the configured arrival
+tolerance and both to be within that tolerance of the target. Settling starts
+once arrival is confirmed. A communication or controller fault still goes
+through STOP and verification. The sequencer keeps
 callback results unmodified and retains completed results on failure. Detector
 callbacks need their own bounded waits and cancellation. `request_stop()`
 latches cancellation from another thread without performing I/O, and an external
