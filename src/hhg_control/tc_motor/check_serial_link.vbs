@@ -33,6 +33,7 @@ If WScript.Arguments.Count = 0 Then
         "2 - Repeat the reference VISA workload for two minutes" & vbCrLf & _
         "3 - Compare query order (up to about 10 minutes)" & vbCrLf & _
         "4 - Compare first query in paired sessions (up to about 7 minutes)" & vbCrLf & _
+        "5 - Check readback after reopening on corruption (up to about 4 minutes)" & vbCrLf & _
         "All checks only read controller information.", "Choose TC motor link check", "4")
     Select Case choice
         Case "": WScript.Quit 0
@@ -40,8 +41,9 @@ If WScript.Arguments.Count = 0 Then
         Case "2": mode = "check-link-reference"
         Case "3": mode = "check-link-sequence"
         Case "4": mode = "check-link-paired"
+        Case "5": mode = "check-link-reopen"
         Case Else
-            MsgBox "Enter 1, 2, 3, or 4.", vbExclamation, "TC motor link check"
+            MsgBox "Enter 1, 2, 3, 4, or 5.", vbExclamation, "TC motor link check"
             WScript.Quit 1
     End Select
 ElseIf WScript.Arguments.Count = 2 Then
@@ -50,6 +52,7 @@ ElseIf WScript.Arguments.Count = 2 Then
         Case "full": mode = "check-link-software"
         Case "sequence": mode = "check-link-sequence"
         Case "paired": mode = "check-link-paired"
+        Case "reopen": mode = "check-link-reopen"
         Case Else: WScript.Quit 1
     End Select
 End If
