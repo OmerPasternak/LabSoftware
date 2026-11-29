@@ -17,6 +17,8 @@ Double-click `check_serial_link.vbs` and enter **21**. It uses controller addres
 2. **Reference VISA:** runs only the captured TS and TP query workload for two minutes.
 3. **Query order comparison.** Compares three status and position query
    sequences on the same VISA path. Allow about 10 minutes if all phases finish.
+4. **Paired first-query comparison.** Tests whether a leading position query
+   affects later replies. Allow about seven minutes.
 
 Choose **3** to investigate the recurring burst failure. It saves one
 `reports/TC_motor_visa_sequence_*.json` and prints the path. It uses Windows
@@ -24,6 +26,27 @@ PowerShell and the installed VISA runtime. Modes 1 and 2 use the project Python
 environment. The earlier Python full investigation is still available via
 `check_serial_link --physical --port 21 --transport comprehensive` when
 invoked as a module using the project Python environment.
+
+### Compare the first query in paired sessions
+
+Use **4** with the controller powered and the stage stationary. The November 29
+query-order report reproduced the same corruption in all three phases,
+including the status-only phase. The first bad status reply occurred at
+session query/status indexes 6/5, 9/9, and 9/8, respectively.
+
+Each of 20 pairs runs `TP + 8×TS + TP` and `TS + 8×TS + TP` in fresh sessions.
+Odd pairs start with the TP-first session and even pairs start with the TS-first
+session. Both use lock-after-open, synchronous LF reads and a one-second send
+gap. A bad reply ends its session. The next planned session starts only after
+successful cleanup, and an open, lock, configuration or cleanup failure ends
+the test. Only `1TP` and `1TS` are sent. `TS` reads and clears the error buffer.
+
+Send the saved `reports/TC_motor_visa_paired_*.json` file. Each run records its
+pair number, query sequence, replies and any failure. Compare failures on
+commands 2–10 between arms and count first-command failures separately, since
+those sessions never reach the shared commands. A repeatable excess after the
+leading TP implicates that first exchange as a risk factor. A similar rate
+weakens that explanation, and a clean run establishes only the tested exposure.
 
 ### Compare query order
 

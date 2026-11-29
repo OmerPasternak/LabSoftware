@@ -3,7 +3,8 @@ param(
     [switch]$Physical,
     [switch]$LockAfterOpen,
     [switch]$FullComparison,
-    [switch]$SequenceComparison
+    [switch]$SequenceComparison,
+    [switch]$PairedComparison
 )
 
 $ErrorActionPreference = 'Stop'
@@ -276,11 +277,13 @@ function Save-NiMaxReport($Report, [string]$OutputPath) {
 
 function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
                                 [int]$StatusReads = 20, [int]$Windows = 20, [int]$GapMs = 1000,
-                                [switch]$LockAfterOpen, [switch]$FullComparison, [switch]$SequenceComparison) {
+                                [switch]$LockAfterOpen, [switch]$FullComparison, [switch]$SequenceComparison,
+                                [switch]$PairedComparison) {
     # The only instrument writes are the fixed TS and TP queries below.
     $resource = "ASRL${PortNumber}::INSTR"
-    $compare = $FullComparison -or $SequenceComparison
-    $reportType = if ($SequenceComparison) { 'tc_motor_visa_sequence_comparison' }
+    $compare = $FullComparison -or $SequenceComparison -or $PairedComparison
+    $reportType = if ($PairedComparison) { 'tc_motor_visa_paired_comparison' }
+                  elseif ($SequenceComparison) { 'tc_motor_visa_sequence_comparison' }
                   elseif ($FullComparison) { 'tc_motor_visa_software_comparison' }
                   else { 'tc_motor_native_visa_comparison' }
     $report = [ordered]@{
@@ -300,7 +303,21 @@ function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
     $mixedCommands = @('1TP') + (@('1TS') * 8) + @('1TP')
     $phases = @(@{ name = 'status_only_lf'; commands = @('1TS') * $StatusReads; windows = 1; counted = $false;
                    deferred = [bool]$LockAfterOpen; async = $false })
-    if ($SequenceComparison) {
+    if ($PairedComparison) {
+        $report.planned_pairs = $Windows
+        $statusFirstCommands = @('1TS') + $mixedCommands[1..9]
+        $phases = @(
+            for ($pair = 1; $pair -le $Windows; $pair++) {
+                # Reverse the order every pair. Use a new exclusive session for each arm.
+                $lead = if ($pair % 2 -eq 1) { @('TP', 'TS') } else { @('TS', 'TP') }
+                foreach ($first in $lead) {
+                    $commands = if ($first -eq 'TP') { $mixedCommands } else { $statusFirstCommands }
+                    @{ name = "${first}_first"; commands = $commands; pair = $pair
+                       windows = 1; deferred = $true; counted = $false; async = $false }
+                }
+            }
+        )
+    } elseif ($SequenceComparison) {
         # Match the mode 3 LF lock-after-open run and vary only command order/content.
         $phases = @(
             @{ name = 'position_first'; commands = $mixedCommands }
@@ -365,7 +382,12 @@ function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
                                trace_attributes = [bool]$phase.trace_attributes
                                exchanges = [Collections.Generic.List[object]]::new() }
             $report.runs.Add($run)
-            Write-Host "Running $($phase.name)..."
+            if ($PairedComparison) {
+                $run.pair = $phase.pair
+                Write-Host "Pair $($phase.pair)/$Windows, $($phase.name)..."
+            } else {
+                Write-Host "Running $($phase.name)..."
+            }
             for ($window = 1; $window -le $phase.windows; $window++) {
                 $handle = 0
                 $row = $null
@@ -460,13 +482,15 @@ function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
 
 if ($MyInvocation.InvocationName -ne '.') {
     if (-not $Physical) { throw 'Explicit -Physical authorization required for the query-only test.' }
-    if (($FullComparison -and $SequenceComparison) -or (($FullComparison -or $SequenceComparison) -and $LockAfterOpen)) {
+    $options = @($FullComparison, $SequenceComparison, $PairedComparison, $LockAfterOpen)
+    if (@($options | Where-Object { $_ }).Count -gt 1) {
         throw 'Choose only one comparison option.'
     }
     $folder = Join-Path $PSScriptRoot 'reports'
     [IO.Directory]::CreateDirectory($folder) | Out-Null
     $stamp = [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffffff'Z'")
-    $prefix = if ($SequenceComparison) { 'TC_motor_visa_sequence' }
+    $prefix = if ($PairedComparison) { 'TC_motor_visa_paired' }
+              elseif ($SequenceComparison) { 'TC_motor_visa_sequence' }
               elseif ($FullComparison) { 'TC_motor_visa_software' }
               else { 'TC_motor_native_visa' }
     $output = Join-Path $folder "${prefix}_${stamp}.json"
@@ -474,13 +498,13 @@ if ($MyInvocation.InvocationName -ne '.') {
     Write-Host "Query-only comparison on COM$Port, axis 1. Allow up to about $minutes minutes."
     try {
         $result = Invoke-NiMaxComparison $null $Port $output -LockAfterOpen:$LockAfterOpen `
-            -FullComparison:$FullComparison -SequenceComparison:$SequenceComparison
+            -FullComparison:$FullComparison -SequenceComparison:$SequenceComparison -PairedComparison:$PairedComparison
         if ($result.error) { Write-Host $result.error }
         if ($result.manager_cleanup_error) { Write-Host $result.manager_cleanup_error }
         Write-Host "Report saved: $output"
-        if (($FullComparison -or $SequenceComparison) -and -not $result.ok) { exit 1 }
+        if (($FullComparison -or $SequenceComparison -or $PairedComparison) -and -not $result.ok) { exit 1 }
     } catch {
         Write-Host "Diagnostic error: $($_.Exception.Message)"
-        if ($FullComparison -or $SequenceComparison) { exit 1 }
+        if ($FullComparison -or $SequenceComparison -or $PairedComparison) { exit 1 }
     }
 }

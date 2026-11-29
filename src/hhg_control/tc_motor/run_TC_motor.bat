@@ -4,6 +4,7 @@ set "PYTHONIOENCODING=utf-8"
 cd /d "%~dp0..\..\.."
 if /I "%~1"=="check-link-software" goto check_link_software
 if /I "%~1"=="check-link-sequence" goto check_link_sequence
+if /I "%~1"=="check-link-paired" goto check_link_paired
 if not exist ".venv\Scripts\python.exe" (
     echo The project .venv is missing. Set up the project environment first.
     pause
@@ -36,6 +37,10 @@ goto check_link_native
 
 :check_link_sequence
 set "native_comparison=-SequenceComparison"
+goto check_link_native
+
+:check_link_paired
+set "native_comparison=-PairedComparison"
 
 :check_link_native
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%~dp0check_ni_max_comparison.ps1" -Physical -Port "%~2" %native_comparison%

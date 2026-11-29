@@ -30,7 +30,7 @@ $api = @{
             throw 'Unexpected resource or overlapping sessions'
         }
         $expectedMode = if ($case -like 'full*') { @(1, 1, 0, 0, 0)[$wire.opens] }
-                        elseif ($lockAfterOpen -or $case -eq 'sequence') { 0 }
+                        elseif ($lockAfterOpen -or $case -in @('sequence', 'paired')) { 0 }
                         else { 1 }
         $expectedTimeout = if ($expectedMode -eq 0) { 0 } else { 300 }
         if ($accessMode -ne $expectedMode -or $timeoutMs -ne $expectedTimeout) {
@@ -86,7 +86,8 @@ $api = @{
         if (($case -eq 'lf_fault' -and $wire.term -eq 10) -or
             ($case -eq 'counted_fault' -and $wire.term -eq 13) -or
             ($case -eq 'full_recovery' -and $wire.opens -eq 2) -or
-            ($case -eq 'sequence' -and $wire.opens -eq 1 -and $wire.writes -eq 7)) {
+            ($case -eq 'sequence' -and $wire.opens -eq 1 -and $wire.writes -eq 7) -or
+            ($case -eq 'paired' -and $wire.opens -eq 1 -and $wire.writes -eq 6)) {
             $reply = [byte[]](0xB1, 0xD5, 0x05, 0x0A)
         }
         $wire.rx.AddRange($reply)
@@ -117,12 +118,15 @@ $api = @{
 }
 
 foreach ($case in @('success', 'lf_fault', 'counted_fault', 'close_fault', 'locked_after_open', 'lock_fault',
-                    'full_recovery', 'full_close_fault', 'sequence')) {
+                    'full_recovery', 'full_close_fault', 'sequence', 'paired')) {
     $wire = @{ open = $false; opens = 0; rx = [Collections.Generic.List[byte]]::new() }
     $lockAfterOpen = $case -in @('locked_after_open', 'lock_fault')
     $full = $case -like 'full*'
     $sequence = $case -eq 'sequence'
-    $null = Invoke-NiMaxComparison $api 21 (Join-Path $Folder "$case.json") 2 1 0 -LockAfterOpen:$lockAfterOpen -FullComparison:$full -SequenceComparison:$sequence
+    $paired = $case -eq 'paired'
+    $windows = if ($paired) { 2 } else { 1 }
+    $null = Invoke-NiMaxComparison $api 21 (Join-Path $Folder "$case.json") 2 $windows 0 `
+        -LockAfterOpen:$lockAfterOpen -FullComparison:$full -SequenceComparison:$sequence -PairedComparison:$paired
 }
 """,
         encoding="utf-8",
@@ -212,3 +216,19 @@ foreach ($case in @('success', 'lf_fault', 'counted_fault', 'close_fault', 'lock
     assert late["query_sequence"] == ["1TS"] * 7 + ["1TP", "1TS", "1TP"]
     assert late["exchanges"][5]["query_index"] == late["exchanges"][5]["ts_index"] == 6
     assert status["ok"] and late["ok"]
+
+    paired = report("paired")
+    runs = paired["runs"]
+    assert paired["report_type"] == "tc_motor_visa_paired_comparison"
+    assert paired["planned_pairs"] == 2 and paired["port_released"] and not paired["ok"]
+    assert [run["name"] for run in runs] == ["TP_first", "TS_first", "TS_first", "TP_first"]
+    assert [run["pair"] for run in runs] == [1, 1, 2, 2]
+    assert [run["valid_replies"] for run in runs] == [5, 10, 10, 10]
+    assert [run["ok"] for run in runs] == [False, True, True, True]
+    for run in runs:
+        assert run["visa_open"]["lock_after_open"] and not run["async_api"]
+        assert run["query_sequence"] == ["1" + run["name"][:2]] + ["1TS"] * 8 + ["1TP"]
+        assert [row["command"] for row in run["exchanges"]] == run["query_sequence"][:len(run["exchanges"])]
+        assert all(row["reads"][0]["requested"] == 64 for row in run["exchanges"])
+    fault = runs[0]["exchanges"][-1]
+    assert (fault["query_index"], fault["ts_index"], fault["rx_hex"]) == (6, 5, "B1 D5 05 0A")
