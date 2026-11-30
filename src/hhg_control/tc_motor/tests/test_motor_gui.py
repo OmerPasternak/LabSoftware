@@ -737,3 +737,16 @@ def test_motion_profile_serial_fault_requires_explicit_physical_recovery(
     assert "software STOP remains unverified" in panel.log.toPlainText()
     panel.close()
     qtbot.waitUntil(lambda: not panel.worker.isRunning())
+
+
+@pytest.mark.parametrize("operation,args", [("acknowledge_stop", ()), ("save_setup_report", ("report.json",))])
+def test_resume_and_report_can_follow_a_background_poll_but_not_motion(qtbot, operation, args):
+    worker = MotorWorker(lambda _: None)
+    worker._busy = True
+    worker._active_operation = "snapshot"
+    assert worker.can_submit_test
+    assert worker.submit(operation, *args)
+    assert worker._pending == (operation, args)
+    worker._pending = None
+    worker._active_operation = "move_to"
+    assert not worker.submit(operation, *args)

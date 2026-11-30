@@ -153,6 +153,8 @@ class MotorWorker(QThread):
         with self._condition:
             return self._test_slot_available()
 
+    AFTER_POLL_OPERATIONS = frozenset({"run_motor_test", "acknowledge_stop", "save_setup_report"})
+
     def submit(self, operation: str, *args) -> bool:
         """Allow an explicit test or cached inspection export to follow a background poll."""
         with self._condition:
@@ -161,7 +163,9 @@ class MotorWorker(QThread):
                 and self._sequencer is not None and self._sequencer.query_only
                 and not self._pending_disconnect and not self._pending_stop
             )
-            if operation == "run_motor_test":
+            if operation in self.AFTER_POLL_OPERATIONS:
+                # Like tests, these may follow (or replace) a lone background poll,
+                # so the GUI buttons do not blink with every 0.5 s status read.
                 if not self._test_slot_available():
                     return False
             elif self._pending is not None or (self._busy and not report_after_poll):

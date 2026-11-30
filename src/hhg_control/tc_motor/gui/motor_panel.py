@@ -429,8 +429,9 @@ class MotorPanel(QWidget):
         self.connect_button.setEnabled(editable)
         self.disconnect_button.setText("Disconnect" if inspection else "Stop && disconnect")
         self.disconnect_button.setEnabled(state.has_session and not self._closing)
+        idle_or_polling = self.worker.can_submit_test
         self.report_button.setEnabled(state.connected and not self._closing and (
-            inspection or (not state.communication_uncertain and not self._busy)
+            inspection or (not state.communication_uncertain and idle_or_polling)
         ))
         self.recovery_button.setVisible(state.connected and state.communication_uncertain
                                         and self._cleanup_uncertain and not inspection)
@@ -463,7 +464,7 @@ class MotorPanel(QWidget):
             stop_label = "Cancel test"
         self.stop_button.setText(stop_label)
         self.stop_button.setEnabled(test_kind is not None or (not inspection and (state.has_session or self._busy)))
-        self.resume_button.setEnabled(state.connected and self._stop_latched and not self._busy
+        self.resume_button.setEnabled(state.connected and self._stop_latched and idle_or_polling
                                       and not inspection and not self._closing and not self._cleanup_uncertain)
 
     def _cleanup_finished(self, success, message) -> None:
