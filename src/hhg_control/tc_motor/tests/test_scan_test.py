@@ -163,12 +163,12 @@ def test_large_steps_clip_to_profile_and_step_one_mm_up_and_down(fake_clock, tmp
     assert all(abs(row["position_mm"] - row["target_mm"]) <= 0.001 for row in up["steps"] + down["steps"])
     assert all(abs(b - a) <= 2 for a, b in zip([20.0] + moves, moves))
     assert motor.get_status().position_mm == pytest.approx(20)
-    assert any("using 10–45 mm" in m for m in messages)
+    assert any("using 10.000–45.000 mm" in m for m in messages)
 
 
 def test_large_steps_refuse_before_moving_when_profile_max_move_is_below_one_mm(fake_clock, tmp_path):
     from hhg_control.tc_motor.range_tests import LARGE_STEPS
-    with pytest.raises(MotorSafetyError, match="max_move_mm"):
+    with pytest.raises(MotorSafetyError, match="max_move_mm of at least"):
         _range_run(fake_clock, tmp_path, LARGE_STEPS, max_move=0.5)
 
 
@@ -193,3 +193,42 @@ def test_fine_scan_timing_covers_600_steps_and_reports_duration(fake_clock, tmp_
     assert report["summary"]["worst_arrival_error_mm"] <= 0.00025
     assert motor.get_status().position_mm == pytest.approx(20)
     assert any("Fine scan timing: 600 steps" in m for m in messages)
+
+
+def test_lab_profile_connects_and_plans_every_range_test_with_the_real_encoder_step():
+    """The committed lab profile must pass connect checks and every range-test plan."""
+    from pathlib import Path
+    from hhg_control.tc_motor import range_tests
+    from hhg_control.tc_motor.drivers.smc100 import SafetyProfile, SMC100Motor
+    from hhg_control.tc_motor.recovery_selftest import _ScriptedLine
+    path = Path(range_tests.__file__).parent / "profiles" / "TC_motor_LTA-HS_COM21_profile.json"
+    profile = SafetyProfile.from_json(path)
+    line = _ScriptedLine()
+    line.replies.update({"VE": "SMC_CC - Controller-driver version  3. 1. 2", "SU?": "3.53932e-05",
+                         "VA?": "5", "AC?": "20", "SL?": "0", "SR?": "50", "TP": "19.99997"})
+    driver = SMC100Motor("COM21", profile=profile, transport_factory=lambda: line)
+    driver.connect()
+    assert driver.motion_enabled
+    seq = sequencer.MotorSequencer(driver)
+    margin = 3.53932e-05 / 2
+    for kind in (range_tests.LARGE_STEPS, range_tests.FREE_RUN, range_tests.FINE_SCAN):
+        phases, described = range_tests._plan(seq, kind, 19.99997, 2, margin)
+        assert phases
+    _, large = range_tests._plan(seq, range_tests.LARGE_STEPS, 19.99997, 1, margin)
+    assert large["used_range_mm"] == [10.0, 49.499] and large["steps"] == 78
+    _, free = range_tests._plan(seq, range_tests.FREE_RUN, 19.99997, 1, margin)
+    assert free["hops_per_leg"] == 1
+
+
+def test_range_targets_stay_inside_limits_with_a_real_encoder_step(fake_clock, tmp_path):
+    from hhg_control.tc_motor.range_tests import FREE_RUN
+    motor = MockMotor(MotorLimits(5, 45, 5, 20, 1), initial_position_mm=20, clock=fake_clock.monotonic)
+    motor.inspection_settings = {"SU": 3.53932e-05}
+    seq = sequencer.MotorSequencer(motor)
+    seq._stop_event = FakeClockEvent(fake_clock)
+    seq.connect()
+    path = tmp_path / "free.json"
+    run_motor_test(seq, FREE_RUN, seconds=0, poll_s=0, cycles=1, timeout_s=30, settle_s=0,
+                   cancel=Event(), path=path, progress=lambda _m: None, on_position=lambda _s: None)
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["outcome"] == "passed" and report["plan"]["used_range_mm"] == [10.0, 44.999]

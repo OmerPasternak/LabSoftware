@@ -38,9 +38,12 @@ def _grid(low: float, high: float, step: float) -> list[float]:
     return [round(low + i * step, 9) for i in range(count + 1)]
 
 
-def _clip(seq, requested: tuple[float, float]) -> tuple[float, float]:
+def _clip(seq, requested: tuple[float, float], margin: float) -> tuple[float, float]:
+    """Clip to the reviewed limits, kept inside them by the encoder rounding margin (to 1 µm)."""
     limits = seq.limits
-    return max(requested[0], limits.min_position_mm), min(requested[1], limits.max_position_mm)
+    low = max(requested[0], ceil((limits.min_position_mm + margin) * 1000 - 1e-6) / 1000)
+    high = min(requested[1], floor((limits.max_position_mm - margin) * 1000 + 1e-6) / 1000)
+    return low, high
 
 
 def _plan(seq, kind: str, anchor: float, cycles: int, margin: float) -> tuple[list[dict], dict]:
@@ -51,7 +54,7 @@ def _plan(seq, kind: str, anchor: float, cycles: int, margin: float) -> tuple[li
         raise MotorSafetyError("The reviewed max_move_mm is too small for any move.")
     if kind == FINE_SCAN:
         low, high = FINE_RANGE_MM
-        if low < limits.min_position_mm or high > limits.max_position_mm:
+        if low - margin < limits.min_position_mm or high + margin > limits.max_position_mm:
             raise MotorSafetyError(f"The fine scan range {low}–{high} mm is outside the reviewed limits.")
         points = _grid(low, high, FINE_STEP_MM)
         scan_phases = [{"name": "fine scan", "targets_mm": points[1:], "timed": True,
@@ -60,14 +63,15 @@ def _plan(seq, kind: str, anchor: float, cycles: int, margin: float) -> tuple[li
         described = {"requested_range_mm": list(FINE_RANGE_MM), "used_range_mm": [low, high],
                      "step_mm": FINE_STEP_MM, "steps": len(points) - 1}
     else:
-        low, high = _clip(seq, LARGE_RANGE_MM)
+        low, high = _clip(seq, LARGE_RANGE_MM, margin)
         if high - low < LARGE_STEP_MM:
             raise MotorSafetyError("The reviewed limits leave less than one 1 mm step inside 10–60 mm.")
         described = {"requested_range_mm": list(LARGE_RANGE_MM), "used_range_mm": [low, high],
                      "clipped_to_reviewed_limits": [low, high] != list(LARGE_RANGE_MM)}
         if kind == LARGE_STEPS:
             if LARGE_STEP_MM > max_hop:
-                raise MotorSafetyError("Raise max_move_mm in the reviewed profile above 1 mm for 1 mm steps.")
+                raise MotorSafetyError("1 mm steps need max_move_mm of at least 1.001 mm in the reviewed "
+                                       "profile (encoder rounding can add a fraction of a count).")
             points = _grid(low, high, LARGE_STEP_MM)
             scan_phases = [
                 {"name": "steps up", "targets_mm": points[1:], "timed": True},
@@ -125,7 +129,7 @@ def run_range_test(seq, kind, cycles, timeout_s, settle_s, cancel, report, progr
     blocks = report["phases"] = []
     if described.get("clipped_to_reviewed_limits"):
         low, high = described["used_range_mm"]
-        progress(f"Motor test: requested 10–60 mm; using {low:g}–{high:g} mm (reviewed profile limits).")
+        progress(f"Motor test: requested 10–60 mm; using {low:.3f}–{high:.3f} mm (reviewed profile limits).")
     original_tolerance = seq.position_tolerance_mm
     try:
         for phase in phases:
