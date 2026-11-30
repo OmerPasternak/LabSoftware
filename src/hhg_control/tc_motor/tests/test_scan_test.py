@@ -215,7 +215,9 @@ def test_lab_profile_connects_and_plans_every_range_test_with_the_real_encoder_s
         phases, described = range_tests._plan(seq, kind, 19.99997, 2, margin)
         assert phases
     _, large = range_tests._plan(seq, range_tests.LARGE_STEPS, 19.99997, 1, margin)
-    assert large["used_range_mm"] == [10.0, 49.499] and large["steps"] == 78
+    assert large["used_range_mm"] == [10.0, 29.999] and large["steps"] == 38
+    # Stage-jam incident (2026-11-30): keep well below the driven stage's end.
+    assert profile.limits.max_position_mm <= 30.0
     _, free = range_tests._plan(seq, range_tests.FREE_RUN, 19.99997, 1, margin)
     assert free["hops_per_leg"] == 1
 
