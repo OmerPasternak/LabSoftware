@@ -57,6 +57,7 @@ class MotorSequencer:
         self._stop_generation = 0
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
+        self._inspection_status: MotorStatus | None = None
 
     @staticmethod
     def _positive(value: float, name: str) -> float:
@@ -114,31 +115,48 @@ class MotorSequencer:
     def connect(self) -> MotorInfo:
         """Connect without clearing STOP, homing, zeroing, or changing settings."""
         with self._operation():
+            if not self.is_connected:
+                self._inspection_status = None
             return self.driver.connect()
 
     def snapshot(self) -> MotorStatus:
         """Read one status on the I/O owner; do not poll concurrently with moves."""
         with self._operation():
-            return self.driver.get_status()
+            status = self.driver.get_status()
+            if self.query_only:
+                self._inspection_status = status
+            return status
 
     def setup_report(self) -> dict:
         """Inspect current state without motion; keep native units explicitly unverified.
 
-        Settings are the last connection/preflight readbacks, not fresh settings
-        queries. This report is diagnostic evidence, never a motion profile or
-        proof of mounted clearance, mm calibration, or physical acceptance.
+        Settings come from connection/preflight readbacks. Query-only sessions
+        use their cached snapshot so a report can be saved after a serial fault.
         """
         with self._operation():
-            status = self.driver.get_status()
             info = self.driver.info
-            if info is None:
+            if info is None or not self.is_connected:
                 raise MotorError("Connect before collecting a setup report.")
+            uncertain = self.communication_uncertain
+            if self.query_only:
+                status = None if uncertain else self._inspection_status
+            else:
+                status = self.driver.get_status()
+            if status is None:
+                reference_check = "Current READY status is unconfirmed. Do not infer reference from position alone."
+            elif status.is_ready:
+                reference_check = "Controller reports READY; physical reference/zero still needs review."
+            else:
+                reference_check = "Controller does not report READY. Do not infer reference from position alone."
             return {
                 "schema_version": 1,
                 "report_type": "tc_motor_setup_inspection",
                 "created_utc": datetime.now(timezone.utc).isoformat(),
                 "identity": asdict(info),
-                "status": asdict(status),
+                "status": asdict(status) if status is not None else None,
+                "status_source": "Last completed inspection snapshot" if self.query_only else "Fresh readback",
+                "last_successful_status": asdict(self._inspection_status) if self._inspection_status is not None else None,
+                "communication_uncertain": uncertain,
                 "native_settings": self.inspection_settings,
                 "transport": dict(getattr(self.driver, "transport_details", {})),
                 "settings_source": "Last connection/preflight readbacks; not re-queried for export.",
@@ -151,13 +169,9 @@ class MotorSequencer:
                 "reviewed_limits": asdict(self.limits) if self.limits is not None else None,
                 "motion_profile_enabled": self.motion_enabled,
                 "stop_latched": self.stop_requested,
-                "move_permitted_now": bool(self.motion_enabled and status.is_ready
+                "move_permitted_now": bool(status is not None and self.motion_enabled and status.is_ready
                                            and not status.is_moving and not self.stop_requested),
-                "reference_check": (
-                    "Controller reports READY; physical reference/zero still needs review."
-                    if status.is_ready else
-                    "Controller does not report READY. Do not infer reference from position alone."
-                ),
+                "reference_check": reference_check,
                 "homing_supported": False,
                 "homing_note": "Home type/speed/timeout are not collected. Homing needs a separate reviewed procedure.",
                 "not_proven_by_report": [

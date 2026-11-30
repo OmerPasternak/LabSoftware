@@ -45,7 +45,8 @@ class LabviewInspectionMotor(SMC100Motor):
         """Expose the session and recovery counts and latest recovered exchange."""
         return {**super().transport_details, "inspection_window_renewals": self._renewals,
                 "inspection_recovery_count": self._recoveries,
-                "inspection_recovery": self.recovered_exchange}
+                "inspection_recovery": self.recovered_exchange,
+                "inspection_last_exchange": dict(getattr(self._transport, "last_exchange", {}))}
 
     def connect(self) -> MotorInfo:
         """Inspect identity and settings, with one fresh attempt after corrupt bytes."""
@@ -116,9 +117,9 @@ class LabviewInspectionMotor(SMC100Motor):
                 return super().get_status()
             if self.stop_requested:
                 raise MotorError("Inspection read cancelled.")
-            if not self._fault and not self.communication_uncertain and not self._last_status_moving:
-                self._renew_window()
             try:
+                if not self._fault and not self.communication_uncertain and not self._last_status_moving:
+                    self._renew_window()
                 return self._read_snapshot()
             except MotorError as original:
                 if self._last_status_moving or not self._can_recover(original):

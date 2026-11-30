@@ -461,6 +461,70 @@ def test_labview_inspection_renewal_refuses_changed_identity():
     assert peer.commands[begin:] == ["1VE", "1ZX?"]
 
 
+@pytest.mark.parametrize("faults", [1, 2])
+def test_inspection_report_waits_for_poll_and_saves_identity_fault_evidence(
+    qtbot, motor_window, monkeypatch, tmp_path, faults,
+):
+    peer = SyntheticSerial()
+    peer.last_exchange = {}
+    driver = LabviewInspectionMotor("COM21", transport_factory=lambda: peer)
+    panel = motor_window(lambda _: MotorSequencer(driver))
+    panel.poll_timer.setInterval(60_000)
+    panel.mode_combo.setCurrentText("Physical")
+    panel.transport_combo.setCurrentIndex(panel.transport_combo.findData(LABVIEW_INSPECTION))
+    qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
+
+    frame = "26 2b c5 51 05 b5 48 53 0d"
+    entered, release = threading.Event(), threading.Event()
+    motor_window.gates.append(release)
+    query = peer.query
+    attempts = 0
+
+    def read(command):
+        nonlocal attempts
+        if command == "1ZX?":
+            attempts += 1
+            if attempts == 1:
+                entered.set()
+                assert release.wait(3)
+            if attempts <= faults:
+                peer.commands.append(command)
+                peer.last_exchange = {"command": command, "rx_hex": frame}
+                raise InvalidSerialBytes(f"RX hex={frame}")
+        return query(command)
+
+    target = tmp_path / "inspection.json"
+    monkeypatch.setattr(peer, "query", read)
+    monkeypatch.setattr(driver, "FAULT_QUIET_S", 0)
+    monkeypatch.setattr("hhg_control.tc_motor.gui.motor_panel.QFileDialog.getSaveFileName",
+                        lambda *_args: (str(target), "JSON (*.json)"))
+    begin = len(peer.commands)
+    assert panel.worker.submit("snapshot")
+    try:
+        qtbot.waitUntil(entered.is_set)
+        assert panel.report_button.isEnabled() and panel.worker.is_busy
+        qtbot.mouseClick(panel.report_button, Qt.MouseButton.LeftButton)
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: "Setup report saved:" in panel.log.toPlainText() and not panel.worker.is_busy)
+    report = json.loads(target.read_text(encoding="utf-8"))
+    assert attempts == 2 and panel.report_button.isEnabled()
+    assert report["last_successful_status"]["native_position"] == 2
+    assert report["status_source"] == "Last completed inspection snapshot"
+    expected = ["1VE", "1ZX?"] * 2
+    if faults == 1:
+        expected += ["1TS", "1TP", "1TP"]
+        assert report["status"]["native_position"] == 2
+        assert report["transport"]["inspection_recovery"]["wire"]["rx_hex"] == frame
+        assert panel.poll_timer.isActive() and not report["communication_uncertain"]
+    else:
+        assert report["status"] is None and report["communication_uncertain"]
+        assert report["transport"]["inspection_last_exchange"]["rx_hex"] == frame
+        assert not panel.poll_timer.isActive()
+    assert peer.commands[begin:] == expected
+
+
 @pytest.mark.parametrize(("stationary_reads", "confirmed"), [
     (["2.125", "2.125000"], 2.125),
     (["2.125", "9", "2.125"], 2.125),

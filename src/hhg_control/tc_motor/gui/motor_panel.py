@@ -360,8 +360,9 @@ class MotorPanel(QWidget):
         self.connect_button.setEnabled(editable)
         self.disconnect_button.setText("Disconnect" if inspection else "Stop && disconnect")
         self.disconnect_button.setEnabled(state.has_session and not self._closing)
-        self.report_button.setEnabled(state.connected and not state.communication_uncertain
-                                      and not self._busy and not self._closing)
+        self.report_button.setEnabled(state.connected and not self._closing and (
+            inspection or (not state.communication_uncertain and not self._busy)
+        ))
         self.recovery_button.setVisible(state.connected and state.communication_uncertain
                                         and self._cleanup_uncertain and not inspection)
         self.recovery_button.setEnabled(not self._busy and not self._closing)

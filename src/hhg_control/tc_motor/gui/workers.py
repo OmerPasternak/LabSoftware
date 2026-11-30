@@ -98,6 +98,7 @@ class MotorWorker(QThread):
         self._pending_disconnect = False
         self._shutdown_on_disconnect = False
         self._busy = False
+        self._active_operation = None
         self._stop_generation = 0
         self._poll_faulted = False
         self._logged_inspection_recovery = None
@@ -114,9 +115,14 @@ class MotorWorker(QThread):
         return self._cancel.is_set()
 
     def submit(self, operation: str, *args) -> bool:
-        """Accept one explicit action; refuse queueing behind any active action."""
+        """Accept one action, or let a cached inspection export follow a running poll."""
         with self._condition:
-            if self._busy or self._pending is not None:
+            report_after_poll = (
+                operation == "save_setup_report" and self._active_operation == "snapshot"
+                and self._sequencer is not None and self._sequencer.query_only
+                and not self._pending_disconnect and not self._pending_stop
+            )
+            if self._pending is not None or (self._busy and not report_after_poll):
                 return False
             if operation == "snapshot" and self._poll_faulted:
                 return False
@@ -301,7 +307,8 @@ class MotorWorker(QThread):
                 else:
                     item = self._pending
                     self._pending = None
-            operation, args = item
+                operation, args = item
+                self._active_operation = operation
             should_exit = False
             try:
                 should_exit = self._execute(operation, args)
@@ -321,6 +328,7 @@ class MotorWorker(QThread):
                 self._publish_connection()
             finally:
                 with self._condition:
+                    self._active_operation = None
                     self._busy = bool(self._pending_disconnect or self._pending_stop or
                                       self._pending is not None)
                     busy = self._busy

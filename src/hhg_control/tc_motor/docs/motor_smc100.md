@@ -84,11 +84,15 @@ The original corruption remains in the report and makes the overall run fail.
    reference, position, status, encoder increment, speed, acceleration, limits
    and compensation. Position is shown in controller units with mm unverified.
    Motion stays locked with a blank profile.
-3. Use **Save setup report…** while connected and idle. It saves a fresh status
-   and position plus the latest cached settings (`SU`, `VA`, `AC`, `SL`,
+3. Use **Save setup report…** while connected. It saves the latest cached
+   settings (`SU`, `VA`, `AC`, `SL`,
    `SR`, `BA`, `BH`). Record the instrument label and calibration/control
    report separately. The export cannot overwrite the active safety profile,
    and it identifies whether the source is Mock or Physical.
+   **VISA (LabVIEW inspection)** exports the last completed snapshot without
+   additional serial queries, even after polling pauses. When communication
+   is uncertain, current status is blank and the last successful status is
+   separate. Other modes take fresh readback while idle.
 
 **VISA (LabVIEW inspection)** is a separate inspection-only option. It reads in
 short exclusive windows using LabVIEW-style timing. Each poll sends one
@@ -97,7 +101,9 @@ position only when two of up to three new readings agree in controller units.
 If all three differ, the display shows that position is unconfirmed and polling
 continues. Each poll can retry one eligible corrupt reply after a 300 ms quiet
 period, reopening the port exclusively, verifying identity and taking fresh
-readings. The activity log records each successful recovery and the setup
+readings. The retry also covers an identity query whose reply is corrupt.
+A valid reply that identifies a different controller or stage ends polling.
+The activity log records each successful recovery and the setup
 report includes their count and the latest corrupt exchange. A failed retry,
 timeout, setting drift, identity change or failed cleanup pauses polling.
 This mode never commands
