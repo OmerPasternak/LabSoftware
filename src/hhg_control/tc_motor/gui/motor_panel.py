@@ -13,8 +13,18 @@ from PyQt6.QtWidgets import (
 )
 
 from hhg_control.tc_motor.scan_test import (
-    ENDURANCE, MOCK_FAULTS, MOTION_TESTS, PACE_MATRIX, RECOVERY_CHECK, SHORT_MOVE,
+    ENDURANCE, FINE_SCAN, FREE_RUN, LARGE_STEPS, MOCK_FAULTS, MOTION_TESTS, PACE_MATRIX, RECOVERY_CHECK,
+    SHORT_MOVE,
 )
+
+RANGE_WARNINGS = {
+    LARGE_STEPS: "The stage will travel across 10–60 mm (clipped to the reviewed profile limits) in 1 mm steps, "
+                 "up and back down, then return to its current location. ",
+    FREE_RUN: "The stage will travel back and forth across 10–60 mm (clipped to the reviewed profile limits) "
+              "without stopping between steps, then return to its current location. ",
+    FINE_SCAN: "The stage will travel to 24.6 mm, scan to 25.2 mm in 0.001 mm steps (about 15 minutes), "
+               "then return to its current location. ",
+}
 
 from .workers import LABVIEW_INSPECTION, ConnectionSettings, ConnectionState, MotorWorker, create_sequencer
 
@@ -147,6 +157,9 @@ class MotorPanel(QWidget):
         self.test_combo.addItem("Offline fault containment", MOCK_FAULTS)
         self.test_combo.addItem("Supervised short moves", SHORT_MOVE)
         self.test_combo.addItem("Scan pace and step-size matrix", PACE_MATRIX)
+        self.test_combo.addItem("Large steps: 10–60 mm in 1 mm steps, up and down", LARGE_STEPS)
+        self.test_combo.addItem("Free run: back and forth across 10–60 mm", FREE_RUN)
+        self.test_combo.addItem("Fine scan timing: 24.6–25.2 mm in 0.001 mm steps", FINE_SCAN)
         self.test_combo.currentIndexChanged.connect(self._refresh_controls)
         self.test_button = QPushButton("Run selected test…")
         self.test_button.clicked.connect(self._start_motor_test)
@@ -272,10 +285,15 @@ class MotorPanel(QWidget):
                                                    cycles, 1, 30)
             if not accepted:
                 return
+        if kind == FREE_RUN:
+            cycles, accepted = QInputDialog.getInt(self, "Free run", "Round trips across the range", cycles, 1, 30)
+            if not accepted:
+                return
         if kind in MOTION_TESTS:
             answer = QMessageBox.question(
                 self, "Start supervised TC motor motion?",
-                "The stage will move in both directions around its current location. "
+                (RANGE_WARNINGS.get(kind) or
+                 "The stage will move in both directions around its current location. ") +
                 "Check the mounted clearance and keep the independent stop available.\n\n"
                 "Start the supervised physical test now?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,

@@ -31,6 +31,8 @@ def fake_clock(monkeypatch):
     clock.monotonic = lambda: clock.now
     monkeypatch.setattr(scan_test, "time", clock)
     monkeypatch.setattr(sequencer, "time", clock)
+    from hhg_control.tc_motor import range_tests
+    monkeypatch.setattr(range_tests, "time", clock)
     return clock
 
 
@@ -132,3 +134,62 @@ def test_recovery_check_live_part_counts_recovered_replies(tmp_path, monkeypatch
     assert live["recoveries"][0]["rejected"][0]["wire"]["rx_hex"]
     during = report["reply_recoveries_during_test"]
     assert during["recovered"] == live["recovered_replies"] and len(during["entries"]) == during["recovered"]
+
+
+def _range_run(fake_clock, tmp_path, kind, *, max_move=2.0, cycles=1):
+    from hhg_control.tc_motor import range_tests  # noqa: F401
+    motor = MockMotor(MotorLimits(5, 45, 5, 20, max_move), initial_position_mm=20, clock=fake_clock.monotonic)
+    seq = sequencer.MotorSequencer(motor)
+    seq._stop_event = FakeClockEvent(fake_clock)
+    seq.connect()
+    moves = []
+    original = motor.move_to
+    motor.move_to = lambda target: (moves.append(target), original(target))[1]
+    path = tmp_path / f"{kind}.json"
+    messages = []
+    run_motor_test(seq, kind, seconds=0, poll_s=0, cycles=cycles, timeout_s=30, settle_s=0,
+                   cancel=Event(), path=path, progress=messages.append, on_position=lambda _s: None)
+    return json.loads(path.read_text(encoding="utf-8")), moves, motor, messages
+
+
+def test_large_steps_clip_to_profile_and_step_one_mm_up_and_down(fake_clock, tmp_path):
+    from hhg_control.tc_motor.range_tests import LARGE_STEPS
+    report, moves, motor, messages = _range_run(fake_clock, tmp_path, LARGE_STEPS)
+    assert report["outcome"] == "passed"
+    assert report["plan"]["used_range_mm"] == [10.0, 45.0] and report["plan"]["clipped_to_reviewed_limits"]
+    up, down = [p for p in report["phases"] if p["name"].startswith("steps")]
+    assert [row["target_mm"] for row in up["steps"]] == [float(x) for x in range(11, 46)]
+    assert [row["target_mm"] for row in down["steps"]] == [float(x) for x in range(44, 9, -1)]
+    assert all(abs(row["position_mm"] - row["target_mm"]) <= 0.001 for row in up["steps"] + down["steps"])
+    assert all(abs(b - a) <= 2 for a, b in zip([20.0] + moves, moves))
+    assert motor.get_status().position_mm == pytest.approx(20)
+    assert any("using 10–45 mm" in m for m in messages)
+
+
+def test_large_steps_refuse_before_moving_when_profile_max_move_is_below_one_mm(fake_clock, tmp_path):
+    from hhg_control.tc_motor.range_tests import LARGE_STEPS
+    with pytest.raises(MotorSafetyError, match="max_move_mm"):
+        _range_run(fake_clock, tmp_path, LARGE_STEPS, max_move=0.5)
+
+
+def test_free_run_splits_legs_by_max_move_and_reports_leg_times(fake_clock, tmp_path):
+    from hhg_control.tc_motor.range_tests import FREE_RUN
+    report, moves, motor, _ = _range_run(fake_clock, tmp_path, FREE_RUN, cycles=2)
+    legs = [p for p in report["phases"] if p["name"].startswith("leg")]
+    assert [leg["name"] for leg in legs] == ["leg up 1", "leg down 1", "leg up 2", "leg down 2"]
+    assert all(leg["distance_mm"] == 35 and leg["duration_s"] > 0 for leg in legs)
+    assert report["plan"]["hops_per_leg"] == 18 and "raise it" in report["plan"]["note"]
+    assert motor.get_status().position_mm == pytest.approx(20)
+
+
+def test_fine_scan_timing_covers_600_steps_and_reports_duration(fake_clock, tmp_path):
+    from hhg_control.tc_motor.range_tests import FINE_SCAN
+    report, _, motor, messages = _range_run(fake_clock, tmp_path, FINE_SCAN)
+    fine = report["summary"]["fine_scan"]
+    assert fine["steps"] == 600 and fine["range_mm"] == [24.6, 25.2]
+    assert fine["total_duration_s"] > 0 and fine["step_time_s"]["median"] > 0
+    scan = [p for p in report["phases"] if p["name"] == "fine scan"][0]
+    assert scan["steps"][-1]["target_mm"] == 25.2
+    assert report["summary"]["worst_arrival_error_mm"] <= 0.00025
+    assert motor.get_status().position_mm == pytest.approx(20)
+    assert any("Fine scan timing: 600 steps" in m for m in messages)

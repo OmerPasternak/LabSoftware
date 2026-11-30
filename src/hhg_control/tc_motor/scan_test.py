@@ -9,6 +9,7 @@ import time
 from .drivers.base import MotorError, MotorLimits, MotorSafetyError
 from .drivers.mock import MockMotor
 from .reporting import save_setup_report
+from .range_tests import FINE_SCAN, FREE_RUN, LARGE_STEPS, RANGE_TESTS, run_range_test
 from .sequencer import MotionAborted, MotorSequencer
 
 ENDURANCE = "link_endurance"
@@ -18,7 +19,7 @@ PACE_MATRIX = "pace_matrix"
 RECOVERY_CHECK = "reply_recovery_check"
 RECOVERY_LIVE_SECONDS = 300
 RECOVERY_LIVE_POLL_S = 0.05
-MOTION_TESTS = frozenset({SHORT_MOVE, PACE_MATRIX})
+MOTION_TESTS = frozenset({SHORT_MOVE, PACE_MATRIX}) | RANGE_TESTS
 STEP_SIZES = (0.001, 0.005, 0.01)
 DWELLS = (1.0, 0.5, 0.1, 0.0)
 TEST_MIN, TEST_MAX = 0.0, 100.0
@@ -269,8 +270,12 @@ def run_motor_test(seq, kind, *, seconds, poll_s, cycles, timeout_s, settle_s,
         elif kind in MOTION_TESTS:
             if not isinstance(cycles, int) or not 1 <= cycles <= 30:
                 raise ValueError("The test requires 1–30 reciprocal cycles per combination.")
-            _motion_test(seq, kind, cycles, timeout_s, settle_s, cancel, report,
-                         progress, on_position, lambda: save_setup_report(report, path))
+            if kind in RANGE_TESTS:
+                run_range_test(seq, kind, cycles, timeout_s, settle_s, cancel, report, progress,
+                               on_position, lambda: save_setup_report(report, path), _check_cancel)
+            else:
+                _motion_test(seq, kind, cycles, timeout_s, settle_s, cancel, report,
+                             progress, on_position, lambda: save_setup_report(report, path))
         else:
             raise ValueError("Unknown TC motor test.")
         report["outcome"] = "passed"
