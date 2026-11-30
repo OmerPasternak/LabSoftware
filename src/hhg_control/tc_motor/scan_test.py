@@ -253,6 +253,9 @@ def run_motor_test(seq, kind, *, seconds, poll_s, cycles, timeout_s, settle_s,
     save_setup_report(report, path)
     started = time.monotonic()
     problem = None
+    driver = getattr(seq, "driver", None)
+    recoveries_before = {id(entry) for entry in getattr(driver, "reply_recoveries", []) or []}
+    count_before = getattr(driver, "reply_recovery_count", 0)
     try:
         _check_cancel(cancel)
         if kind == MOCK_FAULTS:
@@ -281,6 +284,13 @@ def run_motor_test(seq, kind, *, seconds, poll_s, cycles, timeout_s, settle_s,
             report["communication_uncertain"] = seq.communication_uncertain
             report["last_transport_evidence"] = dict(getattr(seq.driver, "transport_details", {}))
     report["elapsed_s"] = time.monotonic() - started
+    if driver is not None and hasattr(driver, "reply_recovery_count"):
+        # The "transport" block above is a snapshot from the start; record the
+        # bad replies that were re-asked while this test itself ran.
+        report["reply_recoveries_during_test"] = {
+            "recovered": driver.reply_recovery_count - count_before,
+            "entries": [entry for entry in driver.reply_recoveries if id(entry) not in recoveries_before],
+        }
     try:
         save_setup_report(report, path)
     except OSError as save_error:

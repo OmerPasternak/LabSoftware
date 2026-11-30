@@ -306,7 +306,7 @@ class MotorPanel(QWidget):
     def _release_after_manual_verification(self) -> None:
         """Require a deliberate physical confirmation before releasing a failed port."""
         if not (self._connection.connected and self._connection.communication_uncertain
-                and self._cleanup_uncertain and not self._busy):
+                and self._cleanup_uncertain and not self._working):
             return
         answer, accepted = QInputDialog.getText(
             self,
@@ -391,6 +391,12 @@ class MotorPanel(QWidget):
         self._busy = self.worker.is_busy
         self._refresh_controls()
 
+    @property
+    def _working(self) -> bool:
+        """Busy with real work. A lone 0.5 s background poll does not count, so
+        controls never blink with each status read; actions queue behind it."""
+        return self._busy and not self.worker.can_submit_test
+
     def _show_stop_latch(self, latched) -> None:
         """Require a separate user acknowledgement after every STOP/disconnect."""
         self._stop_latched = self.worker.is_stop_latched
@@ -418,7 +424,7 @@ class MotorPanel(QWidget):
     def _refresh_controls(self) -> None:
         """Set GUI availability from cached state only."""
         state = self._connection
-        editable = not self._busy and not state.has_session and not self._closing
+        editable = not self._working and not state.has_session and not self._closing
         physical = self.mode_combo.currentText() == "Physical"
         inspection = self._uses_labview_inspection()
         test_mode = self._uses_test_mode()
@@ -435,7 +441,7 @@ class MotorPanel(QWidget):
         ))
         self.recovery_button.setVisible(state.connected and state.communication_uncertain
                                         and self._cleanup_uncertain and not inspection)
-        self.recovery_button.setEnabled(not self._busy and not self._closing)
+        self.recovery_button.setEnabled(not self._working and not self._closing)
         ready = self._status is not None and self._status.is_ready
         permitted = (state.connected and state.motion_enabled and self._units_verified
                      and not state.polling_paused and not state.communication_uncertain
@@ -454,9 +460,9 @@ class MotorPanel(QWidget):
         for widget in (self.target_spin, self.step_spin):
             widget.setEnabled(permitted and not test_mode)
         for widget in (self.timeout_spin, self.settle_spin):
-            widget.setEnabled(permitted and not self._busy)
+            widget.setEnabled(permitted and not self._working)
         for widget in (self.move_button, self.plus_button, self.minus_button):
-            widget.setEnabled(permitted and ready and not self._busy and not test_mode)
+            widget.setEnabled(permitted and ready and not self._working and not test_mode)
         stop_label = "STOP unavailable in inspection mode" if inspection else "STOP — keep servo holding"
         if test_mode and not inspection:
             stop_label = "STOP ALL — keep servo holding" if test_kind is None else "STOP ALL — stop test"

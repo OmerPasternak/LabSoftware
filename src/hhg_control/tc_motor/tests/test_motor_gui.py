@@ -750,3 +750,37 @@ def test_resume_and_report_can_follow_a_background_poll_but_not_motion(qtbot, op
     worker._pending = None
     worker._active_operation = "move_to"
     assert not worker.submit(operation, *args)
+
+
+@pytest.mark.parametrize("stop_latched", [False, True])
+def test_no_control_changes_state_during_a_background_poll(qtbot, motor_window, stop_latched):
+    """A 0.5 s status poll must never make any button or field blink."""
+    from PyQt6.QtWidgets import QAbstractButton, QAbstractSpinBox, QComboBox, QLineEdit
+    panel = motor_window()
+    connect_mock(qtbot, panel)
+    panel.poll_timer.stop()
+    qtbot.waitUntil(lambda: not panel.worker.is_busy, timeout=3000)
+    panel._show_busy(False)
+    if stop_latched:
+        panel._stop_latched = True
+    panel._refresh_controls()
+
+    def states():
+        widgets = [w for kind in (QAbstractButton, QAbstractSpinBox, QComboBox, QLineEdit)
+                   for w in panel.findChildren(kind)]
+        return {(type(w).__name__, w.objectName(), getattr(w, "text", lambda: "")(), i):
+                (w.isEnabled(), w.isVisible()) for i, w in enumerate(widgets)}
+
+    idle = states()
+    with panel.worker._condition:
+        panel.worker._busy = True
+        panel.worker._active_operation = "snapshot"
+    try:
+        panel._busy = True
+        panel._refresh_controls()
+        assert states() == idle
+    finally:
+        with panel.worker._condition:
+            panel.worker._busy = False
+            panel.worker._active_operation = None
+        panel._busy = False

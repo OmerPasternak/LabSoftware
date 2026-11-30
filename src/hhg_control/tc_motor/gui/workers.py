@@ -153,7 +153,10 @@ class MotorWorker(QThread):
         with self._condition:
             return self._test_slot_available()
 
-    AFTER_POLL_OPERATIONS = frozenset({"run_motor_test", "acknowledge_stop", "save_setup_report"})
+    AFTER_POLL_OPERATIONS = frozenset({
+        "run_motor_test", "acknowledge_stop", "save_setup_report",
+        "move_to", "move_relative", "release_after_manual_verification",
+    })
 
     def submit(self, operation: str, *args) -> bool:
         """Allow an explicit test or cached inspection export to follow a background poll."""

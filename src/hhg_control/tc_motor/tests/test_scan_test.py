@@ -130,3 +130,5 @@ def test_recovery_check_live_part_counts_recovered_replies(tmp_path, monkeypatch
     assert report["outcome"] == "passed"
     assert live["verified_pairs"] > 0 and live["recovered_replies"] > 0
     assert live["recoveries"][0]["rejected"][0]["wire"]["rx_hex"]
+    during = report["reply_recoveries_during_test"]
+    assert during["recovered"] == live["recovered_replies"] and len(during["entries"]) == during["recovered"]
