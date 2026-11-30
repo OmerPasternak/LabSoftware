@@ -13,7 +13,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from hhg_control.tc_motor.drivers.base import MotorError, MotorLimits, MotorSafetyError
 from hhg_control.tc_motor.drivers.labview_inspection import LABVIEW_INSPECTION, LabviewInspectionMotor
-from hhg_control.tc_motor.scan_test import ENDURANCE, MOCK_FAULTS, MOTION_TESTS, run_motor_test
+from hhg_control.tc_motor.scan_test import ENDURANCE, MOCK_FAULTS, MOTION_TESTS, RECOVERY_CHECK, run_motor_test
 from hhg_control.tc_motor.sequencer import MotionAborted
 
 
@@ -331,7 +331,15 @@ class MotorWorker(QThread):
             kind, path, seconds, poll_s, cycles, timeout_s, settle_s = args
             settings = self._connection_settings
             seq = self._sequencer
-            if kind != MOCK_FAULTS:
+            live_ready = bool(seq is not None and settings is not None and settings.transport == LABVIEW_INSPECTION
+                              and seq.is_connected and not self._poll_faulted and not seq.communication_uncertain)
+            if kind == RECOVERY_CHECK:
+                test_seq = seq if live_ready else None
+            elif kind == MOCK_FAULTS:
+                test_seq = None
+            else:
+                test_seq = seq
+            if kind not in (MOCK_FAULTS, RECOVERY_CHECK):
                 if seq is None or settings.transport != LABVIEW_INSPECTION or not seq.is_connected:
                     raise MotorSafetyError("Connect in TC motor test mode first.")
                 if self._poll_faulted or seq.communication_uncertain:
@@ -343,7 +351,7 @@ class MotorWorker(QThread):
             Path(path).parent.mkdir(exist_ok=True)
             self.activity.emit(f"Motor test report: {path}")
             try:
-                run_motor_test(seq if kind != MOCK_FAULTS else None, kind, seconds=seconds,
+                run_motor_test(test_seq, kind, seconds=seconds,
                                poll_s=poll_s, cycles=cycles, timeout_s=timeout_s, settle_s=settle_s,
                                cancel=self._test_cancel, path=path, progress=self.activity.emit,
                                on_position=self.status_ready.emit)
@@ -404,7 +412,9 @@ class MotorWorker(QThread):
                 message = f"{type(exc).__name__}: {exc}"
                 if operation == "snapshot":
                     self._poll_faulted = True
-                if operation == "run_motor_test" and args[0] == ENDURANCE:
+                if operation == "run_motor_test" and (args[0] == ENDURANCE or (
+                        args[0] == RECOVERY_CHECK and self._sequencer is not None
+                        and self._sequencer.communication_uncertain)):
                     self._poll_faulted = True
                 if operation == "connect" and self._sequencer is not None and not self._sequencer.is_connected:
                     self._sequencer = None

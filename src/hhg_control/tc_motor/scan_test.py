@@ -15,6 +15,9 @@ ENDURANCE = "link_endurance"
 MOCK_FAULTS = "mock_faults"
 SHORT_MOVE = "short_move"
 PACE_MATRIX = "pace_matrix"
+RECOVERY_CHECK = "reply_recovery_check"
+RECOVERY_LIVE_SECONDS = 300
+RECOVERY_LIVE_POLL_S = 0.05
 MOTION_TESTS = frozenset({SHORT_MOVE, PACE_MATRIX})
 STEP_SIZES = (0.001, 0.005, 0.01)
 DWELLS = (1.0, 0.5, 0.1, 0.0)
@@ -126,6 +129,45 @@ def _mock_faults(cancel, report) -> None:
             seq.disconnect()
 
 
+def _recovery_check(seq, cancel, report, progress) -> None:
+    """One click: offline re-ask cases, offline fault containment, then live read-only polling.
+
+    The live part runs only on a connected test-mode session. It polls TS/TP
+    on one session for RECOVERY_LIVE_SECONDS and records every re-asked reply.
+    """
+    from .recovery_selftest import run_recovery_selftest
+
+    progress("Recovery check 1/3: offline bad-reply re-ask cases.")
+    cases = report["recovery_selftest"] = run_recovery_selftest(cancel)
+    failed = [case["case"] for case in cases if not case["passed"]]
+    if failed:
+        raise MotorError("Offline re-ask self-check failed: " + "; ".join(failed))
+    progress(f"Recovery check 1/3 passed ({len(cases)} cases).")
+    progress("Recovery check 2/3: offline fault containment.")
+    _mock_faults(cancel, report)
+    progress("Recovery check 2/3 passed.")
+    if seq is None:
+        report["live"] = {"skipped": "Not connected in test mode; connect to include the live part."}
+        progress("Recovery check 3/3 skipped: connect in test mode to include live read-only polling.")
+        return
+    driver = seq.driver
+    start_count = getattr(driver, "reply_recovery_count", 0)
+    start_entries = len(getattr(driver, "reply_recoveries", []))
+    live = report["live"] = {"duration_s": RECOVERY_LIVE_SECONDS}
+    progress(f"Recovery check 3/3: {RECOVERY_LIVE_SECONDS} s read-only TS/TP polling on the live session.")
+    try:
+        _endurance(seq, RECOVERY_LIVE_SECONDS, RECOVERY_LIVE_POLL_S, cancel, report)
+    finally:
+        entries = list(getattr(driver, "reply_recoveries", []))[start_entries:]
+        pairs = report.get("endurance", {}).get("verified_pairs", 0)
+        live["verified_pairs"] = pairs
+        live["recovered_replies"] = getattr(driver, "reply_recovery_count", 0) - start_count
+        live["recoveries"] = entries
+        live["bad_replies_per_100_pairs"] = (100 * live["recovered_replies"] / pairs) if pairs else None
+    progress(f"Recovery check 3/3 passed: {live['verified_pairs']} status/position pairs, "
+             f"{live['recovered_replies']} bad replies recovered.")
+
+
 def _motion_test(seq, kind, cycles, timeout_s, settle_s, cancel, report, progress, on_position, checkpoint) -> None:
     """Validate all targets in mm before dispatching short reciprocal scans."""
     info = seq.driver.info
@@ -215,6 +257,8 @@ def run_motor_test(seq, kind, *, seconds, poll_s, cycles, timeout_s, settle_s,
         _check_cancel(cancel)
         if kind == MOCK_FAULTS:
             _mock_faults(cancel, report)
+        elif kind == RECOVERY_CHECK:
+            _recovery_check(seq, cancel, report, progress)
         elif kind == ENDURANCE:
             if not 1 <= seconds <= 28800 or not 0.05 <= poll_s <= 60:
                 raise ValueError("Endurance requires 1–28800 s duration and a 0.05–60 s poll interval.")

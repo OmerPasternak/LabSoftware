@@ -98,3 +98,35 @@ def test_acceptance_fault_button_workload_runs_without_physical_connection(tmp_p
         "before_dispatch", "after_dispatch", "moving", "arrival", "unverified_stop",
     ]
     assert all(case["passed"] for case in report["mock_cases"])
+
+
+def _run_recovery(seq, tmp_path):
+    path = tmp_path / "recovery.json"
+    messages = []
+    run_motor_test(seq, scan_test.RECOVERY_CHECK, seconds=0, poll_s=0, cycles=0, timeout_s=0, settle_s=0,
+                   cancel=Event(), path=path, progress=messages.append, on_position=lambda _s: None)
+    return json.loads(path.read_text(encoding="utf-8")), messages
+
+
+def test_recovery_check_runs_offline_parts_without_a_connection(tmp_path):
+    report, messages = _run_recovery(None, tmp_path)
+    assert report["outcome"] == "passed"
+    assert len(report["recovery_selftest"]) == 7
+    assert all(case["passed"] for case in report["recovery_selftest"])
+    assert all(case["passed"] for case in report["mock_cases"])
+    assert "skipped" in report["live"]
+    assert any("3/3 skipped" in message for message in messages)
+
+
+def test_recovery_check_live_part_counts_recovered_replies(tmp_path, monkeypatch):
+    from hhg_control.tc_motor import recovery_selftest
+    monkeypatch.setattr(scan_test, "RECOVERY_LIVE_SECONDS", 0.5)
+    driver, line = recovery_selftest._driver()
+    driver.connect()
+    line.corrupt_every = 4
+    seq = sequencer.MotorSequencer(driver)
+    report, _ = _run_recovery(seq, tmp_path)
+    live = report["live"]
+    assert report["outcome"] == "passed"
+    assert live["verified_pairs"] > 0 and live["recovered_replies"] > 0
+    assert live["recoveries"][0]["rejected"][0]["wire"]["rx_hex"]

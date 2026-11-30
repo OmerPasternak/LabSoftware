@@ -12,7 +12,9 @@ from PyQt6.QtWidgets import (
     QSpinBox, QVBoxLayout, QWidget,
 )
 
-from hhg_control.tc_motor.scan_test import ENDURANCE, MOCK_FAULTS, MOTION_TESTS, PACE_MATRIX, SHORT_MOVE
+from hhg_control.tc_motor.scan_test import (
+    ENDURANCE, MOCK_FAULTS, MOTION_TESTS, PACE_MATRIX, RECOVERY_CHECK, SHORT_MOVE,
+)
 
 from .workers import LABVIEW_INSPECTION, ConnectionSettings, ConnectionState, MotorWorker, create_sequencer
 
@@ -139,6 +141,8 @@ class MotorPanel(QWidget):
         self.test_group = QGroupBox("TC motor acceptance tests")
         test_row = QHBoxLayout(self.test_group)
         self.test_combo = QComboBox()
+        self.test_combo.addItem("One-click reply recovery check (offline + 5 min live read-only)",
+                                RECOVERY_CHECK)
         self.test_combo.addItem("Read-only link endurance", ENDURANCE)
         self.test_combo.addItem("Offline fault containment", MOCK_FAULTS)
         self.test_combo.addItem("Supervised short moves", SHORT_MOVE)
@@ -441,7 +445,7 @@ class MotorPanel(QWidget):
         can_choose_test = self.worker.can_submit_test and not self._closing
         self.test_combo.setEnabled(can_choose_test)
         self.test_button.setEnabled(can_choose_test and (
-            selected_test == MOCK_FAULTS
+            selected_test in (MOCK_FAULTS, RECOVERY_CHECK)
             or (selected_test == ENDURANCE and state.connected and not state.communication_uncertain
                 and not state.polling_paused)
             or (selected_test in MOTION_TESTS and permitted and ready)
