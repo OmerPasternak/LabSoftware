@@ -22,6 +22,21 @@ $ErrorActionPreference = 'Stop'
 . $Script
 $null = New-NiVisaApi  # Compile the real binding without opening any session.
 
+# Inject the Windows replacement failure previously observed in the lab checkout.
+$publishPath = Join-Path $Folder 'publish.json'
+Save-NiMaxReport @{ value = 'old' } $publishPath
+$replacement = @{ attempts = 0 }
+Save-NiMaxReport @{ value = 'new' } $publishPath -Replace {
+    param($source, $destination)
+    $replacement.attempts++
+    if ($replacement.attempts -eq 1) {
+        throw [IO.IOException]::new('Unable to remove the file to be replaced.', 0x80070497)
+    }
+    if ((Get-Content -Raw $destination | ConvertFrom-Json).value -ne 'old') { throw 'Original report was lost' }
+    [IO.File]::Replace($source, $destination, [NullString]::Value)
+}
+if ($replacement.attempts -ne 2) { throw 'Expected one report replacement retry' }
+
 $api = @{
     Manager = { @{ code = 0; handle = 100 } }
     Open = {
@@ -162,7 +177,8 @@ foreach ($case in @('success', 'lf_fault', 'counted_fault', 'close_fault', 'lock
         return json.loads((tmp_path / f"{case}.json").read_text(encoding="utf-8"))
 
     clean = report("success")
-    assert clean["ok"] and clean["port_released"]
+    assert clean["ok"] and clean["port_released"], clean
+    assert report("publish") == {"value": "new"}
     assert clean["visa_open"]["access_mode"] == 1
     baseline, mixed, counted = clean["runs"]
     assert [run["name"] for run in clean["runs"]] == [

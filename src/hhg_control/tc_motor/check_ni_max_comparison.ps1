@@ -272,13 +272,28 @@ function Invoke-NiMaxQuery($Api, $Handle, [ValidateSet('1TS', '1TP')][string]$Qu
     $Row.reply = $reply.TrimEnd([char[]]"`r`n")
 }
 
-function Save-NiMaxReport($Report, [string]$OutputPath) {
+function Save-NiMaxReport($Report, [string]$OutputPath, [scriptblock]$Replace = {
+    param($Source, $Destination)
+    [IO.File]::Replace($Source, $Destination, [NullString]::Value)
+}) {
+    # Write the full JSON once, then publish it without exposing a partial report.
     $temp = "$OutputPath.tmp"
     [IO.File]::WriteAllText($temp, ($Report | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
-    if ([IO.File]::Exists($OutputPath)) {
-        [IO.File]::Replace($temp, $OutputPath, [NullString]::Value)
-    } else {
+    if (-not [IO.File]::Exists($OutputPath)) {
         [IO.File]::Move($temp, $OutputPath)
+        return
+    }
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            & $Replace $temp $OutputPath
+            return
+        } catch {
+            # These Windows errors leave the old and staged files in place.
+            $win32Error = $_.Exception.GetBaseException().HResult -band 0xFFFF
+            if ($attempt -ge 3 -or $win32Error -notin @(32, 1175) -or
+                -not [IO.File]::Exists($OutputPath) -or -not [IO.File]::Exists($temp)) { throw }
+            Start-Sleep -Milliseconds 50
+        }
     }
 }
 
