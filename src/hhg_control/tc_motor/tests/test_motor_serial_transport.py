@@ -264,3 +264,161 @@ def test_minimum_receive_timeout_survives_sequential_query_pacing(serial_peer):
     assert transport.query("1TP") == "1TP2"
     assert peer.write_times[1]-peer.write_times[0] >= .06-1e-12
     assert clock.now < .12
+
+
+# --- In-session recovery from the lab's reply-start framing slips -------------
+# These byte strings are verbatim lab captures (motor_serial_evidence.md). Each
+# is the clean reply shifted by a UART that missed the first start bit; the
+# final LF is always intact, so the stream is usable again once it is quiet.
+from hhg_control.tc_motor.drivers.base import MotorLimits
+from hhg_control.tc_motor.drivers.smc100 import SafetyProfile
+
+LAB_BAD = {
+    "TS": bytes.fromhex("B1 D5 05 82 82 82 9A 9A 6A 0A"),
+    "TP": bytes.fromhex("91 15 15 CA 72 CA CA CA CA BA 6A 0A"),
+    "TE": bytes.fromhex("99 15 6A 0A"),
+    "VE": bytes.fromhex("4C D5 05 82 6A 0A"),
+}
+RECOVERY_VERSION = "SMC - Controller-driver version SYNTHETIC"
+RECOVERY_REPLIES = {"VE": RECOVERY_VERSION, "ZX?": "LTA-HS", "TS": "000033", "TP": "2",
+                    "TE": "@", "SU?": "0.0001", "VA?": "1", "AC?": "2", "SL?": "0",
+                    "SR?": "10", "BA?": "0", "BH?": "0"}
+
+
+def scripted_controller(bad):
+    """Reply like a READY SMC100; emit the lab's corrupt frame ``bad[cmd]`` times first."""
+    replies = dict(RECOVERY_REPLIES)
+
+    def chunks(command):
+        cmd = command[1:]
+        if cmd.startswith("PA"):
+            replies["TP"] = cmd[2:]
+            return []
+        if cmd == "ST":
+            return []
+        if bad.get(cmd, 0):
+            bad[cmd] -= 1
+            return [LAB_BAD[cmd]]
+        return [f"1{cmd[:2]}{replies[cmd]}\r\n".encode()]
+
+    return chunks
+
+
+def recovery_driver(serial_peer, bad, *, reviewed=False):
+    transport, session, clock = serial_peer(scripted_controller(bad))
+    transport.open = lambda: None
+    profile = SafetyProfile(MotorLimits(1, 9, 1, 2, 2), RECOVERY_VERSION, "LTA-HS",
+                            0.0001, 0.1, True, True, True) if reviewed else None
+    driver = SMC100Motor("COM21", profile=profile, transport_factory=lambda: transport)
+    return driver, session, clock
+
+
+@pytest.mark.parametrize("command", ["TS", "TP"])
+def test_lab_corrupt_status_reply_is_reasked_once_and_recorded(serial_peer, command):
+    driver, session, _ = recovery_driver(serial_peer, {})
+    driver.connect()
+    session.writes.clear()
+    session.chunks = scripted_controller({command: 1})
+    status = driver.persistent_status()
+    assert status.state_code == "33" and status.native_position == 2
+    assert session.writes == (["1TS", "1TS", "1TP"] if command == "TS" else ["1TS", "1TP", "1TP"])
+    assert not driver.communication_uncertain and not driver._fault
+    details = driver.transport_details
+    assert details["reply_recovery_count"] == 1
+    entry = details["reply_recoveries"][-1]
+    assert entry["recovered"] and entry["command"] == command
+    assert entry["rejected"][0]["wire"]["rx_hex"] == LAB_BAD[command].hex(" ")
+    assert entry["register_may_be_cleared"] == (command == "TS")
+
+
+def test_connect_survives_corrupt_identity_and_error_reads(serial_peer):
+    driver, session, _ = recovery_driver(serial_peer, {"VE": 1, "TE": 2, "TS": 1})
+    info = driver.connect()
+    assert info.controller_version == RECOVERY_VERSION
+    assert driver.reply_recovery_count == 3 and not driver.communication_uncertain
+
+
+def test_repeated_bad_replies_still_latch_uncertain(serial_peer):
+    driver, session, _ = recovery_driver(serial_peer, {})
+    driver.connect()
+    session.writes.clear()
+    session.chunks = scripted_controller({"TS": SMC100Motor.QUERY_ATTEMPTS})
+    with pytest.raises(MotorError, match="query TS failed"):
+        driver.persistent_status()
+    assert session.writes == ["1TS"] * SMC100Motor.QUERY_ATTEMPTS
+    assert driver.communication_uncertain
+    assert driver.reply_recoveries[-1]["recovered"] is False
+    with pytest.raises(MotorError, match="uncertain"):
+        driver.persistent_status()
+
+
+def test_late_bytes_are_drained_before_reasking(serial_peer):
+    driver, session, _ = recovery_driver(serial_peer, {})
+    driver.connect()
+    session.writes.clear()
+    late = bytes.fromhex("31 54")
+    session.chunks = lambda command, first=[True]: (
+        [LAB_BAD["TS"], late] if first and first.pop() else scripted_controller({})(command))
+    status = driver.persistent_status()
+    assert status.state_code == "33"
+    rejected = driver.reply_recoveries[-1]["rejected"][0]
+    assert rejected["discarded_hex"] == "31 54"
+
+
+def test_line_that_never_goes_quiet_latches_without_reasking(serial_peer):
+    driver, session, clock = recovery_driver(serial_peer, {})
+    driver.connect()
+    session.writes.clear()
+    noise = [b"\x99"] * 200
+    session.chunks = lambda command, first=[True]: (
+        [LAB_BAD["TS"], *noise] if first and first.pop() else scripted_controller({})(command))
+    with pytest.raises(MotorError, match="did not go quiet"):
+        driver.persistent_status()
+    assert session.writes == ["1TS"] and driver.communication_uncertain
+
+
+def test_corrupt_te_after_move_never_resends_pa(serial_peer):
+    driver, session, _ = recovery_driver(serial_peer, {}, reviewed=True)
+    driver.connect()
+    assert driver.motion_enabled
+    session.writes.clear()
+    bad = {}
+    chunks = scripted_controller(bad)
+
+    def after_pa(command):
+        if command.startswith("1PA"):
+            bad["TE"] = 1
+        return chunks(command)
+
+    session.chunks = after_pa
+    driver.move_to(3)
+    moves = [w for w in session.writes if w.startswith("1PA")]
+    assert len(moves) == 1
+    assert session.writes[-2:] == ["1TE", "1TE"]
+    assert driver.reply_recoveries[-1]["command"] == "TE"
+    assert not driver._fault and not driver.communication_uncertain
+
+
+def test_sequencer_scan_completes_through_repeated_lab_corruption(serial_peer):
+    from hhg_control.tc_motor.sequencer import MotorSequencer
+    driver, session, _ = recovery_driver(serial_peer, {}, reviewed=True)
+    driver.connect()
+    bad = {}
+    chunks = scripted_controller(bad)
+    counter = {"n": 0}
+
+    def flaky(command):
+        # Corrupt every third TS/TP reply, like a bad lab day.
+        if command[1:] in ("TS", "TP"):
+            counter["n"] += 1
+            if counter["n"] % 3 == 0:
+                bad[command[1:]] = 1
+        return chunks(command)
+
+    session.chunks = flaky
+    seq = MotorSequencer(driver, poll_interval_s=0.01)
+    for target in (3, 4, 5):
+        status = seq.move_to(target, timeout_s=5)
+        assert status.position_mm == pytest.approx(target)
+    assert len([w for w in session.writes if w.startswith("1PA")]) == 3
+    assert driver.reply_recovery_count >= 3 and not driver.communication_uncertain

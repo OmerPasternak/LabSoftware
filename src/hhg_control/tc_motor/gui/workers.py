@@ -105,6 +105,22 @@ class MotorWorker(QThread):
         self._stop_generation = 0
         self._poll_faulted = False
         self._logged_inspection_recovery = None
+        self._logged_reply_recoveries = 0
+
+    def _log_reply_recoveries(self) -> None:
+        """Report each in-session bad-reply re-ask once, with the raw rejected bytes."""
+        driver = getattr(self._sequencer, "driver", None)
+        entries = list(getattr(driver, "reply_recoveries", None) or [])
+        total = getattr(driver, "reply_recovery_count", 0)
+        new = total - self._logged_reply_recoveries
+        if new <= 0:
+            self._logged_reply_recoveries = total
+            return
+        self._logged_reply_recoveries = total
+        for entry in [e for e in entries if e.get("recovered")][-new:]:
+            raw = "; ".join(item.get("wire", {}).get("rx_hex", "") or "<none>" for item in entry["rejected"])
+            self.activity.emit(f"Bad {entry['command']} reply re-asked and recovered "
+                               f"({len(entry['rejected'])} rejected; RX hex {raw}).")
 
     @property
     def is_busy(self) -> bool:
@@ -240,6 +256,7 @@ class MotorWorker(QThread):
             seq = self._factory(args[0])
             self._connection_settings = args[0]
             self._logged_inspection_recovery = None
+            self._logged_reply_recoveries = 0
             with self._condition:
                 self._sequencer = seq
                 if self._cancel.is_set() and (not seq.query_only or self._pending_disconnect or self._pending_stop):
@@ -358,6 +375,7 @@ class MotorWorker(QThread):
             if recovery is not None and recovery is not self._logged_inspection_recovery:
                 self._logged_inspection_recovery = recovery
                 self.activity.emit("Inspection recovered on a fresh session: " + recovery["error"])
+            self._log_reply_recoveries()
         self._publish_connection()
         return False
 

@@ -3,6 +3,26 @@
 Updated November 30, 2026. Start with the
 [development handoff](motor_development_handoff.md) for current work.
 
+## November 30 · Corruption is a reply-start framing slip; in-session re-ask
+
+An offline 8N1 receiver simulation reproduces every byte after the first of
+the captured corrupt `TS` and `TP` replies exactly, if the host UART misses the
+start bit of the first reply character and frames 1–4 bit-times late. Digits
+keep the false frame locked; the CR (bit 5 = 0) causes a framing error and the
+receiver re-locks on the LF, so the final `0A` is always correct and the reply
+is one byte short. The fault is therefore tied to the start of each reply,
+not to random noise or Python decoding.
+
+The legacy LabVIEW VI tolerated occasional bad reads. The driver now does the
+same safely: every read query (`TS`, `TP`, `TE`, `VE`, `ZX?`, settings) that
+returns a malformed reply waits for 50 ms of line silence (bounded at 1 s),
+then asks again, up to `QUERY_ATTEMPTS = 4` tries. `PA` and `ST` are never
+re-sent. Four bad replies in a row, or a line that does not go quiet, latch
+the session as uncertain as before. Every rejected reply is kept verbatim in
+`transport_details["reply_recoveries"]` and in the GUI activity log. A re-asked
+`TS` or `TE` may have cleared an error register; arrival still needs READY and
+two agreeing positions, so a silently rejected `PA` fails the move.
+
 ## November 30 · Inspection and persistent endurance
 
 Stationary GUI inspection recovered repeatedly on fresh sessions, including

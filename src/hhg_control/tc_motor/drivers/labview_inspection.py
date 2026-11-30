@@ -151,11 +151,11 @@ class LabviewInspectionMotor(SMC100Motor):
             return third
         return replace(third, native_position=None, state="READY (position unconfirmed)")
 
-    def _query(self, command: str) -> str:
+    def _query(self, command: str, valid=None) -> str:
         """Abort between read queries when the user requests disconnect."""
         if self.stop_requested:
             raise MotorError("Inspection read cancelled.")
-        return super()._query(command)
+        return super()._query(command, valid)
 
     def stop(self) -> None:
         """Refuse STOP in the query-only mode, which cannot own motion."""

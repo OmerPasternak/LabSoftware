@@ -128,6 +128,42 @@ class FramedSerialTransport:
                                   "elapsed_s": time.monotonic() - started, "error": failure,
                                   "host_before": before, "host_after_failure": after}
 
+    # After a rejected reply, wait for this much continuous line silence before
+    # the stream counts as resynchronized; give up after DRAIN_LIMIT_S.
+    DRAIN_QUIET_S = 0.05
+    DRAIN_LIMIT_S = 1.0
+
+    def drain_to_quiet(self) -> bytes:
+        """Discard late/stray input until the line is quiet; return the discarded bytes.
+
+        Lab captures show the SMC100 corruption is a UART framing slip at the
+        first reply character; the receiver re-locks on the final LF, so the
+        stream is usable again once no further bytes arrive. This never writes
+        to the controller. It raises when the line does not go quiet in time,
+        so the caller keeps treating the session as uncertain.
+        """
+        if self._session is None:
+            raise MotorError("Serial port is not open.")
+        discarded = bytearray()
+        start = time.monotonic()
+        deadline = start + self.DRAIN_LIMIT_S
+        quiet_since = start
+        while True:
+            now = time.monotonic()
+            count = self._available()
+            if count:
+                if len(discarded) + count > self.MAX_REPLY_BYTES * 4:
+                    raise MotorError("Serial input kept arriving while resynchronizing.")
+                budget_ms = min(self.timeout_ms, max(1, int((deadline - now) * 1000)))
+                discarded.extend(self._read_count(count, budget_ms))
+                quiet_since = time.monotonic()
+            elif now - quiet_since >= self.DRAIN_QUIET_S:
+                return bytes(discarded)
+            if time.monotonic() >= deadline:
+                raise MotorError(f"Serial input did not go quiet within {self.DRAIN_LIMIT_S:g} s "
+                                 f"[discarded hex={discarded.hex(' ') or '<none>'}].")
+            time.sleep(self.POLL_INTERVAL_S)
+
     def write(self, command: str) -> None:
         """Send one command immediately; subclasses record its send time."""
         raise NotImplementedError

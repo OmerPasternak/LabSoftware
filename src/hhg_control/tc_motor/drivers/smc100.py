@@ -6,6 +6,7 @@ Native units are not called mm until a reviewed calibration profile matches.
 """
 
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 import json
 from math import isclose
 from pathlib import Path
@@ -21,6 +22,15 @@ from .serial_framing import FramedSerialTransport
 # per backend for this process; disconnect closes only this motor's serial handle.
 _VISA_MANAGERS: dict[str, object] = {}
 _MANAGER_LOCK = RLock()
+
+
+def _is_finite_number(body: str) -> bool:
+    """Accept only a finite decimal reply body; anything else is re-asked."""
+    try:
+        value = float(body)
+    except ValueError:
+        return False
+    return value == value and value not in (float("inf"), float("-inf"))
 
 
 @dataclass(frozen=True)
@@ -212,6 +222,9 @@ class SMC100Motor(BaseMotor):
 
     READY = {"32", "33", "34", "35"}
     MOVING = {"28", "1E", "1F", "46", "47"}
+    # Total tries per read query (1 + re-asks) after a garbled reply.
+    QUERY_ATTEMPTS = 4
+    RECOVERY_LOG_SIZE = 50
 
     def __init__(self, resource: str, axis: int = 1, profile: SafetyProfile | None = None,
                  *, transport_factory=None, backend: str = "", timeout_ms: int = 300,
@@ -243,12 +256,16 @@ class SMC100Motor(BaseMotor):
         self._last_status_moving = True
         self._stop_attempted = False
         self.inspection_settings: dict[str, float] = {}
+        self.reply_recovery_count = 0
+        self.reply_recoveries: list[dict] = []
 
     @property
     def transport_details(self) -> dict:
         """Copy cached host connection diagnostics, without serial I/O."""
         details = dict(getattr(self._transport, "session_details", {}))
         details["last_serial_exchange"] = dict(getattr(self._transport, "last_exchange", {}))
+        details["reply_recovery_count"] = self.reply_recovery_count
+        details["reply_recoveries"] = list(self.reply_recoveries)
         return details
 
     @property
@@ -298,39 +315,92 @@ class SMC100Motor(BaseMotor):
         if self.info is not None:
             self.info = replace(self.info, units_verified=False)
 
-    def _query(self, command: str) -> str:
-        """Validate exact axis/command prefix; reject unsynchronized responses."""
+    def _check_preparation(self) -> None:
+        """Abort move preparation on a guard failure or STOP before any query."""
         if self._preparing_move:
             self.check_motion_guard()
         if self._preparing_move and self.stop_requested:
             raise MotorSafetyError("STOP requested during motion preparation; no new move is allowed.")
+
+    def _exchange(self, command: str, valid) -> str:
+        """Send one read query and return its body, or raise on any malformed reply."""
+        response = self._transport.query(f"{self.axis}{command}")
+        prefix = f"{self.axis}{command[:2]}"
+        if not isinstance(response, str) or not response.startswith(prefix):
+            raise ValueError(f"Unexpected reply for {prefix}: {response!r}")
+        body = response[len(prefix):].strip()
+        if not body or "\r" in body or "\n" in body:
+            raise ValueError(f"Malformed reply for {prefix}.")
+        if valid is not None and not valid(body):
+            raise ValueError(f"Invalid reply body for {prefix}: {body!r}")
+        return body
+
+    def _query(self, command: str, valid=None) -> str:
+        """Run one read-only query, re-asking after a bad reply once the line is quiet.
+
+        Every SMC100 query here is a read, so asking again cannot move the
+        stage. Each rejected reply is kept verbatim in ``reply_recoveries``.
+        After ``QUERY_ATTEMPTS`` consecutive bad replies, or if the line never
+        goes quiet, the session latches as uncertain exactly as before.
+        Transports without ``drain_to_quiet`` keep the original single attempt.
+        """
+        self._check_preparation()
         if self._stream_uncertain:
             raise MotorError("Serial response stream is uncertain; stop cannot be verified through this session.")
-        try:
-            response = self._transport.query(f"{self.axis}{command}")
-            prefix = f"{self.axis}{command[:2]}"
-            if not isinstance(response, str) or not response.startswith(prefix):
-                raise ValueError(f"Unexpected reply for {prefix}: {response!r}")
-            body = response[len(prefix):].strip()
-            if not body or "\r" in body or "\n" in body:
-                raise ValueError(f"Malformed reply for {prefix}.")
+        drain = getattr(self._transport, "drain_to_quiet", None)
+        attempts = self.QUERY_ATTEMPTS if drain is not None else 1
+        rejected = []
+        for attempt in range(1, attempts + 1):
+            try:
+                if attempt > 1:
+                    self._check_preparation()
+                body = self._exchange(command, valid)
+            except MotorSafetyError as exc:
+                self._fail(str(exc), stream=True)
+                raise
+            except Exception as exc:
+                rejected.append({"command": command, "attempt": attempt, "error": str(exc),
+                                 "wire": dict(getattr(self._transport, "last_exchange", {}))})
+                if attempt == attempts:
+                    self._record_recovery(command, rejected, recovered=False)
+                    self._fail(str(exc), stream=True)
+                    raise MotorError(f"SMC100 query {command} failed: {exc}") from exc
+                try:
+                    rejected[-1]["discarded_hex"] = drain().hex(" ")
+                except Exception as drain_error:
+                    self._record_recovery(command, rejected, recovered=False)
+                    self._fail(f"{exc}; resynchronization failed: {drain_error}", stream=True)
+                    raise MotorError(f"SMC100 query {command} failed: {exc}; "
+                                     f"resynchronization failed: {drain_error}") from exc
+                continue
+            if rejected:
+                self._record_recovery(command, rejected, recovered=True)
             return body
-        except Exception as exc:
-            self._fail(str(exc), stream=True)
-            raise MotorError(f"SMC100 query {command} failed: {exc}") from exc
+        raise AssertionError("unreachable")
+
+    def _record_recovery(self, command: str, rejected: list, *, recovered: bool) -> None:
+        """Keep a bounded log of bad replies; TS/TE re-reads may have cleared a register."""
+        self.reply_recovery_count += recovered
+        entry = {"command": command, "recovered": recovered,
+                 "time_utc": datetime.now(timezone.utc).isoformat(),
+                 "rejected": rejected,
+                 "register_may_be_cleared": command in ("TS", "TE")}
+        self.reply_recoveries.append(entry)
+        del self.reply_recoveries[:-self.RECOVERY_LOG_SIZE]
 
     def _number(self, command: str) -> float:
         """Read finite native numeric values without guessing units or stripping prefixes."""
-        body = self._query(command)
-        try:
-            return finite(float(body), command)
-        except ValueError as exc:
-            self._fail(f"Invalid numeric reply: {body!r}", stream=True)
-            raise MotorError(f"Invalid numeric reply to {command}: {body!r}") from exc
+        body = self._query(command, _is_finite_number)
+        return finite(float(body), command)
 
     def _command_error(self) -> None:
-        """Read and preserve the clearing TE register; @ means no command error."""
-        code = self._query("TE")
+        """Read and preserve the clearing TE register; @ means no command error.
+
+        If the TE reply had to be re-asked, the first (garbled) read may have
+        cleared a real error code. After PA that is still safe: a rejected move
+        never reaches the target, so the sequencer's arrival check fails.
+        """
+        code = self._query("TE", lambda body: re.fullmatch(r"[@A-Z]", body) is not None)
         if code != "@":
             meaning = " (command rejected while controller reported MOVING)" if code == "M" else ""
             self._fail(f"Controller command error {code}{meaning}")
@@ -429,7 +499,7 @@ class SMC100Motor(BaseMotor):
 
     def _read_controller_state(self, *, stop_on_unexpected_motion: bool = True) -> tuple[str, int]:
         """Read and latch a TS result immediately under the owner's lock."""
-        body = self._query("TS")
+        body = self._query("TS", lambda reply: re.fullmatch(r"[0-9a-fA-F]{6}", reply) is not None)
         if not re.fullmatch(r"[0-9a-fA-F]{6}", body):
             self._fail("Malformed controller status", stream=True)
             raise MotorError(f"Malformed TS response: {body!r}")
