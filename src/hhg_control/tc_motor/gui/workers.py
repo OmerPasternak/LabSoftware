@@ -123,15 +123,32 @@ class MotorWorker(QThread):
         with self._condition:
             return self._test_kind
 
+    def _test_slot_available(self) -> bool:
+        """Check for an idle worker or a lone background poll under the condition lock."""
+        if self._pending_stop or self._pending_disconnect:
+            return False
+        if self._pending is not None:
+            return self._active_operation is None and self._pending[0] == "snapshot"
+        return not self._busy or self._active_operation == "snapshot"
+
+    @property
+    def can_submit_test(self) -> bool:
+        """Keep the test controls available during a background status poll."""
+        with self._condition:
+            return self._test_slot_available()
+
     def submit(self, operation: str, *args) -> bool:
-        """Accept one action, or let a cached inspection export follow a running poll."""
+        """Allow an explicit test or cached inspection export to follow a background poll."""
         with self._condition:
             report_after_poll = (
                 operation == "save_setup_report" and self._active_operation == "snapshot"
                 and self._sequencer is not None and self._sequencer.query_only
                 and not self._pending_disconnect and not self._pending_stop
             )
-            if self._pending is not None or (self._busy and not report_after_poll):
+            if operation == "run_motor_test":
+                if not self._test_slot_available():
+                    return False
+            elif self._pending is not None or (self._busy and not report_after_poll):
                 return False
             if operation == "snapshot" and self._poll_faulted:
                 return False
@@ -152,7 +169,11 @@ class MotorWorker(QThread):
         """Latch immediate cancellation without performing hardware I/O here."""
         with self._condition:
             self._test_cancel.set()
-            if self._test_kind is not None and self._test_kind not in MOTION_TESTS:
+            profiled_test_session = (
+                self._connection_settings is not None and self._connection_settings.transport == LABVIEW_INSPECTION
+                and self._sequencer is not None and not self._sequencer.query_only
+            )
+            if self._test_kind is not None and self._test_kind not in MOTION_TESTS and not profiled_test_session:
                 return
             self._stop_generation += 1
             self._cancel.set()
@@ -296,6 +317,8 @@ class MotorWorker(QThread):
             if kind != MOCK_FAULTS:
                 if seq is None or settings.transport != LABVIEW_INSPECTION or not seq.is_connected:
                     raise MotorSafetyError("Connect in TC motor test mode first.")
+                if self._poll_faulted or seq.communication_uncertain:
+                    raise MotorSafetyError("The latest status poll failed. Resolve the fault before starting a test.")
                 if kind in MOTION_TESTS and (seq.query_only or not seq.motion_enabled):
                     raise MotorSafetyError("Connect in test mode with the reviewed motion profile.")
             if settings and settings.profile_path and Path(path).resolve() == Path(settings.profile_path).resolve():

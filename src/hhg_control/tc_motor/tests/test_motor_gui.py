@@ -14,7 +14,7 @@ from hhg_control.tc_motor.drivers.labview_inspection import LABVIEW_INSPECTION, 
 from hhg_control.tc_motor.drivers.mock import MockMotor
 from hhg_control.tc_motor.drivers.serial_framing import InvalidSerialBytes
 from hhg_control.tc_motor.drivers.smc100 import SafetyProfile, SMC100Motor
-from hhg_control.tc_motor.scan_test import SHORT_MOVE
+from hhg_control.tc_motor.scan_test import ENDURANCE, SHORT_MOVE
 from hhg_control.tc_motor.sequencer import MotorSequencer
 
 
@@ -154,10 +154,20 @@ def test_motion_test_stop_prevents_another_step_and_restores_button(qtbot, motor
     from PyQt6.QtWidgets import QMessageBox
 
     started, release = threading.Event(), threading.Event()
-    motor_window.gates.append(release)
+    poll_started, release_poll = threading.Event(), threading.Event()
+    motor_window.gates.extend((release, release_poll))
     dispatched = []
 
     class GatedMotor(MockMotor):
+        block_poll = False
+
+        def get_status(self):
+            if self.block_poll:
+                self.block_poll = False
+                poll_started.set()
+                assert release_poll.wait(3)
+            return super().get_status()
+
         def move_to(self, target_mm):
             super().move_to(target_mm)
             dispatched.append(target_mm)
@@ -178,20 +188,64 @@ def test_motion_test_stop_prevents_another_step_and_restores_button(qtbot, motor
     monkeypatch.setattr("hhg_control.tc_motor.gui.motor_panel.QFileDialog.getSaveFileName",
                         lambda *_args: (str(target), "JSON (*.json)"))
     monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
-    qtbot.mouseClick(panel.test_button, Qt.MouseButton.LeftButton)
+    motor.block_poll = True
+    assert panel.worker.submit("snapshot")
+    try:
+        qtbot.waitUntil(poll_started.is_set)
+        assert panel.worker.is_busy and panel.test_button.isEnabled()
+        qtbot.mouseClick(panel.test_button, Qt.MouseButton.LeftButton)
+        assert panel.worker.test_kind == SHORT_MOVE and not dispatched
+    finally:
+        release_poll.set()
     try:
         qtbot.waitUntil(started.is_set)
-        assert panel.stop_button.isEnabled() and panel.stop_button.text().startswith("STOP test")
+        assert panel.stop_button.isEnabled() and panel.stop_button.text() == "STOP ALL — stop test"
         qtbot.mouseClick(panel.stop_button, Qt.MouseButton.LeftButton)
     finally:
         release.set()
     qtbot.waitUntil(lambda: not panel.worker.is_busy and panel.resume_button.isEnabled()
-                   and panel.stop_button.text() == "STOP — keep servo holding")
+                   and panel.stop_button.text() == "STOP ALL — keep servo holding")
     assert dispatched == [5.01] and not motor.get_status().is_moving
     assert not panel.test_button.isEnabled()
     report = json.loads(target.read_text(encoding="utf-8"))
     assert report["outcome"] == "cancelled" and not report["blocks"][0]["steps"]
     assert report["stop_verification_error"] is None and report["stop_latched"]
+
+
+def test_profiled_test_stop_all_stops_motor_during_endurance(qtbot, motor_window, tmp_path):
+    entered, release = threading.Event(), threading.Event()
+    motor_window.gates.append(release)
+    stopped = threading.Event()
+
+    class EnduranceMotor(MockMotor):
+        def persistent_status(self):
+            entered.set()
+            assert release.wait(3)
+            return self.get_status()
+
+        def stop(self):
+            super().stop()
+            stopped.set()
+
+    motor = EnduranceMotor(MotorLimits(0, 10, 1, 2, 2), initial_position_mm=5)
+    panel = motor_window(lambda _: MotorSequencer(motor))
+    panel.poll_timer.setInterval(60_000)
+    panel.mode_combo.setCurrentText("Physical")
+    panel.transport_combo.setCurrentIndex(panel.transport_combo.findData(LABVIEW_INSPECTION))
+    panel.profile_edit.setText(str(tmp_path / "reviewed-profile.json"))
+    qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(panel.test_button.isEnabled)
+    report_path = tmp_path / "endurance.json"
+    assert panel.worker.submit("run_motor_test", ENDURANCE, str(report_path), 300, 0.05, 1, 30, 0)
+    try:
+        qtbot.waitUntil(entered.is_set)
+        assert panel.stop_button.text() == "STOP ALL — stop test"
+        qtbot.mouseClick(panel.stop_button, Qt.MouseButton.LeftButton)
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: stopped.is_set() and not panel.worker.is_busy and panel.resume_button.isEnabled())
+    assert panel.stop_button.text() == "STOP ALL — keep servo holding"
+    assert json.loads(report_path.read_text(encoding="utf-8"))["outcome"] == "cancelled"
 
 
 def test_stop_is_responsive_during_motion_and_requires_resume(qtbot, motor_window):

@@ -140,8 +140,10 @@ requested 0–100 test interval, controller limits and reviewed safety profile.
 The controller must already be READY at a position with reviewed clearance in
 both directions. The test ends after the first communication fault, unverified
 arrival or STOP request. It keeps verified results and issues no automatic
-return move after a fault. The **STOP** button requests the controller's
-existing controlled stop and restores its regular label after cancellation.
+return move after a fault. In profiled test mode, **STOP ALL** cancels pending
+or active tests and requests the controller's controlled stop, including
+during the endurance benchmark. With a blank profile, **Cancel test** cancels
+the read-only workload. The button returns to its regular label afterward.
 Rearming still requires **Resume after STOP**. Keep the independent physical
 stop available throughout supervised testing.
 

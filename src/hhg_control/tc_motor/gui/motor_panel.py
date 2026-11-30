@@ -439,8 +439,9 @@ class MotorPanel(QWidget):
         # Periodic readback must not steal keyboard focus from numeric editors.
         self.test_group.setVisible(test_mode)
         selected_test = self.test_combo.currentData()
-        self.test_combo.setEnabled(not self._busy and not self._closing)
-        self.test_button.setEnabled(not self._busy and not self._closing and (
+        can_choose_test = self.worker.can_submit_test and not self._closing
+        self.test_combo.setEnabled(can_choose_test)
+        self.test_button.setEnabled(can_choose_test and (
             selected_test == MOCK_FAULTS
             or (selected_test == ENDURANCE and state.connected and not state.communication_uncertain
                 and not state.polling_paused)
@@ -453,8 +454,10 @@ class MotorPanel(QWidget):
         for widget in (self.move_button, self.plus_button, self.minus_button):
             widget.setEnabled(permitted and ready and not self._busy and not test_mode)
         stop_label = "STOP unavailable in inspection mode" if inspection else "STOP — keep servo holding"
-        if test_kind is not None:
-            stop_label = "STOP test — keep servo holding" if test_kind in MOTION_TESTS else "Cancel test"
+        if test_mode and not inspection:
+            stop_label = "STOP ALL — keep servo holding" if test_kind is None else "STOP ALL — stop test"
+        elif test_kind is not None:
+            stop_label = "Cancel test"
         self.stop_button.setText(stop_label)
         self.stop_button.setEnabled(test_kind is not None or (not inspection and (state.has_session or self._busy)))
         self.resume_button.setEnabled(state.connected and self._stop_latched and not self._busy
