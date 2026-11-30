@@ -1,77 +1,62 @@
 # TC motor development handoff
 
-**Open problem.** The lab's Newport LTA-HS/SMC100 link on COM21, axis 1, delivers
-intermittently corrupt raw replies over both Windows Direct serial and native
-VISA. The cause remains open and physical motion acceptance is pending.
+**Goal.** Replace the legacy LabVIEW TC motor control with reliable, bounded
+move-and-settle scans in LabSoftware. The lab's Newport SMC100CC firmware 3.1.2
+drives an LTA-HS on COM21, axis 1. The link uses 57600 baud, 8N1 and XON/XOFF.
+Intermittent raw reply corruption is unresolved. Physical scan acceptance is
+pending.
 
-**Baseline.** The paired diagnostic was added in
-[`424b1c8`](https://github.com/OmerPasternak/LabSoftware/commit/424b1c8f588e0b922ccd1b9ff0234e7ae02ed815)
-on `codex/smc100-motor-control`. Confirm the branch tip, worktree status and
-existing changes before starting. Current lab evidence is in the
+**Baseline.** Use the current remote tip of `codex/smc100-motor-control`.
+Confirm the checkout and preserve existing user edits. The local working
+branch may have patch-equivalent commits with different SHAs because the
+motor changes were pushed from an isolated checkout. Current lab evidence is in the
 [serial evidence record](motor_serial_evidence.md). The
 [operator guide](motor_smc100.md) covers running the app and the lab check.
 
-The latest available report, from November 29, 2026, failed in all three
-query sequences. The status-only phase had 138 valid replies before corruption.
-The first bad status appeared at different command and status indexes across
-phases. A leading `TP` could affect risk, but corruption occurs without it.
-The paired mode is ready for authorized lab use. The paired report was
-unavailable at this checkpoint.
+On November 30, stationary GUI inspection recovered repeatedly on fresh
+sessions and exported a cached setup report. Two persistent-session endurance
+runs stopped at raw corruption. Both reports identify LabVIEW-reference
+readback with unverified mm units. The operator reported using the intended
+test mode for the second run. The report did not record the profile selection,
+so verify the lab build and actual connection path before assuming which
+motion configuration was exercised.
 
-## Copy-paste prompt for a fresh agent swarm
+## Copy-paste prompt for the next agent
 
 ```text
-Continue the Newport LTA-HS/SMC100 COM21 corruption investigation in LabSoftware.
-Work from the current tip of codex/smc100-motor-control or its successor. Check
-the branch, HEAD and working tree, and preserve existing user edits. Read
-AGENTS.md and the motor operator guide, serial evidence and development handoff
-under src/hhg_control/tc_motor/docs/.
+Continue the TC motor investigation in LabSoftware. The goal is dependable
+repeated scans at a practical pace, with verified arrival and a safe response
+to loss of communication. The system is a Newport SMC100CC (firmware 3.1.2)
+with an LTA-HS on COM21, axis 1, at 57600 baud, 8N1, XON/XOFF. The operator
+reports that legacy LabVIEW worked in experiments.
 
-The November 29 physical report failed in all three query sequences. Its
-status-only phase had 138 valid replies before corruption. The fault has also
-reproduced over Direct serial and native VISA. The root cause remains open.
-Mode 4 is already implemented for COM21, axis 1. It changes only the first
-query of paired exclusive sessions and alternates which arm runs first.
+Start at the current remote tip of codex/smc100-motor-control. Read AGENTS.md,
+docs/project_layout.md, and the motor operator guide, evidence, and handoff
+under src/hhg_control/tc_motor/docs/. Preserve existing local edits. Use the
+saved reports and trace where available, and verify which code, serial
+settings, and connection path the lab actually exercised.
 
-Act as the coordinator and delegate the handoff's four workstreams in parallel.
-Give each worker the same committed baseline and a distinct scope. Have evidence
-and host-path workers start read-only. Use mocks and fake serial peers to audit
-fault containment and the launcher. Coordinate any edits before integrating them.
+Diagnose the intermittent corrupt replies, implement any supported fix, and
+validate it offline. Stationary inspection can recover on a fresh session.
+Persistent endurance has failed at two cadences. These observations leave the
+cause open. Choose the investigation and fix based on the evidence. Favor
+robustness over peak speed, with useful throughput measured on successful runs.
 
-Look for TC_motor_visa_paired_*.json among the supplied files and in the motor
-reports folder. If available, analyze it per the handoff. Include first-query
-failures, both arms' eligible counts, discordant pairs and incomplete sessions.
-If unavailable, ask the lab operator for the mode 4 report and the checkout SHA,
-then continue the offline work while waiting. Keep physical access and pushes
-subject to explicit authorization. Keep motion locked during the investigation.
+Preserve the controller's power, reference/zero, existing settings, and reviewed
+travel limits. Preserve strict reply validation, exclusive I/O ownership,
+bounded deadlines, and STOP/close behavior. Keep initial physical checks
+stationary and limited to TS/TP. Ask before hardware access or pushes. Keep
+motion pending until the intended motion path and supervised acceptance are
+verified. Leave unrelated camera and analysis work out of scope.
 
-Implement and test any reproducible in-scope software fix. Preserve raw replies,
-strict parsing, exclusive port ownership, bounded deadlines and STOP/close
-behavior. If the cause remains open, deliver one discriminating next experiment
-with its changed variable, expected outcomes, report format and abort condition.
-Hand back the evidence, exact commits, remaining questions and validation results.
-Report offline tests, GitHub Actions and physical observations separately.
+Report what was established, the exact commits, and separate results for
+offline tests, CI, and physical validation. If the evidence still leaves the
+cause open, propose the most discriminating next test and what each outcome
+would establish.
 ```
 
-## Parallel workstreams
-
-A coordinating agent should assign the following workstreams to subagents.
-Use the same committed baseline, leave each agent's scope clear, and isolate
-implementation work from the user's existing edits. The coordinator owns the
-merged diff, validation record and final handoff.
-
-| Priority and owner | Scope | Deliverable and acceptance |
-| --- | --- | --- |
-| **P0 · Evidence and analysis** | Read the existing reports and prepare the paired analysis. Start offline while the lab result is pending. | Reproduce the evidence table and analyze the complete or partial paired report using the rules below. Preserve session denominators and raw fault signatures. |
-| **P0 · Protocol and host path** | Read [native VISA](../check_ni_max_comparison.ps1), [Python checker](../check_serial_link.py), [LabVIEW reference transport](../drivers/labview_reference.py), and [Direct serial](../drivers/direct_serial.py). Compare the original trace if available. | A call-path comparison for open/lock, settings, I/O and received bytes. Finish with one discriminating follow-up, the predicted result under each hypothesis, a primary endpoint and an abort condition. Keep the first pass read-only. |
-| **P1 · Fault containment** | Audit [framing](../drivers/serial_framing.py), [SMC100 driver](../drivers/smc100.py), [sequencer](../sequencer.py), and [GUI worker](../gui/workers.py) with fake peers and Mock. Own any production safety fixes. | For each confirmed defect, reproduce it offline, add a focused regression, and preserve strict frame rejection, bounds, STOP, and close behavior. An unchanged audit is valid if evidence shows the existing guards hold. |
-| **P1 · Runnable lab handoff and CI** | Audit the [launchers](../run_TC_motor.bat), report output, and exact-commit validation. Own launcher and diagnostic-test changes after coordination. | An operator can select mode 4 and locate the correct report. Fake peers exercise routing, query order and cleanup. Report the exact commit and each available validation result. |
-
-Open the raw downloads by filename when available. If the handoff is used on
-another computer, request the specific missing source from the lab operator.
-Start the offline review and analysis preparation while waiting. Keep raw
-captures in the lab's report exchange. The GitHub evidence record holds
-selected protocol bytes and derived counts.
+Open the raw downloads by filename when available. Request only missing evidence
+needed for the next decision. Raw captures remain in the lab's report exchange.
 
 ## P0 · Analyze the paired report
 
@@ -101,19 +86,6 @@ with lock-after-open and one-second send spacing:
    concerns the complete first exchange. A clean or small sample leaves
    intermittent failure possible.
 
-## Decide the next experiment
-
-Use the paired result and host-path comparison to select one variable. If
-corruption remains reproducible across arms with no clear first-query effect,
-prioritize observing the receive path independently or an authorized one-variable
-change on the existing path. Examples include a passive electrical capture or
-a known-good serial adapter with the same workload and other setup held fixed.
-Record exposure, the exact changed component, firmware, host driver, pacing, raw
-replies and cleanup. If the paired report is incomplete because of setup or
-cleanup failure, diagnose that stage before drawing conclusions about the query
-workload. Keep the decision and predictions in the handoff before requesting
-another lab run.
-
 ## Engineering boundaries
 
 - Follow [AGENTS.md](../../../../AGENTS.md) and the
@@ -127,11 +99,11 @@ another lab run.
   bounded deadlines, raw-byte evidence, and cleanup on all exits. Retain
   strict ASCII/CRLF/address/command validation. Reject corruption and retain
   the original bytes. Keep transport selection explicit and preserve the
-  single bounded LabVIEW inspection recovery.
+  single bounded fresh-session retry per eligible inspection poll.
 - Preserve one worker's ownership of I/O, pre-dispatch cancel/deadline checks,
   no automatic `PA` retry, latching on uncertainty, existing servo holding,
-  and explicit release when verified STOP is unavailable. Keep native units
-  labelled as such until calibration is verified.
+  and explicit release when verified STOP is unavailable. Keep native position
+  separate from verified mm in reports and motion decisions.
 
 ## Verify and hand back
 

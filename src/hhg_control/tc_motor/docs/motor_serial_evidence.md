@@ -1,7 +1,50 @@
 # TC motor serial diagnostics and evidence
 
-Updated November 29, 2026. Start with the
+Updated November 30, 2026. Start with the
 [development handoff](motor_development_handoff.md) for current work.
+
+## November 30 · Inspection and persistent endurance
+
+Stationary GUI inspection recovered repeatedly on fresh sessions, including
+corrupt `TP`, `TS` and `ZX?` replies. The saved
+`TC_motor_setup_report (1).json` recorded READY, position `19.99997` in
+controller units and two successful recoveries at export time. A subsequent
+activity-log excerpt showed 14 recoveries in about four minutes, including
+four on the stage identity query. Inspection recovery leaves the link
+fault unresolved.
+
+| Read-only endurance report | Minimum pair interval | Valid pairs | Elapsed | First fault |
+| --- | ---: | ---: | ---: | --- |
+| `TC_motor_test_20261130_113237.json` | 0.05 s | 20 | 5.49 s | `TP`, `91 15 15 CA 72 CA CA CA CA BA 6A 0A` |
+| `TC_motor_test_20261130_113814.json` | 0.50 s | 37 | 18.64 s | `TS`, `B1 D5 05 82 82 82 9A 9A 6A 0A` |
+
+Both runs targeted 300 seconds, used LabVIEW-reference counted CR/LF readback
+with a nominal 130 ms command gap, and ended on the first corrupt reply.
+Both last confirmed snapshots showed READY at `19.99997`. The first run had
+a worst query-pair time of 0.282 s, so 0.05 s was a minimum setting. The
+second run also failed. One run per cadence cannot establish an effect on the
+fault rate.
+
+The lab operator confirmed using the intended test mode for the second run.
+The report recorded `units_verified: false` and LabVIEW-reference readback.
+It did not record profile selection. Verify the exact lab checkout and
+connection configuration before treating this as qualification of the
+profiled motion link.
+
+## November 29 · Paired and reopen diagnostics
+
+In `TC_motor_visa_paired_20261129T1147121046668Z (1).json`, 3 of 20
+TP-first sessions and 4 of 20 TS-first sessions failed. All first queries
+were valid. Of the 20 pairs, 14 passed both arms, one failed both, two failed
+only TP-first, and three failed only TS-first. All failed replies were TS;
+the port was released. This run gave no evidence of excess failure from a
+leading TP.
+
+In `TC_motor_visa_reopen_20261129T1223378398355Z.json`, the baseline gave
+78 valid replies before a corrupt TS. A fresh exclusive session returned
+valid TP and TS, including READY and the same `19.99997` position observed
+before the fault. The port was released. This established one successful
+readback recovery.
 
 ## November 29 · Query-order comparison
 
