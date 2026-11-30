@@ -1,0 +1,100 @@
+"""Offline checks for the TC motor acceptance workloads and reports."""
+
+import json
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from hhg_control.tc_motor import scan_test, sequencer
+from hhg_control.tc_motor.drivers.base import MotorLimits, MotorSafetyError
+from hhg_control.tc_motor.drivers.mock import MockMotor
+from hhg_control.tc_motor.scan_test import DWELLS, ENDURANCE, MOCK_FAULTS, PACE_MATRIX, STEP_SIZES, run_motor_test
+
+
+class FakeClockEvent(Event):
+    """Advance simulated time instead of sleeping between mock status polls."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self.clock = clock
+
+    def wait(self, timeout=None):
+        if not self.is_set():
+            self.clock.now += timeout
+        return self.is_set()
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(scan_test, "time", clock)
+    monkeypatch.setattr(sequencer, "time", clock)
+    return clock
+
+
+def test_acceptance_matrix_confirms_every_step_and_retains_original_tolerance(fake_clock, tmp_path):
+    motor = MockMotor(MotorLimits(0, 50, 5, 20, 2), initial_position_mm=20, clock=fake_clock.monotonic)
+    seq = sequencer.MotorSequencer(motor)
+    seq._stop_event = FakeClockEvent(fake_clock)
+    seq.connect()
+    confirmed = []
+    path = tmp_path / "matrix.json"
+    run_motor_test(seq, PACE_MATRIX, seconds=300, poll_s=0.05, cycles=1, timeout_s=5, settle_s=0,
+                   cancel=Event(), path=path, progress=lambda _: None, on_position=confirmed.append)
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["outcome"] == "passed"
+    assert {(block["step_mm"], block["extra_dwell_s"]) for block in report["blocks"]} == {
+        (step, dwell) for step in STEP_SIZES for dwell in DWELLS
+    }
+    assert len(report["blocks"]) == 12 and len(confirmed) == 48
+    for block in report["blocks"]:
+        assert len(block["steps"]) == 4
+        assert [row["position_mm"] for row in block["steps"]] == block["targets_mm"]
+        assert all(row["seconds_since_previous_step"] >= block["extra_dwell_s"] for row in block["steps"])
+    assert seq.position_tolerance_mm == 0.001 and confirmed[-1].position_mm == 20
+
+
+def test_matrix_checks_outer_targets_before_dispatch(fake_clock, tmp_path, monkeypatch):
+    motor = MockMotor(MotorLimits(-1, 49, 5, 20, 2), initial_position_mm=0.005, clock=fake_clock.monotonic)
+    seq = sequencer.MotorSequencer(motor)
+    seq.connect()
+    monkeypatch.setattr(motor, "move_to", lambda _: pytest.fail("Unsafe matrix dispatched a move."))
+    path = tmp_path / "failure.json"
+    with pytest.raises(MotorSafetyError, match="test and controller ranges"):
+        run_motor_test(seq, PACE_MATRIX, seconds=300, poll_s=0.05, cycles=1, timeout_s=5, settle_s=0,
+                       cancel=Event(), path=path, progress=lambda _: None, on_position=lambda _: None)
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["outcome"] == "failed" and not any(block["steps"] for block in report["blocks"])
+
+
+def test_endurance_uses_persistent_reads_and_reports_pacing(fake_clock, tmp_path):
+    motor = MockMotor(MotorLimits(0, 10, 1, 2, 2), initial_position_mm=5, clock=fake_clock.monotonic)
+    seq = sequencer.MotorSequencer(motor)
+    seq.connect()
+    read = motor.get_status
+    mock_reads = []
+
+    def read_persistent():
+        mock_reads.append(fake_clock.now)
+        return read()
+
+    motor.persistent_status = read_persistent
+    path = tmp_path / "endurance.json"
+    run_motor_test(seq, ENDURANCE, seconds=1, poll_s=0.25, cycles=1, timeout_s=5, settle_s=0,
+                   cancel=FakeClockEvent(fake_clock), path=path, progress=lambda _: None, on_position=lambda _: None)
+    assert mock_reads == [0, 0.25, 0.5, 0.75]
+    assert json.loads(path.read_text(encoding="utf-8"))["endurance"]["verified_pairs"] == 4
+
+
+def test_acceptance_fault_button_workload_runs_without_physical_connection(tmp_path):
+    path = tmp_path / "faults.json"
+    run_motor_test(None, MOCK_FAULTS, seconds=300, poll_s=0.05, cycles=1, timeout_s=5, settle_s=0,
+                   cancel=Event(), path=path, progress=lambda _: None, on_position=lambda _: None)
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["outcome"] == "passed"
+    assert [case["case"] for case in report["mock_cases"]] == [
+        "before_dispatch", "after_dispatch", "moving", "arrival", "unverified_stop",
+    ]
+    assert all(case["passed"] for case in report["mock_cases"])

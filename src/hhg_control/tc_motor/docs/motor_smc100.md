@@ -89,12 +89,12 @@ The original corruption remains in the report and makes the overall run fail.
    `SR`, `BA`, `BH`). Record the instrument label and calibration/control
    report separately. The export cannot overwrite the active safety profile,
    and it identifies whether the source is Mock or Physical.
-   **VISA (LabVIEW inspection)** exports the last completed snapshot without
+   **VISA (TC motor test mode)** with a blank profile exports the last completed snapshot without
    additional serial queries, even after polling pauses. When communication
    is uncertain, current status is blank and the last successful status is
    separate. Other modes take fresh readback while idle.
 
-**VISA (LabVIEW inspection)** is a separate inspection-only option. It reads in
+With a blank profile, **VISA (TC motor test mode)** is inspection only. It reads in
 short exclusive windows using LabVIEW-style timing. Each poll sends one
 status query. After READY it reports
 position only when two of up to three new readings agree in controller units.
@@ -108,6 +108,42 @@ report includes their count and the latest corrupt exchange. A failed retry,
 timeout, setting drift, identity change or failed cleanup pauses polling.
 This mode never commands
 motion and disconnects without sending STOP.
+
+## Run the TC motor acceptance tests
+
+Select **Physical → VISA (TC motor test mode)**. Pick a workload in
+**TC motor acceptance tests** and click **Run selected test…**. Choose a
+separate JSON destination for each run. The report preserves verified steps and
+faults even when a test aborts.
+
+1. **Read-only link endurance** keeps the current exclusive VISA session open
+   and sends `TS` and `TP` at the selected minimum interval. Use the
+   reviewed-profile connection to test the same VISA path used for motion.
+   A blank profile instead uses the LabVIEW-style readback path. Select a
+   duration at least as long as the planned scan.
+2. **Offline fault containment** uses a separate mock motor. It checks that a
+   lost reply before dispatch, after dispatch, while moving, or at arrival
+   blocks the next step and measurement, and that a failed STOP verification
+   remains visible.
+3. **Supervised short moves** requires the reviewed profile and explicit
+   confirmation. It tests a 0.01 mm move on each side of the current position,
+   returning to the starting position between directions with a 1 s extra dwell.
+   Measure the displacement and stopping behavior independently.
+4. **Scan pace and step-size matrix** tests 0.001, 0.005 and 0.01 mm against
+   an extra dwell of 1.0, 0.5, 0.1 and 0 s. Each reciprocal cycle returns to
+   the starting position after each direction. Zero extra dwell advances after
+   verified arrival plus the configured settling time. The existing controller
+   velocity and acceleration are used.
+
+Motion targets and their encoder rounding must fit the intersection of the
+requested 0–100 test interval, controller limits and reviewed safety profile.
+The controller must already be READY at a position with reviewed clearance in
+both directions. The test ends after the first communication fault, unverified
+arrival or STOP request. It keeps verified results and issues no automatic
+return move after a fault. The **STOP** button requests the controller's
+existing controlled stop and restores its regular label after cancellation.
+Rearming still requires **Resume after STOP**. Keep the independent physical
+stop available throughout supervised testing.
 
 ## STOP, serial faults and window close
 

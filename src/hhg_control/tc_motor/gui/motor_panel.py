@@ -7,9 +7,11 @@ from PyQt6.QtCore import QTimer
 from PyQt6.QtGui import QCloseEvent, QFont
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
+    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
     QSpinBox, QVBoxLayout, QWidget,
 )
+
+from hhg_control.tc_motor.scan_test import ENDURANCE, MOCK_FAULTS, MOTION_TESTS, PACE_MATRIX, SHORT_MOVE
 
 from .workers import LABVIEW_INSPECTION, ConnectionSettings, ConnectionState, MotorWorker, create_sequencer
 
@@ -30,6 +32,7 @@ class MotorPanel(QWidget):
         self._safe_to_close = False
         self._cleanup_uncertain = False
         self._units_verified = False
+        self._choosing_test = False
         self._build_ui()
         self.worker = MotorWorker(sequencer_factory, self)
         self.worker.status_ready.connect(self._show_status)
@@ -76,7 +79,7 @@ class MotorPanel(QWidget):
         self.transport_combo = QComboBox()
         self.transport_combo.addItem("VISA", "visa")
         self.transport_combo.addItem("Direct serial (pySerial)", "serial")
-        self.transport_combo.addItem("VISA (LabVIEW inspection)", LABVIEW_INSPECTION)
+        self.transport_combo.addItem("VISA (TC motor test mode)", LABVIEW_INSPECTION)
         self.transport_combo.currentIndexChanged.connect(self._mode_changed)
         form.addRow("Physical connection", self.transport_combo)
         self.com_port_spin = QSpinBox()
@@ -110,11 +113,12 @@ class MotorPanel(QWidget):
         self.recovery_button.setVisible(False)
         form.addRow(self.recovery_button)
         self.report_button = QPushButton("Save setup report…")
+        self.report_button.setMinimumSize(self.report_button.sizeHint().width(), 36)
         self.report_button.clicked.connect(self._save_setup_report)
         form.addRow(self.report_button)
         layout.addWidget(connection_group)
 
-        self.position_label = QLabel("— mm")
+        self.position_label = QLabel("Motor location: —")
         self.position_label.setFont(QFont("Consolas", 23, QFont.Weight.Bold))
         self.position_label.setWordWrap(True)
         layout.addWidget(self.position_label)
@@ -128,8 +132,22 @@ class MotorPanel(QWidget):
         layout.addWidget(self.state_label)
         layout.addWidget(self.limits_label)
 
-        motion_group = QGroupBox("Mechanical position — mm")
-        motion_form = QFormLayout(motion_group)
+        self.test_group = QGroupBox("TC motor acceptance tests")
+        test_row = QHBoxLayout(self.test_group)
+        self.test_combo = QComboBox()
+        self.test_combo.addItem("Read-only link endurance", ENDURANCE)
+        self.test_combo.addItem("Offline fault containment", MOCK_FAULTS)
+        self.test_combo.addItem("Supervised short moves", SHORT_MOVE)
+        self.test_combo.addItem("Scan pace and step-size matrix", PACE_MATRIX)
+        self.test_combo.currentIndexChanged.connect(self._refresh_controls)
+        self.test_button = QPushButton("Run selected test…")
+        self.test_button.clicked.connect(self._start_motor_test)
+        test_row.addWidget(self.test_combo, 1)
+        test_row.addWidget(self.test_button)
+        layout.addWidget(self.test_group)
+
+        self.motion_group = QGroupBox("Mechanical position — mm")
+        motion_form = QFormLayout(self.motion_group)
         self.target_spin = self._spin(6, -1e6, 1e6, 0, " mm")
         self.move_button = QPushButton("Move to target")
         self.move_button.clicked.connect(lambda: self._move("move_to", self.target_spin.value()))
@@ -151,7 +169,7 @@ class MotorPanel(QWidget):
         self.settle_spin = self._spin(2, 0, 60, 0, " s")
         motion_form.addRow("Completion timeout", self.timeout_spin)
         motion_form.addRow("Stationary settling time", self.settle_spin)
-        layout.addWidget(motion_group)
+        layout.addWidget(self.motion_group)
 
         self.stop_button = QPushButton("STOP — keep servo holding")
         self.stop_button.setMinimumHeight(48)
@@ -170,19 +188,24 @@ class MotorPanel(QWidget):
         self.log.setMinimumHeight(100)
         layout.addWidget(self.log)
 
-    def _uses_labview_inspection(self) -> bool:
-        """Identify the query-only physical connection selected in this window."""
+    def _uses_test_mode(self) -> bool:
+        """Identify the physical test-mode selection."""
         return (self.mode_combo.currentText() == "Physical"
                 and self.transport_combo.currentData() == LABVIEW_INSPECTION)
+
+    def _uses_labview_inspection(self) -> bool:
+        """Identify test mode with a blank profile and recovering read-only polling."""
+        return self._uses_test_mode() and not self.profile_edit.text().strip()
 
     def _mode_changed(self, *_args) -> None:
         """Show explicit mode and prohibit substituting mock limits for physical ones."""
         physical = self.mode_combo.currentText() == "Physical"
         if physical:
             self.banner.setText(
-                "PHYSICAL — LABVIEW VISA INSPECTION. Clear the safety profile to connect. "
-                "This connection can only read the controller."
+                "PHYSICAL — TC MOTOR TEST MODE. Read-only with a blank safety profile."
                 if self._uses_labview_inspection() else
+                "PHYSICAL — TC MOTOR TEST MODE. Supervise the stage and keep the independent stop available."
+                if self._uses_test_mode() else
                 "PHYSICAL — connect only to the specified controller. Motion requires a reviewed "
                 "apparatus safety profile and verified mm calibration. No homing or zeroing."
                 if self.profile_edit.text().strip() else
@@ -190,13 +213,11 @@ class MotorPanel(QWidget):
                 "controller positions are not assumed to be mm."
             )
             if not self._connection.has_session:
-                self.position_label.setText("— controller units (mm unverified)")
                 self.limits_label.setText("Physical limits: not loaded. Mock settings do not apply.")
         else:
             self.banner.setText("MOCK — synthetic motor only. Demonstration limits: 0–10 mm, "
                                 "1 mm/s, 2 mm/s², maximum 2 mm per move.")
             if not self._connection.has_session:
-                self.position_label.setText("— mm (simulation)")
                 self.limits_label.setText("Mock demonstration limits: 0–10 mm; maximum move 2 mm.")
         self._refresh_controls()
 
@@ -216,6 +237,52 @@ class MotorPanel(QWidget):
     def _move(self, operation, value) -> None:
         """Submit one mm move; authoritative validation stays in the sequencer/driver."""
         self.worker.submit(operation, value, self.timeout_spin.value(), self.settle_spin.value())
+
+    def _start_motor_test(self) -> None:
+        """Keep automatic reads from competing with the run request during modal dialogs."""
+        self._choosing_test = True
+        try:
+            self._configure_motor_test()
+        finally:
+            self._choosing_test = False
+
+    def _configure_motor_test(self) -> None:
+        """Collect test parameters and an explicit authorization before any physical move."""
+        kind = self.test_combo.currentData()
+        seconds, poll_s, cycles = 300, 0.05, 3
+        if kind == ENDURANCE:
+            seconds, accepted = QInputDialog.getInt(self, "Read-only endurance", "Duration (s)", 300, 1, 28800)
+            if not accepted:
+                return
+            poll_s, accepted = QInputDialog.getDouble(
+                self, "Read-only endurance", "Minimum interval between status polls (s)", poll_s, 0.05, 60, 2
+            )
+            if not accepted:
+                return
+        if kind == PACE_MATRIX:
+            cycles, accepted = QInputDialog.getInt(self, "Scan pace matrix", "Reciprocal cycles per combination",
+                                                   cycles, 1, 30)
+            if not accepted:
+                return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save TC motor test report",
+            f"TC_motor_test_{datetime.now():%Y%m%d_%H%M%S}.json", "JSON (*.json)"
+        )
+        if not path:
+            return
+        if kind in MOTION_TESTS:
+            answer = QMessageBox.question(
+                self, "Start supervised TC motor motion?",
+                "The stage will move in both directions around its current location. "
+                "Check the mounted clearance and keep the independent stop available.\n\n"
+                "Start the supervised physical test now?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        if not self.worker.submit("run_motor_test", kind, path, seconds, poll_s, cycles,
+                                  self.timeout_spin.value(), self.settle_spin.value()):
+            self._show_error("Motor test could not start. Wait for the current action or acknowledge STOP.")
 
     def _save_setup_report(self) -> None:
         """Choose a local diagnostic JSON file; collect/save through the I/O owner."""
@@ -253,7 +320,7 @@ class MotorPanel(QWidget):
         """Request bounded idle polling; never accumulate snapshots or moves."""
         if (self._connection.connected and not self._connection.polling_paused
                 and not self._connection.communication_uncertain
-                and not self._busy and not self._closing):
+                and not self._busy and not self._closing and not self._choosing_test):
             self.worker.submit("snapshot")
 
     def _show_status(self, status) -> None:
@@ -262,14 +329,10 @@ class MotorPanel(QWidget):
         position = status.position_mm
         if position is None or not self._units_verified:
             native = getattr(status, "native_position", None)
-            if native is None:
-                native = position
-            self.position_label.setText(
-                f"{native:.6f} controller units (mm unverified)" if native is not None
-                else "— controller units (mm unverified)"
-            )
-        else:
-            self.position_label.setText(f"{position:.6f} mm")
+            if native is not None:
+                position = native
+        location = f"{position:.6f}" if position is not None else "—"
+        self.position_label.setText(f"Motor location: {location}")
         self.state_label.setText(f"{status.state}  |  code {status.state_code}  |  error {status.error_code}")
         self._refresh_controls()
 
@@ -291,7 +354,7 @@ class MotorPanel(QWidget):
             self.activity_label.setText(
                 "Automatic reads paused after a status error. Check the log before disconnecting."
             )
-            self.position_label.setText("Position unknown — status read failed")
+            self.position_label.setText("Motor location: unknown")
             self.state_label.setText("Controller state unverified")
             if state.communication_uncertain:
                 self.banner.setText(
@@ -313,6 +376,7 @@ class MotorPanel(QWidget):
         if not state.has_session:
             self._status = None
             self._units_verified = False
+            self.position_label.setText("Motor location: —")
             self.identity_label.setText("Disconnected")
             self.state_label.setText("No session")
             if was_faulted:
@@ -333,7 +397,7 @@ class MotorPanel(QWidget):
         """Display worker progress without filling the log with periodic polling."""
         if message != "Snapshot":
             self.activity_label.setText(message)
-            if message.startswith(("Inspected native controller settings:", "Serial transport:",
+            if message.startswith(("Motor test", "Inspected native controller settings:", "Serial transport:",
                                    "Inspection recovered on a fresh session:")):
                 self._append_log(message)
             elif message.startswith("Setup report saved:"):
@@ -354,6 +418,8 @@ class MotorPanel(QWidget):
         editable = not self._busy and not state.has_session and not self._closing
         physical = self.mode_combo.currentText() == "Physical"
         inspection = self._uses_labview_inspection()
+        test_mode = self._uses_test_mode()
+        test_kind = self.worker.test_kind
         for widget in (self.mode_combo, self.transport_combo, self.com_port_spin, self.axis_spin,
                        self.profile_edit, self.profile_button):
             widget.setEnabled(editable and (widget is self.mode_combo or physical))
@@ -371,12 +437,26 @@ class MotorPanel(QWidget):
                      and not state.polling_paused and not state.communication_uncertain
                      and not self._stop_latched and not self._closing and not self._cleanup_uncertain)
         # Periodic readback must not steal keyboard focus from numeric editors.
-        for widget in (self.target_spin, self.step_spin, self.timeout_spin, self.settle_spin):
-            widget.setEnabled(permitted)
+        self.test_group.setVisible(test_mode)
+        selected_test = self.test_combo.currentData()
+        self.test_combo.setEnabled(not self._busy and not self._closing)
+        self.test_button.setEnabled(not self._busy and not self._closing and (
+            selected_test == MOCK_FAULTS
+            or (selected_test == ENDURANCE and state.connected and not state.communication_uncertain
+                and not state.polling_paused)
+            or (selected_test in MOTION_TESTS and permitted and ready)
+        ))
+        for widget in (self.target_spin, self.step_spin):
+            widget.setEnabled(permitted and not test_mode)
+        for widget in (self.timeout_spin, self.settle_spin):
+            widget.setEnabled(permitted and not self._busy)
         for widget in (self.move_button, self.plus_button, self.minus_button):
-            widget.setEnabled(permitted and ready and not self._busy)
-        self.stop_button.setText("STOP unavailable in inspection mode" if inspection else "STOP — keep servo holding")
-        self.stop_button.setEnabled(not inspection and (state.has_session or self._busy))
+            widget.setEnabled(permitted and ready and not self._busy and not test_mode)
+        stop_label = "STOP unavailable in inspection mode" if inspection else "STOP — keep servo holding"
+        if test_kind is not None:
+            stop_label = "STOP test — keep servo holding" if test_kind in MOTION_TESTS else "Cancel test"
+        self.stop_button.setText(stop_label)
+        self.stop_button.setEnabled(test_kind is not None or (not inspection and (state.has_session or self._busy)))
         self.resume_button.setEnabled(state.connected and self._stop_latched and not self._busy
                                       and not inspection and not self._closing and not self._cleanup_uncertain)
 

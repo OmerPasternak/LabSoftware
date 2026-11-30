@@ -5,6 +5,7 @@ set a threading event without controller I/O. No queued motion survives STOP.
 """
 
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from threading import Condition, Event
 from typing import Callable
 
@@ -12,6 +13,8 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from hhg_control.tc_motor.drivers.base import MotorError, MotorLimits, MotorSafetyError
 from hhg_control.tc_motor.drivers.labview_inspection import LABVIEW_INSPECTION, LabviewInspectionMotor
+from hhg_control.tc_motor.scan_test import ENDURANCE, MOCK_FAULTS, MOTION_TESTS, run_motor_test
+from hhg_control.tc_motor.sequencer import MotionAborted
 
 
 @dataclass(frozen=True)
@@ -51,9 +54,7 @@ def create_sequencer(settings: ConnectionSettings):
         raise ValueError("Unknown motor mode.")
     if not settings.resource.strip():
         raise ValueError("Enter the COM port before connecting.")
-    if settings.transport == LABVIEW_INSPECTION:
-        if settings.profile_path.strip():
-            raise MotorSafetyError("Clear the safety profile to use LabVIEW VISA inspection.")
+    if settings.transport == LABVIEW_INSPECTION and not settings.profile_path.strip():
         return MotorSequencer(LabviewInspectionMotor(settings.resource.strip(), axis=settings.axis))
     from hhg_control.tc_motor.drivers.smc100 import SMC100Motor, SafetyProfile
 
@@ -64,7 +65,7 @@ def create_sequencer(settings: ConnectionSettings):
     )
     return MotorSequencer(
         SMC100Motor(settings.resource.strip(), axis=settings.axis, profile=profile,
-                    transport=settings.transport)
+                    transport="visa" if settings.transport == LABVIEW_INSPECTION else settings.transport)
     )
 
 
@@ -91,6 +92,8 @@ class MotorWorker(QThread):
         self._factory = factory
         self._condition = Condition()
         self._cancel = Event()
+        self._test_cancel = Event()
+        self._test_kind = None
         self._sequencer = None
         self._connection_settings = None
         self._pending = None
@@ -114,6 +117,12 @@ class MotorWorker(QThread):
         """Read the cancellation latch without performing controller I/O."""
         return self._cancel.is_set()
 
+    @property
+    def test_kind(self) -> str | None:
+        """Return the pending or active acceptance test for the STOP control."""
+        with self._condition:
+            return self._test_kind
+
     def submit(self, operation: str, *args) -> bool:
         """Accept one action, or let a cached inspection export follow a running poll."""
         with self._condition:
@@ -128,6 +137,11 @@ class MotorWorker(QThread):
                 return False
             if operation in {"move_to", "move_relative"} and self._cancel.is_set():
                 return False
+            if operation == "run_motor_test":
+                if args[0] in MOTION_TESTS and self._cancel.is_set():
+                    return False
+                self._test_cancel.clear()
+                self._test_kind = args[0]
             self._pending = (operation, args)
             self._busy = True
             self._condition.notify()
@@ -137,13 +151,18 @@ class MotorWorker(QThread):
     def request_stop(self) -> None:
         """Latch immediate cancellation without performing hardware I/O here."""
         with self._condition:
+            self._test_cancel.set()
+            if self._test_kind is not None and self._test_kind not in MOTION_TESTS:
+                return
             self._stop_generation += 1
             self._cancel.set()
             if self._sequencer is not None:
                 self._sequencer.request_stop()
             if self._pending is not None and self._pending[0] in {
-                "move_to", "move_relative", "acknowledge_stop"
+                "move_to", "move_relative", "acknowledge_stop", "run_motor_test"
             }:
+                if self._pending[0] == "run_motor_test":
+                    self._test_kind = None
                 self._pending = None
             self._pending_stop = True
             self._busy = True
@@ -160,8 +179,11 @@ class MotorWorker(QThread):
         with self._condition:
             self._stop_generation += 1
             self._cancel.set()
+            self._test_cancel.set()
             if self._sequencer is not None:
                 self._sequencer.request_stop()
+            if self._pending is not None and self._pending[0] == "run_motor_test":
+                self._test_kind = None
             self._pending = None
             self._pending_stop = False
             self._pending_disconnect = True
@@ -256,7 +278,6 @@ class MotorWorker(QThread):
         elif operation == "snapshot":
             self.status_ready.emit(self._sequencer.snapshot())
         elif operation == "save_setup_report":
-            from pathlib import Path
             from hhg_control.tc_motor.reporting import save_setup_report
 
             if self._sequencer is None:
@@ -268,7 +289,31 @@ class MotorWorker(QThread):
             report["connection_request"] = asdict(self._connection_settings)
             save_setup_report(report, args[0])
             self.activity.emit("Setup report saved: " + str(args[0]))
+        elif operation == "run_motor_test":
+            kind, path, seconds, poll_s, cycles, timeout_s, settle_s = args
+            settings = self._connection_settings
+            seq = self._sequencer
+            if kind != MOCK_FAULTS:
+                if seq is None or settings.transport != LABVIEW_INSPECTION or not seq.is_connected:
+                    raise MotorSafetyError("Connect in TC motor test mode first.")
+                if kind in MOTION_TESTS and (seq.query_only or not seq.motion_enabled):
+                    raise MotorSafetyError("Connect in test mode with the reviewed motion profile.")
+            if settings and settings.profile_path and Path(path).resolve() == Path(settings.profile_path).resolve():
+                raise ValueError("Choose a test report filename separate from the active safety profile.")
+            try:
+                run_motor_test(seq if kind != MOCK_FAULTS else None, kind, seconds=seconds,
+                               poll_s=poll_s, cycles=cycles, timeout_s=timeout_s, settle_s=settle_s,
+                               cancel=self._test_cancel, path=path, progress=self.activity.emit,
+                               on_position=self.status_ready.emit)
+            except MotionAborted as error:
+                if getattr(error, "stop_cleanup_error", None):
+                    raise
+                self.activity.emit(f"Motor test stopped. Report: {path}")
+            else:
+                self.activity.emit(f"Motor test passed. Report: {path}")
         elif operation in {"move_to", "move_relative"}:
+            if self._connection_settings.transport == LABVIEW_INSPECTION:
+                raise MotorSafetyError("Use the supervised test controls for motion in test mode.")
             if self._cancel.is_set():
                 raise RuntimeError("Move cancelled before execution; STOP is latched.")
             value, timeout_s, settle_s = args
@@ -316,6 +361,8 @@ class MotorWorker(QThread):
                 message = f"{type(exc).__name__}: {exc}"
                 if operation == "snapshot":
                     self._poll_faulted = True
+                if operation == "run_motor_test" and args[0] == ENDURANCE:
+                    self._poll_faulted = True
                 if operation == "connect" and self._sequencer is not None and not self._sequencer.is_connected:
                     self._sequencer = None
                     self._connection_settings = None
@@ -329,6 +376,8 @@ class MotorWorker(QThread):
             finally:
                 with self._condition:
                     self._active_operation = None
+                    if operation == "run_motor_test":
+                        self._test_kind = None
                     self._busy = bool(self._pending_disconnect or self._pending_stop or
                                       self._pending is not None)
                     busy = self._busy

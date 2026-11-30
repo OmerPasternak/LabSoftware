@@ -247,7 +247,9 @@ class SMC100Motor(BaseMotor):
     @property
     def transport_details(self) -> dict:
         """Copy cached host connection diagnostics, without serial I/O."""
-        return dict(getattr(self._transport, "session_details", {}))
+        details = dict(getattr(self._transport, "session_details", {}))
+        details["last_serial_exchange"] = dict(getattr(self._transport, "last_exchange", {}))
+        return details
 
     @property
     def communication_uncertain(self) -> bool:
@@ -418,7 +420,14 @@ class SMC100Motor(BaseMotor):
             state, error = self._read_controller_state()
             return self._status_with_position(state, error)
 
-    def _read_controller_state(self) -> tuple[str, int]:
+    def persistent_status(self) -> MotorStatus:
+        """Read TS and TP on the current session for stationary endurance testing."""
+        with self._lock:
+            self.require_connected()
+            state, error = self._read_controller_state(stop_on_unexpected_motion=False)
+            return self._status_with_position(state, error)
+
+    def _read_controller_state(self, *, stop_on_unexpected_motion: bool = True) -> tuple[str, int]:
         """Read and latch a TS result immediately under the owner's lock."""
         body = self._query("TS")
         if not re.fullmatch(r"[0-9a-fA-F]{6}", body):
@@ -437,7 +446,7 @@ class SMC100Motor(BaseMotor):
         if self._motion_enabled and state not in self.READY:
             if state != "28" or not self._owned_motion:
                 self._fail(f"Unexpected state/reference change ({state}); reconnect and review coordinates.")
-                if state in self.MOVING:
+                if state in self.MOVING and stop_on_unexpected_motion:
                     self.stop()
         if state in self.READY:
             self._owned_motion = False

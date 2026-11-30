@@ -112,6 +112,19 @@ def test_reviewed_move_uses_documented_protocol_and_preserves_configuration():
         assert command in {"1VE", "1ZX?", "1TS", "1TP", "1TE", "1ST", "1PA3.000000000000"} or command.endswith("?")
 
 
+def test_profiled_endurance_read_is_query_only_even_if_unexpected_motion_is_reported():
+    driver, io = make_driver()
+    driver.connect()
+    io.commands.clear()
+    assert driver.persistent_status().is_ready
+    io.responses["TS"] = "000028"
+    assert driver.persistent_status().is_moving
+    assert io.commands == ["1TS", "1TP", "1TS", "1TP"]
+    assert not driver.motion_enabled
+    io.responses["TS"] = "000033"
+    driver.close()
+
+
 
 
 @pytest.mark.parametrize("key,value", [("SU?", "0.1"), ("VA?", "2"), ("AC?", "3"),
