@@ -112,9 +112,9 @@ motion and disconnects without sending STOP.
 ## Run the TC motor acceptance tests
 
 Select **Physical → VISA (TC motor test mode)**. Pick a workload in
-**TC motor acceptance tests** and click **Run selected test…**. Choose a
-separate JSON destination for each run. The report preserves verified steps and
-faults even when a test aborts.
+**TC motor acceptance tests** and click **Run selected test…**. Each run saves a
+timestamped JSON report in the motor folder's `reports/` directory and logs
+the path. The report preserves verified steps and faults even when a test aborts.
 
 1. **Read-only link endurance** keeps the current exclusive VISA session open
    and sends `TS` and `TP` at the selected minimum interval. Use the

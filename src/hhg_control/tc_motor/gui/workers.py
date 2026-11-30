@@ -323,6 +323,8 @@ class MotorWorker(QThread):
                     raise MotorSafetyError("Connect in test mode with the reviewed motion profile.")
             if settings and settings.profile_path and Path(path).resolve() == Path(settings.profile_path).resolve():
                 raise ValueError("Choose a test report filename separate from the active safety profile.")
+            Path(path).parent.mkdir(exist_ok=True)
+            self.activity.emit(f"Motor test report: {path}")
             try:
                 run_motor_test(seq if kind != MOCK_FAULTS else None, kind, seconds=seconds,
                                poll_s=poll_s, cycles=cycles, timeout_s=timeout_s, settle_s=settle_s,
@@ -331,9 +333,9 @@ class MotorWorker(QThread):
             except MotionAborted as error:
                 if getattr(error, "stop_cleanup_error", None):
                     raise
-                self.activity.emit(f"Motor test stopped. Report: {path}")
+                self.activity.emit("Motor test stopped.")
             else:
-                self.activity.emit(f"Motor test passed. Report: {path}")
+                self.activity.emit("Motor test passed.")
         elif operation in {"move_to", "move_relative"}:
             if self._connection_settings.transport == LABVIEW_INSPECTION:
                 raise MotorSafetyError("Use the supervised test controls for motion in test mode.")

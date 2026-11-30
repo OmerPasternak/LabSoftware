@@ -184,9 +184,8 @@ def test_motion_test_stop_prevents_another_step_and_restores_button(qtbot, motor
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(panel.test_button.isEnabled)
     assert not panel.move_button.isEnabled()
-    target = tmp_path / "motion-test.json"
-    monkeypatch.setattr("hhg_control.tc_motor.gui.motor_panel.QFileDialog.getSaveFileName",
-                        lambda *_args: (str(target), "JSON (*.json)"))
+    reports = tmp_path / "reports"
+    monkeypatch.setattr("hhg_control.tc_motor.gui.motor_panel.REPORTS_DIR", reports)
     monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
     motor.block_poll = True
     assert panel.worker.submit("snapshot")
@@ -207,6 +206,7 @@ def test_motion_test_stop_prevents_another_step_and_restores_button(qtbot, motor
                    and panel.stop_button.text() == "STOP ALL — keep servo holding")
     assert dispatched == [5.01] and not motor.get_status().is_moving
     assert not panel.test_button.isEnabled()
+    target, = reports.glob("TC_motor_test_short_move_*.json")
     report = json.loads(target.read_text(encoding="utf-8"))
     assert report["outcome"] == "cancelled" and not report["blocks"][0]["steps"]
     assert report["stop_verification_error"] is None and report["stop_latched"]

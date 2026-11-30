@@ -2,6 +2,7 @@
 
 import sys
 from datetime import datetime
+from pathlib import Path
 
 from PyQt6.QtCore import QTimer
 from PyQt6.QtGui import QCloseEvent, QFont
@@ -14,6 +15,9 @@ from PyQt6.QtWidgets import (
 from hhg_control.tc_motor.scan_test import ENDURANCE, MOCK_FAULTS, MOTION_TESTS, PACE_MATRIX, SHORT_MOVE
 
 from .workers import LABVIEW_INSPECTION, ConnectionSettings, ConnectionState, MotorWorker, create_sequencer
+
+
+REPORTS_DIR = Path(__file__).resolve().parents[1] / "reports"
 
 
 class MotorPanel(QWidget):
@@ -264,12 +268,6 @@ class MotorPanel(QWidget):
                                                    cycles, 1, 30)
             if not accepted:
                 return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save TC motor test report",
-            f"TC_motor_test_{datetime.now():%Y%m%d_%H%M%S}.json", "JSON (*.json)"
-        )
-        if not path:
-            return
         if kind in MOTION_TESTS:
             answer = QMessageBox.question(
                 self, "Start supervised TC motor motion?",
@@ -280,6 +278,7 @@ class MotorPanel(QWidget):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
+        path = REPORTS_DIR / f"TC_motor_test_{kind}_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
         if not self.worker.submit("run_motor_test", kind, path, seconds, poll_s, cycles,
                                   self.timeout_spin.value(), self.settle_spin.value()):
             self._show_error("Motor test could not start. Wait for the current action or acknowledge STOP.")
