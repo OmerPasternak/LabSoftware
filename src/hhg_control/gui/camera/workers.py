@@ -256,6 +256,8 @@ class ScanSequenceTask(QThread):
     scan_finished = pyqtSignal(int)
     scan_aborted = pyqtSignal(int, int, float, str)
     error_occurred = pyqtSignal(str)
+    # Step index and the per-step motor readbacks/timing saved in its file.
+    motor_step_recorded = pyqtSignal(int, dict)
 
     def __init__(
         self,
@@ -270,8 +272,15 @@ class ScanSequenceTask(QThread):
         run_id: str | None = None,
         expected_roi=None,
         expected_trigger=None,
+        motor=None,
+        motor_plan=None,
+        motor_source: str = "unknown",
     ) -> None:
+        """Without ``motor`` the setpoints are labels only (one recording spans
+        all files). With a connected ``MotorSequencer`` and a ``MotorScanPlan``
+        the stage moves to every setpoint before that step is recorded."""
         super().__init__()
+        self.motor, self.motor_plan, self.motor_source = motor, motor_plan, motor_source
         self.scan_mgr = scan_mgr
         self.exp_name = exp_name
         self.param_name = param_name
@@ -307,6 +316,9 @@ class ScanSequenceTask(QThread):
                 self._current_step = step
                 self.step_started.emit(step, self.num_steps, value, self.param_name)
 
+            if self.motor is not None:
+                self._run_motor_scan(on_start)
+                return
             for step, value, filepath, latest_frame in self.scan_mgr.execute_scan(
                 experiment_name=self.exp_name,
                 param_name=self.param_name,
@@ -333,5 +345,73 @@ class ScanSequenceTask(QThread):
                 )
             else:
                 self.scan_finished.emit(self.num_steps)
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))
+
+    def _run_motor_scan(self, on_start) -> None:
+        """Stop-and-go TC motor scan: move, confirm, record, read back each step."""
+        from hhg_control.scan.motor_scan import run_motor_camera_scan
+
+        for step, value, filepath, latest_frame, motor_meta in run_motor_camera_scan(
+            self.scan_mgr, self.motor, self.motor_plan,
+            experiment_name=self.exp_name, param_name=self.param_name,
+            start_step=self.start_step, run_id=self.run_id,
+            abort_check=lambda: self._abort_requested, preview=self.preview,
+            on_step_start=on_start, motor_source=self.motor_source,
+        ):
+            self.motor_step_recorded.emit(step, dict(motor_meta))
+            self.step_completed.emit(step, self.num_steps, value, self.param_name, latest_frame, filepath)
+        if self._abort_requested:
+            value = self.motor_plan.setpoint(self._current_step)
+            self.scan_aborted.emit(self._current_step, self.num_steps, value, self.param_name)
+        else:
+            self.scan_finished.emit(self.num_steps)
+
+
+class BenchmarkTask(ScanSequenceTask):
+    """TEMPORARY scan benchmark worker; reuses the scan task's signals and STOP.
+
+    Runs ``hhg_control.scan.benchmark.run_benchmark`` with exclusive use of the
+    camera and motor. ``run_done`` reports one result row per combination and
+    ``benchmark_done`` the final table; ``scan_finished``/``scan_aborted`` are
+    not emitted, so a stopped benchmark offers no "Continue from step".
+    """
+
+    run_done = pyqtSignal(int, int, dict)
+    benchmark_done = pyqtSignal(dict)
+
+    def __init__(self, scan_mgr, motor, config, folder, *, expected_roi=None, motor_source="unknown") -> None:
+        super().__init__(scan_mgr=scan_mgr, exp_name="Benchmark", param_name="TC motor position (mm)",
+                         start_val=config.start_mm, step_size=0.0, num_steps=config.total_steps,
+                         num_frames=max(config.frames_per_step), expected_roi=expected_roi,
+                         motor=motor, motor_source=motor_source)
+        self.config, self.folder = config, folder
+
+    def run(self) -> None:
+        from hhg_control.scan.benchmark import run_benchmark
+
+        total = len(self.config.runs)
+        try:
+            if self.expected_roi is not None:
+                if self.scan_mgr.get_roi() != self.expected_roi:
+                    self.scan_mgr.set_roi(self.expected_roi)
+                if self.scan_mgr.get_roi() != self.expected_roi:
+                    raise RuntimeError("Camera ROI readback differs from the requested acquisition coordinates.")
+
+            def started(step, value):
+                self._current_step = step
+                self.step_started.emit(step, self.num_steps, value, self.param_name)
+
+            def done(step, value, path, frame, meta):
+                self.motor_step_recorded.emit(step, dict(meta))
+                self.step_completed.emit(step, self.num_steps, value, self.param_name, frame, path)
+
+            result = run_benchmark(
+                self.scan_mgr, self.motor, self.config, self.folder,
+                abort_check=lambda: self._abort_requested, on_step_start=started, on_step_done=done,
+                on_run_done=lambda index, row: self.run_done.emit(index, total, dict(row)),
+                preview=self.preview, motor_source=self.motor_source,
+            )
+            self.benchmark_done.emit(result)
         except Exception as exc:
             self.error_occurred.emit(str(exc))

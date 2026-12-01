@@ -83,7 +83,7 @@ def test_measurement_log_reports_complete_scan_duration(qtbot, tmp_path):
     assert "[SCAN START][SIMULATED]" in log
     assert "[SCAN COMPLETE][SIMULATED]" in log
     assert "All 2 steps saved to disk. Measurement duration:" in log
-    assert len(list(tmp_path.glob("*.h5"))) == 2
+    assert len(list(tmp_path.rglob("*.h5"))) == 2
     window.close()
 
 
@@ -121,7 +121,7 @@ def test_one_point_scan_keeps_endpoints_equal_and_saves_one_mock_step(qtbot, tmp
         lambda: window.active_scan_task is None and "[SCAN COMPLETE]" in window.txt_activity_log.toPlainText(),
         timeout=10000,
     )
-    files = list(tmp_path.glob("*.h5"))
+    files = list(tmp_path.rglob("*.h5"))
     assert len(files) == 1
     with h5py.File(files[0], "r") as h5f:
         assert h5f.attrs["scan_step_index"] == 0
@@ -174,10 +174,10 @@ def test_external_trigger_checkbox_applies_and_reads_back_mock_mode(qtbot, tmp_p
         timeout=3000,
     )
     window._toggle_measurement_scan()
-    qtbot.waitUntil(lambda: window.active_scan_task is None and len(list(tmp_path.glob("*.h5"))) == 2,
+    qtbot.waitUntil(lambda: window.active_scan_task is None and len(list(tmp_path.rglob("*.h5"))) == 2,
                     timeout=10000)
     import h5py
-    with h5py.File(sorted(tmp_path.glob("*.h5"))[0], "r") as h5f:
+    with h5py.File(sorted(tmp_path.rglob("*.h5"))[0], "r") as h5f:
         assert h5f.attrs["trigger_mode"] == TriggerMode.EXTERNAL_EXPOSURE_START.value
     window.close()
 
@@ -232,7 +232,7 @@ def test_live_view_resumes_after_mock_measurement(qtbot, tmp_path):
         and "[SCAN COMPLETE]" in window.txt_activity_log.toPlainText(),
         timeout=10000,
     )
-    assert len(list(tmp_path.glob("*.h5"))) == 2
+    assert len(list(tmp_path.rglob("*.h5"))) == 2
     assert window.scan_manager.state == "LIVE"
     assert "[LIVE] Resuming live view after measurement." in window.txt_activity_log.toPlainText()
 
@@ -293,7 +293,7 @@ def test_stop_cancels_pending_live_to_scan_handoff(qtbot, tmp_path):
     assert window.active_scan_task is None
     assert window.scan_manager.state == "IDLE"
     assert not window._resume_live_after_scan
-    assert not list(tmp_path.glob("*.h5"))
+    assert not list(tmp_path.rglob("*.h5"))
     window.close()
 
 
@@ -324,7 +324,7 @@ def test_measurement_uses_entered_roi_without_apply(qtbot, tmp_path, monkeypatch
         window._toggle_measurement_scan()
         qtbot.waitUntil(lambda: window.active_scan_task is None, timeout=15000)
         assert not warnings
-        paths = list(tmp_path.glob("*.h5"))
+        paths = list(tmp_path.rglob("*.h5"))
         assert len(paths) == 1
         with h5py.File(paths[0]) as h5:
             assert tuple(h5.attrs["roi_bounds"]) == (800, 800, 1056, 832)
@@ -355,7 +355,7 @@ def test_measurement_rejects_trigger_checkbox_hardware_mismatch(qtbot, tmp_path,
 
     assert window.active_scan_task is None
     assert "Trigger checkbox requests" in warnings[0]
-    assert not list(tmp_path.glob("*.h5"))
+    assert not list(tmp_path.rglob("*.h5"))
     camera.close()
 
 
@@ -378,7 +378,7 @@ def test_measurement_rejects_run_larger_than_free_space(qtbot, tmp_path, monkeyp
 
     assert window.active_scan_task is None
     assert "only 0.9 GiB is free" in warnings[0]
-    assert not list(tmp_path.glob("*.h5"))
+    assert not list(tmp_path.rglob("*.h5"))
     camera.close()
 
 

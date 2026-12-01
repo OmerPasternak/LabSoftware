@@ -143,7 +143,7 @@ def test_gui_displays_before_step_finishes_and_zoom_cannot_change_scan(qtbot, tm
         qtbot.waitUntil(camera.second_batch.is_set, timeout=10000)
         qtbot.waitUntil(lambda: window._frame_count > 0, timeout=3000)
         assert window.active_scan_task.isRunning()
-        assert not list(tmp_path.glob("*.h5"))
+        assert not list(tmp_path.rglob("*.h5"))
         assert window.btn_apply_roi.isEnabled() and window.btn_full_sensor.isEnabled()
         window.spn_roi_x1.setValue(928)
         window.btn_apply_roi.click()
@@ -156,7 +156,7 @@ def test_gui_displays_before_step_finishes_and_zoom_cannot_change_scan(qtbot, tm
         qtbot.waitUntil(lambda: window.active_scan_task is None, timeout=15000)
         assert not warnings
         assert not window._scan_preview_timer.isActive()
-        with h5py.File(next(tmp_path.glob("*.h5"))) as h5:
+        with h5py.File(next(tmp_path.rglob("*.h5"))) as h5:
             assert h5["images"].shape == (12, 16, 64)
             assert tuple(h5.attrs["roi_bounds"]) == (800, 800, 864, 816)
     finally:

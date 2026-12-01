@@ -67,7 +67,7 @@ def test_measurement_scan_uses_reader_and_finishes_all_checks(camera, tmp_path):
             assert h5.attrs["schema_version"] == "2.0"
             assert h5["images"].compression is None
             assert np.array_equal(preview, h5["images"][-1])
-    assert not list(tmp_path.glob("*.partial"))
+    assert not list(tmp_path.rglob("*.partial"))
 
 
 @pytest.mark.parametrize("file_frames", [1, 3, 4, 9])
@@ -107,7 +107,7 @@ def test_stop_between_continuous_files_closes_reader_before_finishing_checks(cam
     first = next(iterator)
     stop.set()
     assert list(iterator) == []
-    assert len(list(tmp_path.glob("*.h5"))) == 1
+    assert len(list(tmp_path.rglob("*.h5"))) == 1
     assert json.loads(first[2].with_suffix(".verification.json").read_text())["status"] == "VERIFIED"
 
 
@@ -120,7 +120,7 @@ def test_continuous_resume_preserves_step_numbers_and_does_not_overwrite(camera,
     assert [row[0] for row in first] == [1, 2]
     assert [row[1] for row in first] == [12, 14]
     assert {row[2] for row in first}.isdisjoint(row[2] for row in second)
-    assert len(list(tmp_path.glob("*.h5"))) == 4
+    assert len(list(tmp_path.rglob("*.h5"))) == 4
 
 
 def test_continuous_reader_rejects_cross_file_frame_id_gap(camera, tmp_path):
@@ -373,8 +373,8 @@ def test_stop_retains_partial_and_releases_camera_owner(camera, tmp_path):
     manager = CameraScanManager(camera, tmp_path)
     assert list(manager.execute_scan("stop", "setpoint", 0, 1, 2, 100, abort_check=stop.is_set)) == []
     assert manager.state == "IDLE" and camera.is_connected
-    assert len(list(tmp_path.glob("*.h5.partial"))) == 1
-    assert not list(tmp_path.glob("*.h5"))
+    assert len(list(tmp_path.rglob("*.h5.partial"))) == 1
+    assert not list(tmp_path.rglob("*.h5"))
     assert not any(t.name == "camera-sdk-reader" for t in threading.enumerate())
 
 
@@ -415,7 +415,7 @@ def test_gui_measurement_button_waits_for_verified_completion(qtbot, camera, tmp
     rate = window.scan_manager.last_scan_pipeline["durable_fps"]
     assert rate > 0
     assert f"[MEASUREMENT COMPLETE] Durable FPS: {rate:.1f}" in window.txt_activity_log.toPlainText()
-    records = list(tmp_path.glob("*.verification.json"))
+    records = list(tmp_path.rglob("*.verification.json"))
     assert len(records) == 2
     assert all(json.loads(p.read_text())["status"] == "VERIFIED" for p in records)
     window.close()
