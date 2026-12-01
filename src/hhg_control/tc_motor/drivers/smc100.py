@@ -609,12 +609,15 @@ class SMC100Motor(BaseMotor):
             original = self._number("VA?")
             if not 0 < velocity <= original:
                 raise MotorSafetyError("Only a slower velocity than the controller's current VA is allowed.")
-            self._set_velocity(velocity)
+            changed = not isclose(velocity, original, rel_tol=1e-9, abs_tol=1e-12)
+            if changed:
+                self._set_velocity(velocity)
         try:
             yield original
         finally:
             with self._lock:
-                self._set_velocity(original)
+                if changed:
+                    self._set_velocity(original)
 
     def _set_velocity(self, velocity: float) -> None:
         """Write VA, check TE and confirm by readback; any doubt latches a fault."""

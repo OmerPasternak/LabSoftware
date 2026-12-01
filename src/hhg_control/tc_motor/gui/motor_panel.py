@@ -26,7 +26,7 @@ RANGE_TEXT = f"({HARD_TRAVEL_MM[0]:g}–{HARD_TRAVEL_MM[1]:g} mm)"
 RANGE_WARNINGS = {
     LARGE_STEPS: "The stage will travel across 15–35 mm in 0.5 mm steps, up and back down, "
                  "then return to its current location. ",
-    FREE_RUN: "The stage will travel back and forth across 10–40 mm at a reduced 1 mm/s (the controller's "
+    FREE_RUN: "The stage will travel back and forth across 10–40 mm at 5 mm/s (the controller's "
               "speed is restored afterwards), then return to its current location. ",
     FINE_SCAN: "The stage will travel to 24.6 mm, scan to 25.2 mm in 0.001 mm steps (about 15 minutes), "
                "then return to its current location. ",
@@ -164,7 +164,7 @@ class MotorPanel(QWidget):
         self.test_combo.addItem("Supervised short moves", SHORT_MOVE)
         self.test_combo.addItem("Scan pace and step-size matrix", PACE_MATRIX)
         self.test_combo.addItem("Large steps: 15–35 mm in 0.5 mm steps, up and down", LARGE_STEPS)
-        self.test_combo.addItem("Free run: back and forth across 10–40 mm at 1 mm/s", FREE_RUN)
+        self.test_combo.addItem("Free run: back and forth across 10–40 mm at 5 mm/s", FREE_RUN)
         self.test_combo.addItem("Fine scan timing: 24.6–25.2 mm in 0.001 mm steps", FINE_SCAN)
         self.test_combo.addItem("Experiment-like run: scan with dwell, repeated sweeps", EXPERIMENT)
         self.test_combo.currentIndexChanged.connect(self._refresh_controls)

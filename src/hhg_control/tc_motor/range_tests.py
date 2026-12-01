@@ -24,7 +24,7 @@ LARGE_STEP_MM = 0.5
 FREE_RANGE_MM = (10.0, 40.0)
 # The free run temporarily lowers the controller's working velocity (VA) to
 # this value and restores the original afterwards (SMC100Motor.temporary_velocity).
-FREE_RUN_SPEED_MM_S = 1.0
+FREE_RUN_SPEED_MM_S = 5.0
 FINE_RANGE_MM = (24.6, 25.2)
 FINE_STEP_MM = 0.001
 EXPERIMENT_DEFAULTS = {"start_mm": 24.6, "end_mm": 25.2, "step_mm": 0.002, "dwell_s": 0.5, "sweeps": 5}
@@ -226,7 +226,7 @@ def run_range_test(seq, kind, cycles, timeout_s, settle_s, cancel, report, progr
     with speed as original_speed:
         if kind == FREE_RUN:
             report["velocity"] = {"free_run_mm_s": FREE_RUN_SPEED_MM_S, "controller_va_before_mm_s": original_speed}
-            progress(f"Motor test: velocity lowered to {FREE_RUN_SPEED_MM_S:g} mm/s "
+            progress(f"Motor test: free-run velocity {FREE_RUN_SPEED_MM_S:g} mm/s "
                      f"(controller VA {original_speed:g} mm/s is restored afterwards).")
         _run_phases(seq, phases, timeout_s, settle_s, cancel, blocks, progress, on_position, checkpoint,
                     check_cancel)

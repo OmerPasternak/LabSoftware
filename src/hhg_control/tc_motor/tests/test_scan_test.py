@@ -242,7 +242,7 @@ def test_free_run_lowers_and_restores_velocity(fake_clock, tmp_path):
     assert report["velocity"]["free_run_mm_s"] == FREE_RUN_SPEED_MM_S
     assert report["velocity"]["restored_mm_s"] == 5
     assert motor._velocity == 5
-    assert any("velocity lowered to 1 mm/s" in m for m in messages)
+    assert any("free-run velocity 5 mm/s" in m for m in messages)
 
 
 def test_experiment_run_sweeps_with_dwell_and_reports_timing(fake_clock, tmp_path):
@@ -292,3 +292,20 @@ def test_smc100_temporary_velocity_is_slower_only_and_restored():
         driver.move_to(25)
     assert line.replies["VA?"] == "5"
     assert [w for w in line.writes if w.startswith("1VA") and w != "1VA?"] == ["1VA1", "1VA5"]
+
+
+def test_smc100_temporary_velocity_at_current_speed_writes_nothing():
+    from pathlib import Path
+    from hhg_control.tc_motor import range_tests
+    from hhg_control.tc_motor.drivers.smc100 import SafetyProfile, SMC100Motor
+    from hhg_control.tc_motor.recovery_selftest import _ScriptedLine
+    profile = SafetyProfile.from_json(Path(range_tests.__file__).parent / "profiles" /
+                                      "TC_motor_LTA-HS_COM21_profile.json")
+    line = _ScriptedLine()
+    line.replies.update({"VE": "SMC_CC - Controller-driver version  3. 1. 2", "SU?": "3.53932e-05",
+                         "VA?": "5", "AC?": "20", "SL?": "0", "SR?": "50", "TP": "19.99997"})
+    driver = SMC100Motor("COM21", profile=profile, transport_factory=lambda: line)
+    driver.connect()
+    with driver.temporary_velocity(range_tests.FREE_RUN_SPEED_MM_S) as original:
+        assert original == 5
+    assert not [w for w in line.writes if w.startswith("1VA") and w != "1VA?"]
