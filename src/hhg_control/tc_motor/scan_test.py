@@ -9,7 +9,7 @@ import time
 from .drivers.base import MotorError, MotorLimits, MotorSafetyError
 from .drivers.mock import MockMotor
 from .reporting import save_setup_report
-from .range_tests import FINE_SCAN, FREE_RUN, LARGE_STEPS, RANGE_TESTS, run_range_test
+from .range_tests import EXPERIMENT, FINE_SCAN, FREE_RUN, LARGE_STEPS, RANGE_TESTS, run_range_test
 from .sequencer import MotionAborted, MotorSequencer
 
 ENDURANCE = "link_endurance"
@@ -242,7 +242,7 @@ def _motion_test(seq, kind, cycles, timeout_s, settle_s, cancel, report, progres
 
 
 def run_motor_test(seq, kind, *, seconds, poll_s, cycles, timeout_s, settle_s,
-                   cancel, path: str | Path, progress, on_position) -> None:
+                   cancel, path: str | Path, progress, on_position, options: dict | None = None) -> None:
     """Write a local report with completed work and any abort or raw serial error."""
     report = {
         "schema_version": 1, "report_type": "tc_motor_acceptance_test", "test": kind,
@@ -272,7 +272,7 @@ def run_motor_test(seq, kind, *, seconds, poll_s, cycles, timeout_s, settle_s,
                 raise ValueError("The test requires 1–30 reciprocal cycles per combination.")
             if kind in RANGE_TESTS:
                 run_range_test(seq, kind, cycles, timeout_s, settle_s, cancel, report, progress,
-                               on_position, lambda: save_setup_report(report, path), _check_cancel)
+                               on_position, lambda: save_setup_report(report, path), _check_cancel, options)
             else:
                 _motion_test(seq, kind, cycles, timeout_s, settle_s, cancel, report,
                              progress, on_position, lambda: save_setup_report(report, path))

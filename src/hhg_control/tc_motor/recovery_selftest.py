@@ -67,6 +67,9 @@ class _ScriptedLine(FramedSerialTransport):
         if cmd.startswith("PA"):
             self.replies["TP"] = cmd[2:]
             return
+        if cmd.startswith("VA") and cmd != "VA?":
+            self.replies["VA?"] = cmd[2:]
+            return
         if cmd == "ST":
             return
         if self.corrupt_every and cmd in ("TS", "TP"):

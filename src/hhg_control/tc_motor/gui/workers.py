@@ -335,7 +335,8 @@ class MotorWorker(QThread):
             save_setup_report(report, args[0])
             self.activity.emit("Setup report saved: " + str(args[0]))
         elif operation == "run_motor_test":
-            kind, path, seconds, poll_s, cycles, timeout_s, settle_s = args
+            kind, path, seconds, poll_s, cycles, timeout_s, settle_s, *extra = args
+            options = extra[0] if extra else None
             settings = self._connection_settings
             seq = self._sequencer
             live_ready = bool(seq is not None and settings is not None and settings.transport == LABVIEW_INSPECTION
@@ -361,7 +362,7 @@ class MotorWorker(QThread):
                 run_motor_test(test_seq, kind, seconds=seconds,
                                poll_s=poll_s, cycles=cycles, timeout_s=timeout_s, settle_s=settle_s,
                                cancel=self._test_cancel, path=path, progress=self.activity.emit,
-                               on_position=self.status_ready.emit)
+                               on_position=self.status_ready.emit, options=options)
             except MotionAborted as error:
                 if getattr(error, "stop_cleanup_error", None):
                     raise

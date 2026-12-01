@@ -2,9 +2,13 @@
 
 Only PA (absolute move) and addressed ST (controlled stop) change motion.
 Connection never resets, homes, enables, zeroes, or programs the controller.
+The one exception is ``temporary_velocity``: an explicitly requested, slower
+working velocity (VA, not saved to controller memory) that is restored and
+verified afterwards.
 Native units are not called mm until a reviewed calibration profile matches.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
@@ -587,6 +591,40 @@ class SMC100Motor(BaseMotor):
                 raise
             finally:
                 self._preparing_move = False
+
+    @contextmanager
+    def temporary_velocity(self, velocity_mm_s: float):
+        """Run a block at a slower VA, then restore and verify the original VA.
+
+        Only a reduction is allowed, only with motion enabled under a reviewed
+        profile. VA set outside configuration mode is not saved in controller
+        memory, so a power cycle also restores the stored value. If the restore
+        cannot be verified, the session latches a fault and the controller is
+        left at the slower (safer) speed.
+        """
+        with self._lock:
+            if not self.motion_enabled or self.profile is None or self._fault:
+                raise MotorSafetyError("A slower velocity needs an enabled, fault-free reviewed motion session.")
+            velocity = finite(velocity_mm_s, "velocity_mm_s")
+            original = self._number("VA?")
+            if not 0 < velocity <= original:
+                raise MotorSafetyError("Only a slower velocity than the controller's current VA is allowed.")
+            self._set_velocity(velocity)
+        try:
+            yield original
+        finally:
+            with self._lock:
+                self._set_velocity(original)
+
+    def _set_velocity(self, velocity: float) -> None:
+        """Write VA, check TE and confirm by readback; any doubt latches a fault."""
+        self._transport.write(f"{self.axis}VA{velocity:.6g}")
+        self._command_error()
+        readback = self._number("VA?")
+        if not isclose(readback, velocity, rel_tol=1e-6, abs_tol=1e-9):
+            self._fail(f"VA readback {readback:g} differs from requested {velocity:g} mm/s")
+            raise MotorError(self._fault)
+        self.inspection_settings = {**self.inspection_settings, "VA": readback}
 
     def stop(self) -> None:
         """Send addressed ST only; preserves servo holding and does not prove standstill."""

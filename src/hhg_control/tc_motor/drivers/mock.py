@@ -1,6 +1,7 @@
 """Project-owned SMC100/LTA-HS simulator; no Newport software or hardware access."""
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from math import sqrt
 from threading import RLock
 import time
@@ -47,6 +48,18 @@ class MockMotor(BaseMotor):
         self._lock = RLock()
         self._profile: tuple[float, float, float, float, float, float] | None = None
         self._state_code = "32"
+
+    @contextmanager
+    def temporary_velocity(self, velocity_mm_s: float):
+        """Simulate a slower working velocity, restoring the original afterwards."""
+        velocity = finite(velocity_mm_s, "velocity_mm_s")
+        if not 0 < velocity <= self._velocity:
+            raise MotorSafetyError("Only a slower velocity than the current one is allowed.")
+        original, self._velocity = self._velocity, velocity
+        try:
+            yield original
+        finally:
+            self._velocity = original
 
     def connect(self) -> MotorInfo:
         """Open the simulated session at its existing position; never home or zero."""

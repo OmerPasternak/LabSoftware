@@ -12,20 +12,22 @@ from PyQt6.QtWidgets import (
     QSpinBox, QVBoxLayout, QWidget,
 )
 
+from hhg_control.tc_motor.drivers.base import MotorSafetyError
 from hhg_control.tc_motor.drivers.smc100 import HARD_TRAVEL_MM
+from hhg_control.tc_motor.range_tests import EXPERIMENT_DEFAULTS, experiment_options
 from hhg_control.tc_motor.scan_test import (
-    ENDURANCE, FINE_SCAN, FREE_RUN, LARGE_STEPS, MOCK_FAULTS, MOTION_TESTS, PACE_MATRIX, RECOVERY_CHECK,
-    SHORT_MOVE,
+    ENDURANCE, EXPERIMENT, FINE_SCAN, FREE_RUN, LARGE_STEPS, MOCK_FAULTS, MOTION_TESTS, PACE_MATRIX,
+    RECOVERY_CHECK, SHORT_MOVE,
 )
 
 # Physical hard travel limit, shown wherever a position is entered or displayed.
 RANGE_TEXT = f"({HARD_TRAVEL_MM[0]:g}–{HARD_TRAVEL_MM[1]:g} mm)"
 
 RANGE_WARNINGS = {
-    LARGE_STEPS: "The stage will travel across 10–40 mm (clipped to the reviewed profile limits) in 1 mm steps, "
-                 "up and back down, then return to its current location. ",
-    FREE_RUN: "The stage will travel back and forth across 10–40 mm (clipped to the reviewed profile limits) "
-              "without stopping between steps, then return to its current location. ",
+    LARGE_STEPS: "The stage will travel across 15–35 mm in 0.5 mm steps, up and back down, "
+                 "then return to its current location. ",
+    FREE_RUN: "The stage will travel back and forth across 10–40 mm at a reduced 1 mm/s (the controller's "
+              "speed is restored afterwards), then return to its current location. ",
     FINE_SCAN: "The stage will travel to 24.6 mm, scan to 25.2 mm in 0.001 mm steps (about 15 minutes), "
                "then return to its current location. ",
 }
@@ -161,9 +163,10 @@ class MotorPanel(QWidget):
         self.test_combo.addItem("Offline fault containment", MOCK_FAULTS)
         self.test_combo.addItem("Supervised short moves", SHORT_MOVE)
         self.test_combo.addItem("Scan pace and step-size matrix", PACE_MATRIX)
-        self.test_combo.addItem("Large steps: 10–40 mm in 1 mm steps, up and down", LARGE_STEPS)
-        self.test_combo.addItem("Free run: back and forth across 10–40 mm", FREE_RUN)
+        self.test_combo.addItem("Large steps: 15–35 mm in 0.5 mm steps, up and down", LARGE_STEPS)
+        self.test_combo.addItem("Free run: back and forth across 10–40 mm at 1 mm/s", FREE_RUN)
         self.test_combo.addItem("Fine scan timing: 24.6–25.2 mm in 0.001 mm steps", FINE_SCAN)
+        self.test_combo.addItem("Experiment-like run: scan with dwell, repeated sweeps", EXPERIMENT)
         self.test_combo.currentIndexChanged.connect(self._refresh_controls)
         self.test_button = QPushButton("Run selected test…")
         self.test_button.clicked.connect(self._start_motor_test)
@@ -293,10 +296,33 @@ class MotorPanel(QWidget):
             cycles, accepted = QInputDialog.getInt(self, "Free run", "Round trips across the range", cycles, 1, 30)
             if not accepted:
                 return
+        options = None
+        warning = RANGE_WARNINGS.get(kind)
+        if kind == EXPERIMENT:
+            d = EXPERIMENT_DEFAULTS
+            text, accepted = QInputDialog.getText(
+                self, "Experiment-like run",
+                f"Start mm, end mm, step mm, dwell s, sweeps {RANGE_TEXT}:",
+                text=f"{d['start_mm']}, {d['end_mm']}, {d['step_mm']}, {d['dwell_s']}, {d['sweeps']}")
+            if not accepted:
+                return
+            try:
+                start, end, step, dwell, sweeps = (part.strip() for part in text.split(","))
+                options = experiment_options({"start_mm": float(start), "end_mm": float(end),
+                                              "step_mm": float(step), "dwell_s": float(dwell),
+                                              "sweeps": int(sweeps)})
+            except (ValueError, MotorSafetyError) as error:
+                self._show_error(f"Experiment-like run settings not accepted: {error}")
+                return
+            points = round((options["end_mm"] - options["start_mm"]) / options["step_mm"]) + 1
+            minutes = points * options["sweeps"] * (1.3 + options["dwell_s"] + self.settle_spin.value()) / 60
+            warning = (f"The stage will scan {options['start_mm']:g}–{options['end_mm']:g} mm in "
+                       f"{options['step_mm']:g} mm steps ({points} points) with {options['dwell_s']:g} s dwell, "
+                       f"{options['sweeps']} sweeps (about {minutes:.0f} min), then return to its current location. ")
         if kind in MOTION_TESTS:
             answer = QMessageBox.question(
                 self, "Start supervised TC motor motion?",
-                (RANGE_WARNINGS.get(kind) or
+                (warning or
                  "The stage will move in both directions around its current location. ") +
                 "Check the mounted clearance and keep the independent stop available.\n\n"
                 "Start the supervised physical test now?",
@@ -306,7 +332,7 @@ class MotorPanel(QWidget):
                 return
         path = REPORTS_DIR / f"TC_motor_test_{kind}_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
         if not self.worker.submit("run_motor_test", kind, path, seconds, poll_s, cycles,
-                                  self.timeout_spin.value(), self.settle_spin.value()):
+                                  self.timeout_spin.value(), self.settle_spin.value(), options):
             self._show_error("Motor test could not start. Wait for the current action or acknowledge STOP.")
 
     def _save_setup_report(self) -> None:
