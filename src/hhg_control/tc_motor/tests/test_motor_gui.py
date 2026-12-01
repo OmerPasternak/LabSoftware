@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 from PyQt6.QtCore import QTimer, Qt
 
+from hhg_control.tc_motor.gui import motor_panel as motor_panel_module
 from hhg_control.tc_motor.gui.motor_panel import MotorPanel
 from hhg_control.tc_motor.gui.workers import ConnectionSettings, MotorWorker
 from hhg_control.tc_motor.drivers.base import MotorError, MotorLimits
@@ -96,7 +97,7 @@ def test_explicit_transport_choice_reaches_worker_and_locks_while_connected(qtbo
     assert not panel.move_button.isEnabled() and not panel.report_button.isEnabled()
     assert not panel.transport_combo.isEnabled()
     panel.mode_combo.setCurrentText("Physical")
-    assert selections == [] and "INSPECTION ONLY" in panel.banner.text()
+    assert selections == [] and "lab safety profile always applied" in panel.banner.text()
     assert panel.position_label.text() == "Motor location (0–40 mm): —" and "not loaded" in panel.limits_label.text()
     panel.transport_combo.setCurrentIndex(1)
     assert panel.transport_combo.currentData() == "serial"
@@ -141,7 +142,7 @@ def test_report_cannot_overwrite_selected_safety_profile(qtbot, motor_window, tm
     # Use a mock factory for all physical-mode UI actions; no serial resource opens.
     panel = motor_window(lambda _: MotorSequencer(MockMotor(MotorLimits(0, 10, 1, 2, 2))))
     panel.mode_combo.setCurrentText("Physical")
-    panel.profile_edit.setText(str(path))
+    monkeypatch.setattr(motor_panel_module, "LAB_PROFILE_PATH", str(path))
     connect_mock(qtbot, panel)
     qtbot.mouseClick(panel.report_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: "separate from the active safety profile" in panel.log.toPlainText())
@@ -179,7 +180,7 @@ def test_motion_test_stop_prevents_another_step_and_restores_button(qtbot, motor
     panel.poll_timer.setInterval(60_000)
     panel.mode_combo.setCurrentText("Physical")
     panel.transport_combo.setCurrentIndex(panel.transport_combo.findData(LABVIEW_INSPECTION))
-    panel.profile_edit.setText(str(tmp_path / "reviewed-profile.json"))
+    monkeypatch.setattr(motor_panel_module, "LAB_PROFILE_PATH", str(tmp_path / "reviewed-profile.json"))
     panel.test_combo.setCurrentIndex(panel.test_combo.findData(SHORT_MOVE))
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(panel.test_button.isEnabled)
@@ -212,7 +213,7 @@ def test_motion_test_stop_prevents_another_step_and_restores_button(qtbot, motor
     assert report["stop_verification_error"] is None and report["stop_latched"]
 
 
-def test_profiled_test_stop_all_stops_motor_during_endurance(qtbot, motor_window, tmp_path):
+def test_profiled_test_stop_all_stops_motor_during_endurance(qtbot, motor_window, tmp_path, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     motor_window.gates.append(release)
     stopped = threading.Event()
@@ -232,7 +233,7 @@ def test_profiled_test_stop_all_stops_motor_during_endurance(qtbot, motor_window
     panel.poll_timer.setInterval(60_000)
     panel.mode_combo.setCurrentText("Physical")
     panel.transport_combo.setCurrentIndex(panel.transport_combo.findData(LABVIEW_INSPECTION))
-    panel.profile_edit.setText(str(tmp_path / "reviewed-profile.json"))
+    monkeypatch.setattr(motor_panel_module, "LAB_PROFILE_PATH", str(tmp_path / "reviewed-profile.json"))
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(panel.test_button.isEnabled)
     report_path = tmp_path / "endurance.json"
@@ -441,79 +442,6 @@ def test_inspection_serial_fault_pauses_polling_and_closes_without_stop(qtbot, m
     qtbot.waitUntil(lambda: not panel.worker.isRunning())
 
 
-def test_labview_inspection_recovers_on_separate_polls_and_pauses_on_failed_retry(qtbot, motor_window, monkeypatch):
-    from hhg_control.tc_motor.drivers import labview_inspection
-
-    frame = "b1 d5 05 82 82 82 9a 9a 6a 0a"
-
-    class InspectionPeer(SyntheticSerial):
-        opens = 0
-        last_exchange = {}
-        corrupt_status = 0
-
-        def open(self):
-            self.opens += 1
-            super().open()
-
-        def query(self, text):
-            if text == "1TS" and self.corrupt_status:
-                self.commands.append(text)
-                self.corrupt_status -= 1
-                self.last_exchange = {"command": text, "rx_hex": frame}
-                raise InvalidSerialBytes(f"RX hex={frame}")
-            return super().query(text)
-
-        def write(self, text):
-            pytest.fail(f"Query-only inspection must not dispatch {text}")
-
-    peer = InspectionPeer()
-    monkeypatch.setattr(labview_inspection, "LabviewInspectionTransport", lambda _: peer)
-    monkeypatch.setattr(LabviewInspectionMotor, "FAULT_QUIET_S", 0)
-    panel = motor_window()
-    panel.poll_timer.setInterval(60_000)
-    panel.mode_combo.setCurrentText("Physical")
-    panel.transport_combo.setCurrentIndex(panel.transport_combo.findData(LABVIEW_INSPECTION))
-    qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
-    assert peer.opens == 2 and not panel.move_button.isEnabled() and not panel.stop_button.isEnabled()
-    snapshot = ["1VE", "1ZX?", "1TS", "1TP", "1TP"]
-    assert peer.commands[-len(snapshot):] == snapshot
-
-    peer.corrupt_status = 1
-    peer.responses["TP"] = "2.125"
-    assert panel.worker.submit("snapshot")
-    qtbot.waitUntil(lambda: "Inspection recovered on a fresh session:" in panel.log.toPlainText())
-    assert peer.opens == 4 and panel.position_label.text() == "Motor location (0–40 mm): 2.125000"
-    assert peer.commands[-len(snapshot):] == snapshot
-    assert frame in panel.log.toPlainText()
-    qtbot.waitUntil(lambda: not panel.worker.is_busy)
-
-    peer.corrupt_status = 1
-    assert panel.worker.submit("snapshot")
-    qtbot.waitUntil(lambda: panel.log.toPlainText().count("Inspection recovered on a fresh session:") == 2
-                   and not panel.worker.is_busy)
-    assert peer.opens == 6 and panel.poll_timer.isActive()
-
-    peer.corrupt_status = 2
-    assert panel.worker.submit("snapshot")
-    qtbot.waitUntil(lambda: panel._connection.communication_uncertain and not panel.worker.is_busy)
-    assert peer.opens == 8 and not panel.poll_timer.isActive()
-    assert "fresh inspection read failed" in panel.log.toPlainText()
-    assert panel.position_label.text() == "Motor location (0–40 mm): unknown"
-    assert not panel.worker.submit("snapshot")
-    qtbot.mouseClick(panel.disconnect_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: not panel._connection.has_session and not panel.worker.is_busy)
-    assert peer.closed
-    qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
-    assert peer.opens == 10 and panel.poll_timer.isActive()
-    panel.close()
-    qtbot.waitUntil(lambda: not panel.worker.isRunning())
-    # Qt can deliver the queued finished signal after the worker has stopped.
-    qtbot.waitUntil(lambda: not panel.isVisible())
-    assert peer.closed
-
-
 def test_disconnect_interrupts_labview_inspection_recovery(qtbot, motor_window, monkeypatch):
     peer = SyntheticSerial()
     driver = LabviewInspectionMotor("COM21", transport_factory=lambda: peer)
@@ -561,70 +489,6 @@ def test_labview_inspection_renewal_refuses_changed_identity():
     assert driver.communication_uncertain and not driver.motion_enabled
     assert seq.disconnect() and peer.closed
     assert peer.commands[begin:] == ["1VE", "1ZX?"]
-
-
-@pytest.mark.parametrize("faults", [1, 2])
-def test_inspection_report_waits_for_poll_and_saves_identity_fault_evidence(
-    qtbot, motor_window, monkeypatch, tmp_path, faults,
-):
-    peer = SyntheticSerial()
-    peer.last_exchange = {}
-    driver = LabviewInspectionMotor("COM21", transport_factory=lambda: peer)
-    panel = motor_window(lambda _: MotorSequencer(driver))
-    panel.poll_timer.setInterval(60_000)
-    panel.mode_combo.setCurrentText("Physical")
-    panel.transport_combo.setCurrentIndex(panel.transport_combo.findData(LABVIEW_INSPECTION))
-    qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
-
-    frame = "26 2b c5 51 05 b5 48 53 0d"
-    entered, release = threading.Event(), threading.Event()
-    motor_window.gates.append(release)
-    query = peer.query
-    attempts = 0
-
-    def read(command):
-        nonlocal attempts
-        if command == "1ZX?":
-            attempts += 1
-            if attempts == 1:
-                entered.set()
-                assert release.wait(3)
-            if attempts <= faults:
-                peer.commands.append(command)
-                peer.last_exchange = {"command": command, "rx_hex": frame}
-                raise InvalidSerialBytes(f"RX hex={frame}")
-        return query(command)
-
-    target = tmp_path / "inspection.json"
-    monkeypatch.setattr(peer, "query", read)
-    monkeypatch.setattr(driver, "FAULT_QUIET_S", 0)
-    monkeypatch.setattr("hhg_control.tc_motor.gui.motor_panel.QFileDialog.getSaveFileName",
-                        lambda *_args: (str(target), "JSON (*.json)"))
-    begin = len(peer.commands)
-    assert panel.worker.submit("snapshot")
-    try:
-        qtbot.waitUntil(entered.is_set)
-        assert panel.report_button.isEnabled() and panel.worker.is_busy
-        qtbot.mouseClick(panel.report_button, Qt.MouseButton.LeftButton)
-    finally:
-        release.set()
-    qtbot.waitUntil(lambda: "Setup report saved:" in panel.log.toPlainText() and not panel.worker.is_busy)
-    report = json.loads(target.read_text(encoding="utf-8"))
-    assert attempts == 2 and panel.report_button.isEnabled()
-    assert report["last_successful_status"]["native_position"] == 2
-    assert report["status_source"] == "Last completed inspection snapshot"
-    expected = ["1VE", "1ZX?"] * 2
-    if faults == 1:
-        expected += ["1TS", "1TP", "1TP"]
-        assert report["status"]["native_position"] == 2
-        assert report["transport"]["inspection_recovery"]["wire"]["rx_hex"] == frame
-        assert panel.poll_timer.isActive() and not report["communication_uncertain"]
-    else:
-        assert report["status"] is None and report["communication_uncertain"]
-        assert report["transport"]["inspection_last_exchange"]["rx_hex"] == frame
-        assert not panel.poll_timer.isActive()
-    assert peer.commands[begin:] == expected
 
 
 @pytest.mark.parametrize(("stationary_reads", "confirmed"), [
@@ -718,7 +582,7 @@ def test_motion_profile_serial_fault_requires_explicit_physical_recovery(
     panel = motor_window(lambda _: MotorSequencer(
         SMC100Motor("COM21", profile=reviewed, transport_factory=lambda: serial)))
     panel.mode_combo.setCurrentText("Physical")
-    panel.profile_edit.setText("synthetic test profile")
+    monkeypatch.setattr(motor_panel_module, "LAB_PROFILE_PATH", "synthetic test profile")
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
     serial.corrupt_position = True
@@ -784,3 +648,22 @@ def test_no_control_changes_state_during_a_background_poll(qtbot, motor_window, 
             panel.worker._busy = False
             panel.worker._active_operation = None
         panel._busy = False
+
+
+def test_physical_connections_always_use_the_lab_safety_profile(qtbot, motor_window):
+    """No profile field: every physical connection is built with the lab profile and lab settle time."""
+    from hhg_control.tc_motor.gui.workers import create_sequencer
+    from hhg_control.tc_motor.lab_settings import LAB_PROFILE_PATH, SCAN_SETTLE_S, load_lab_profile
+    selections = []
+    panel = motor_window(lambda settings: selections.append(settings) or MotorSequencer(
+        MockMotor(MotorLimits(0, 10, 1, 2, 2))))
+    assert not hasattr(panel, "profile_edit") and not hasattr(panel, "profile_button")
+    assert panel.settle_spin.value() == pytest.approx(SCAN_SETTLE_S)
+    panel.mode_combo.setCurrentText("Physical")
+    assert "lab safety profile always applied" in panel.banner.text()
+    qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: bool(selections))
+    assert selections[0].profile_path == str(LAB_PROFILE_PATH)
+    for transport in ("visa", "serial", LABVIEW_INSPECTION):
+        seq = create_sequencer(ConnectionSettings("Physical", "COM21", transport=transport))
+        assert isinstance(seq.driver, SMC100Motor) and seq.driver.profile == load_lab_profile()

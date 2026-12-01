@@ -162,7 +162,9 @@ def test_driver_keeps_motion_locked_with_explicit_direct_transport():
     from hhg_control.tc_motor.gui.workers import ConnectionSettings, create_sequencer
     seq = create_sequencer(ConnectionSettings("Physical", "COM21", transport="serial"))
     assert isinstance(seq.driver._transport_factory(), DirectSerialTransport)
-    assert not seq.motion_enabled and not seq.is_connected and seq.driver.profile is None
+    from hhg_control.tc_motor.lab_settings import load_lab_profile
+    # Unconnected: no motion yet; the lab safety profile is always applied by default.
+    assert not seq.motion_enabled and not seq.is_connected and seq.driver.profile == load_lab_profile()
 
 
 def test_direct_open_failure_does_not_attempt_visa(monkeypatch):

@@ -56,14 +56,15 @@ def create_sequencer(settings: ConnectionSettings):
         raise ValueError("Unknown motor mode.")
     if not settings.resource.strip():
         raise ValueError("Enter the COM port before connecting.")
-    if settings.transport == LABVIEW_INSPECTION and not settings.profile_path.strip():
-        return MotorSequencer(LabviewInspectionMotor(settings.resource.strip(), axis=settings.axis))
     from hhg_control.tc_motor.drivers.smc100 import SMC100Motor, SafetyProfile
+    from hhg_control.tc_motor.lab_settings import load_lab_profile
 
+    # Every physical connection uses the reviewed lab safety profile by default;
+    # an explicit profile path (tests, other setups) may replace it, never remove it.
     profile = (
         SafetyProfile.from_json(settings.profile_path)
         if settings.profile_path.strip()
-        else None
+        else load_lab_profile()
     )
     return MotorSequencer(
         SMC100Motor(settings.resource.strip(), axis=settings.axis, profile=profile,

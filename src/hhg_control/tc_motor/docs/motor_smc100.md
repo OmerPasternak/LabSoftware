@@ -74,40 +74,20 @@ Send the JSON even when the console reports a fault. `recovery_outcome` records
 before the probe. A successful probe establishes fresh readback for that event.
 The original corruption remains in the report and makes the overall run fail.
 
-## Connect for physical inspection
+## Connect (lab safety profile always applied)
 
-1. Select **Physical**, enter the COM number **21** and axis **1**, and leave
-   the safety profile blank. The default VISA path requires an exclusive VISA
-   lock. **Direct serial (pySerial)** uses an exclusive Windows COM handle and
-   bypasses VISA. The selected transport is used explicitly.
+1. Select **Physical**, enter the COM number **21** and axis **1**. There is no
+   profile field: every physical connection uses the reviewed lab profile
+   `profiles/TC_motor_LTA-HS_COM21_profile.json` (0.1–40 mm, 5 mm/s,
+   20 mm/s², see `lab_settings.py`), and the driver enforces the 0–40 mm hard
+   limit in code. The default VISA path requires an exclusive VISA lock.
+   **Direct serial (pySerial)** uses an exclusive Windows COM handle instead.
 2. Connect only when authorized. The app reads the controller version, stage
-   reference, position, status, encoder increment, speed, acceleration, limits
-   and compensation. Position is shown in controller units with mm unverified.
-   Motion stays locked with a blank profile.
-3. Use **Save setup report…** while connected. It saves the latest cached
-   settings (`SU`, `VA`, `AC`, `SL`,
-   `SR`, `BA`, `BH`). Record the instrument label and calibration/control
-   report separately. The export cannot overwrite the active safety profile,
-   and it identifies whether the source is Mock or Physical.
-   **VISA (TC motor test mode)** with a blank profile exports the last completed snapshot without
-   additional serial queries, even after polling pauses. When communication
-   is uncertain, current status is blank and the last successful status is
-   separate. Other modes take fresh readback while idle.
-
-With a blank profile, **VISA (TC motor test mode)** is inspection only. It reads in
-short exclusive windows using LabVIEW-style timing. Each poll sends one
-status query. After READY it reports
-position only when two of up to three new readings agree in controller units.
-If all three differ, the display shows that position is unconfirmed and polling
-continues. Each poll can retry one eligible corrupt reply after a 300 ms quiet
-period, reopening the port exclusively, verifying identity and taking fresh
-readings. The retry also covers an identity query whose reply is corrupt.
-A valid reply that identifies a different controller or stage ends polling.
-The activity log records each successful recovery and the setup
-report includes their count and the latest corrupt exchange. A failed retry,
-timeout, setting drift, identity change or failed cleanup pauses polling.
-This mode never commands
-motion and disconnects without sending STOP.
+   reference, status, position, encoder increment, speed, acceleration, limits
+   and compensation, and refuses motion unless they match the profile. Motion
+   then also needs **Resume after STOP** and a READY status.
+3. Use **Save setup report…** while connected for the cached settings and
+   identity. The stationary settle time defaults to `SCAN_SETTLE_S`.
 
 ## Run the TC motor acceptance tests
 
@@ -119,7 +99,7 @@ the path. The report preserves verified steps and faults even when a test aborts
 1. **Read-only link endurance** keeps the current exclusive VISA session open
    and sends `TS` and `TP` at the selected minimum interval. Use the
    reviewed-profile connection to test the same VISA path used for motion.
-   A blank profile instead uses the LabVIEW-style readback path. Select a
+   Select a
    duration at least as long as the planned scan.
 2. **Offline fault containment** uses a separate mock motor. It checks that a
    lost reply before dispatch, after dispatch, while moving, or at arrival
@@ -142,8 +122,7 @@ both directions. The test ends after the first communication fault, unverified
 arrival or STOP request. It keeps verified results and issues no automatic
 return move after a fault. In profiled test mode, **STOP ALL** cancels pending
 or active tests and requests the controller's controlled stop, including
-during the endurance benchmark. With a blank profile, **Cancel test** cancels
-the read-only workload. The button returns to its regular label afterward.
+during the endurance benchmark. The button returns to its regular label afterward.
 Rearming still requires **Resume after STOP**. Keep the independent physical
 stop available throughout supervised testing.
 

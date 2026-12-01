@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
 
 from hhg_control.tc_motor.drivers.base import MotorSafetyError
 from hhg_control.tc_motor.drivers.smc100 import HARD_TRAVEL_MM
+from hhg_control.tc_motor.lab_settings import LAB_PROFILE_PATH, SCAN_SETTLE_S
 from hhg_control.tc_motor.range_tests import EXPERIMENT_DEFAULTS, experiment_options
 from hhg_control.tc_motor.transport_compare import COMPARE_DEFAULTS
 from hhg_control.tc_motor.scan_test import (
@@ -114,15 +115,6 @@ class MotorPanel(QWidget):
         self.axis_spin.setRange(1, 31)
         self.axis_spin.setValue(1)
         form.addRow("Controller address", self.axis_spin)
-        profile_row = QHBoxLayout()
-        self.profile_edit = QLineEdit()
-        self.profile_edit.setPlaceholderText("Optional reviewed JSON profile; absent = inspection only")
-        self.profile_edit.textChanged.connect(self._mode_changed)
-        self.profile_button = QPushButton("Browse…")
-        self.profile_button.clicked.connect(self._browse_profile)
-        profile_row.addWidget(self.profile_edit)
-        profile_row.addWidget(self.profile_button)
-        form.addRow("Physical safety profile", profile_row)
         connection_buttons = QHBoxLayout()
         self.connect_button = QPushButton("Connect")
         self.connect_button.clicked.connect(self._connect_motor)
@@ -197,7 +189,7 @@ class MotorPanel(QWidget):
         relative_row.addWidget(self.plus_button)
         motion_form.addRow("Relative step", relative_row)
         self.timeout_spin = self._spin(1, .1, 600, 30, " s")
-        self.settle_spin = self._spin(2, 0, 60, 0, " s")
+        self.settle_spin = self._spin(2, 0, 60, SCAN_SETTLE_S, " s")
         motion_form.addRow("Completion timeout", self.timeout_spin)
         motion_form.addRow("Stationary settling time", self.settle_spin)
         layout.addWidget(self.motion_group)
@@ -225,23 +217,19 @@ class MotorPanel(QWidget):
                 and self.transport_combo.currentData() == LABVIEW_INSPECTION)
 
     def _uses_labview_inspection(self) -> bool:
-        """Identify test mode with a blank profile and recovering read-only polling."""
-        return self._uses_test_mode() and not self.profile_edit.text().strip()
+        """Never: every physical connection now uses the lab safety profile (lab_settings)."""
+        return False
 
     def _mode_changed(self, *_args) -> None:
         """Show explicit mode and prohibit substituting mock limits for physical ones."""
         physical = self.mode_combo.currentText() == "Physical"
         if physical:
             self.banner.setText(
-                "PHYSICAL — TC MOTOR TEST MODE. Read-only with a blank safety profile."
-                if self._uses_labview_inspection() else
-                "PHYSICAL — TC MOTOR TEST MODE. Supervise the stage and keep the independent stop available."
+                f"PHYSICAL — TC MOTOR TEST MODE. Lab safety profile always applied {RANGE_TEXT}. "
+                "Supervise the stage and keep the independent stop available."
                 if self._uses_test_mode() else
-                "PHYSICAL — connect only to the specified controller. Motion requires a reviewed "
-                "apparatus safety profile and verified mm calibration. No homing or zeroing."
-                if self.profile_edit.text().strip() else
-                "PHYSICAL — INSPECTION ONLY. No safety profile: motion is locked and native "
-                "controller positions are not assumed to be mm."
+                f"PHYSICAL — lab safety profile always applied {RANGE_TEXT}; identity, units and "
+                "limits are checked on connect. No homing or zeroing."
             )
             if not self._connection.has_session:
                 self.limits_label.setText("Physical limits: not loaded. Mock settings do not apply.")
@@ -252,16 +240,11 @@ class MotorPanel(QWidget):
                 self.limits_label.setText("Mock demonstration limits: 0–10 mm; maximum move 2 mm.")
         self._refresh_controls()
 
-    def _browse_profile(self) -> None:
-        """Choose an existing reviewed profile; never create physical defaults."""
-        path, _ = QFileDialog.getOpenFileName(self, "Select reviewed motor profile", "", "JSON (*.json)")
-        if path:
-            self.profile_edit.setText(path)
-
     def _connect_motor(self) -> None:
         """Submit the explicit selection, with no device discovery or auto-connect."""
         settings = ConnectionSettings(self.mode_combo.currentText(), f"COM{self.com_port_spin.value()}",
-                                      self.axis_spin.value(), self.profile_edit.text(),
+                                      self.axis_spin.value(),
+                                      str(LAB_PROFILE_PATH) if self.mode_combo.currentText() == "Physical" else "",
                                       self.transport_combo.currentData())
         self.worker.submit("connect", settings)
 
@@ -483,8 +466,7 @@ class MotorPanel(QWidget):
         inspection = self._uses_labview_inspection()
         test_mode = self._uses_test_mode()
         test_kind = self.worker.test_kind
-        for widget in (self.mode_combo, self.transport_combo, self.com_port_spin, self.axis_spin,
-                       self.profile_edit, self.profile_button):
+        for widget in (self.mode_combo, self.transport_combo, self.com_port_spin, self.axis_spin):
             widget.setEnabled(editable and (widget is self.mode_combo or physical))
         self.connect_button.setEnabled(editable)
         self.disconnect_button.setText("Disconnect" if inspection else "Stop && disconnect")
