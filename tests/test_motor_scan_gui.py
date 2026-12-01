@@ -11,7 +11,7 @@ from hhg_control.camera.drivers.base_camera import TriggerMode
 from hhg_control.camera.drivers.mock_camera import MockPcoCamera
 from hhg_control.gui.camera.camera_panel import CameraMainWindow
 import hhg_control.gui.camera.camera_panel as camera_panel
-from hhg_control.tc_motor.lab_settings import SCAN_SETTLE_S
+from hhg_control.tc_motor.lab_settings import MOTOR_SETTLE_S
 
 
 def _connected_window(qtbot, tmp_path):
@@ -58,7 +58,7 @@ def test_motor_scan_saves_readbacks_in_a_folder_named_after_the_measurement(qtbo
         assert len(files) == 3, list(tmp_path.rglob("*"))
         with h5py.File(files[-1], "r") as h5f:
             assert h5f.attrs["motor_setpoint_mm"] == pytest.approx(5.02)
-            assert h5f.attrs["motor_settle_s"] == SCAN_SETTLE_S  # one lab-wide value, not a GUI field
+            assert h5f.attrs["motor_settle_s"] == MOTOR_SETTLE_S  # one lab-wide value, not a GUI field
             assert h5f.attrs["motor_position_after_acquisition_mm"] == pytest.approx(5.02, abs=1e-3)
         window.lbl_scan_progress.setText("")
     assert window.txt_activity_log.toPlainText().count("[MOTOR] Step") == 6

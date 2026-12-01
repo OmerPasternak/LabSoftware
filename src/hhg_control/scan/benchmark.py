@@ -58,7 +58,7 @@ class BenchmarkConfig:
     approach_mm: float = 0.05
     drift_tolerance_mm: float = 0.002
     move_timeout_s: float = 30.0
-    settle_s: Optional[float] = None  # None: the lab-wide SCAN_SETTLE_S
+    settle_s: Optional[float] = None  # None: the lab-wide MOTOR_SETTLE_S
     runs: list[dict[str, Any]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:

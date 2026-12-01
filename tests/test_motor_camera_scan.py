@@ -106,13 +106,13 @@ def test_phase1_offline_cases_all_pass(tmp_path):
 
 def test_lab_profile_is_the_single_safety_source():
     from hhg_control.tc_motor.drivers.smc100 import HARD_TRAVEL_MM
-    from hhg_control.tc_motor.lab_settings import LAB_PROFILE_PATH, SCAN_SETTLE_S, load_lab_profile
+    from hhg_control.tc_motor.lab_settings import LAB_PROFILE_PATH, MOTOR_SETTLE_S, load_lab_profile
 
     profile = load_lab_profile()
     assert LAB_PROFILE_PATH.is_file()
     assert profile.limits.min_position_mm >= HARD_TRAVEL_MM[0]
     assert profile.limits.max_position_mm <= HARD_TRAVEL_MM[1]
-    assert MotorScanPlan(1.0, 0.1, 2, 1).settle_s == SCAN_SETTLE_S
+    assert MotorScanPlan(1.0, 0.1, 2, 1).settle_s == MOTOR_SETTLE_S
 
 
 def test_each_measurement_gets_a_new_named_folder(tmp_path):

@@ -16,7 +16,7 @@ src/hhg_control/
   tc_motor/                self-contained TC motor (LTA-HS/SMC100) feature
     drivers/               abstract motor, project mock, physical adapter
     sequencer.py           bounded moves and reusable measurement loops
-    lab_settings.py        lab safety profile path/loader and SCAN_SETTLE_S
+    lab_settings.py        lab safety profile path/loader and MOTOR_SETTLE_S
     gui/                   separate motor window and background worker
     tests/                 offline motor and Qt regression tests
     docs/                  motor guide, profile template, and agent handoff

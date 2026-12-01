@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Generic, TypeVar
 
+from . import lab_settings
 from .drivers.base import BaseMotor, MotorError, MotorInfo, MotorLimits, MotorSafetyError, MotorStatus, finite
 
 T = TypeVar("T")
@@ -295,9 +296,14 @@ class MotorSequencer:
             raise MotorSafetyError(f"Motor is not READY (state {status.state_code}: {status.state}).")
         return status
 
-    def _timing(self, timeout_s: float, settle_s: float) -> tuple[float, float]:
-        """Validate per-position total timeout and requested stable settling time in s."""
+    def _timing(self, timeout_s: float, settle_s: float | None) -> tuple[float, float]:
+        """Validate per-position total timeout and stable settling time in s.
+
+        ``None`` means the lab-wide ``lab_settings.MOTOR_SETTLE_S``, read now.
+        """
         timeout = self._positive(timeout_s, "Motion timeout (s)")
+        if settle_s is None:
+            settle_s = lab_settings.MOTOR_SETTLE_S
         settle = finite(settle_s, "Settling time (s)")
         if settle < 0:
             raise MotorSafetyError("Settling time must not be negative.")
@@ -387,7 +393,7 @@ class MotorSequencer:
         target_mm: float,
         *,
         timeout_s: float = 30.0,
-        settle_s: float = 0.0,
+        settle_s: float | None = None,
         cancel_event: threading.Event | None = None,
         on_status: Callable[[MotorStatus], None] | None = None,
     ) -> MotorStatus:
@@ -411,7 +417,7 @@ class MotorSequencer:
         delta_mm: float,
         *,
         timeout_s: float = 30.0,
-        settle_s: float = 0.0,
+        settle_s: float | None = None,
         cancel_event: threading.Event | None = None,
         on_status: Callable[[MotorStatus], None] | None = None,
     ) -> MotorStatus:
@@ -438,7 +444,7 @@ class MotorSequencer:
         measure: Callable[[MotorStatus], T],
         *,
         timeout_s: float = 30.0,
-        settle_s: float = 0.0,
+        settle_s: float | None = None,
         cancel_event: threading.Event | None = None,
         on_status: Callable[[MotorStatus], None] | None = None,
     ) -> list[ScanPoint[T]]:

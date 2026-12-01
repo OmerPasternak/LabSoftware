@@ -653,12 +653,12 @@ def test_no_control_changes_state_during_a_background_poll(qtbot, motor_window, 
 def test_physical_connections_always_use_the_lab_safety_profile(qtbot, motor_window):
     """No profile field: every physical connection is built with the lab profile and lab settle time."""
     from hhg_control.tc_motor.gui.workers import create_sequencer
-    from hhg_control.tc_motor.lab_settings import LAB_PROFILE_PATH, SCAN_SETTLE_S, load_lab_profile
+    from hhg_control.tc_motor.lab_settings import LAB_PROFILE_PATH, load_lab_profile
     selections = []
     panel = motor_window(lambda settings: selections.append(settings) or MotorSequencer(
         MockMotor(MotorLimits(0, 10, 1, 2, 2))))
     assert not hasattr(panel, "profile_edit") and not hasattr(panel, "profile_button")
-    assert panel.settle_spin.value() == pytest.approx(SCAN_SETTLE_S)
+    assert not hasattr(panel, "settle_spin")  # settle time is lab-wide, not a GUI field
     panel.mode_combo.setCurrentText("Physical")
     assert "lab safety profile always applied" in panel.banner.text()
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)

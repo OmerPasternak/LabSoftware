@@ -38,7 +38,7 @@ import numpy as np
 
 from hhg_control.camera.sequencer.scan_manager import AcquisitionAborted
 from hhg_control.tc_motor.drivers.base import MotorError, MotorSafetyError, MotorStatus
-from hhg_control.tc_motor.lab_settings import SCAN_SETTLE_S
+from hhg_control.tc_motor import lab_settings
 from hhg_control.tc_motor.sequencer import MotionAborted
 
 MOTOR_STEP_METADATA_VERSION = "1.0"
@@ -59,7 +59,8 @@ class MotorScanPlan:
     (the step may be 0 for a stationary test, or negative).
     ``frames_per_step``: camera frames recorded at every setpoint.
     ``settle_s``: stable hold after confirmed arrival, before recording (>= 0);
-    defaults to the lab-wide ``SCAN_SETTLE_S``, which scans should keep using.
+    ``None`` (default) takes the lab-wide ``lab_settings.MOTOR_SETTLE_S``,
+    which scans should keep using.
     ``move_timeout_s``: per-step limit for move, arrival check and settle (> 0).
     ``drift_tolerance_mm``: readback change during recording that flags the
     step in its metadata (> 0). Flagged data are kept, never dropped.
@@ -72,12 +73,14 @@ class MotorScanPlan:
     step_mm: float
     num_steps: int
     frames_per_step: int
-    settle_s: float = SCAN_SETTLE_S
+    settle_s: float | None = None
     move_timeout_s: float = 30.0
     drift_tolerance_mm: float = 0.002
     approach_mm: float = 0.05
 
     def __post_init__(self) -> None:
+        if self.settle_s is None:
+            object.__setattr__(self, "settle_s", lab_settings.MOTOR_SETTLE_S)
         for name in ("start_mm", "step_mm", "settle_s", "move_timeout_s", "drift_tolerance_mm", "approach_mm"):
             value = float(getattr(self, name))
             if not math.isfinite(value):

@@ -87,7 +87,8 @@ The original corruption remains in the report and makes the overall run fail.
    and compensation, and refuses motion unless they match the profile. Motion
    then also needs **Resume after STOP** and a READY status.
 3. Use **Save setup report…** while connected for the cached settings and
-   identity. The stationary settle time defaults to `SCAN_SETTLE_S`.
+   identity. The settle time after arrival is the lab-wide `MOTOR_SETTLE_S` in
+   `lab_settings.py` (0 s, from the settle-time test); it is not a GUI field.
 
 ## Run the TC motor acceptance tests
 

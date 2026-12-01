@@ -60,7 +60,7 @@ attributes are added to every step file and are absent from label-only scans:
 | `motor_drift_during_acquisition_mm`, `motor_drift_exceeded` | After − before, and whether it exceeds `motor_drift_tolerance_mm`. Flagged frames are kept, never dropped. |
 | `motor_state_*_acquisition`, `motor_error_code_*_acquisition`, `motor_moving_after_acquisition` | Controller state at both readbacks. |
 | `motor_reply_recoveries_during_step` | SMC100 serial re-asks during this step (−1 if not counted). |
-| `motor_settle_s` | The lab-wide settle time (`hhg_control.tc_motor.lab_settings.SCAN_SETTLE_S`), not a GUI setting. |
+| `motor_settle_s` | The lab-wide settle time (`hhg_control.tc_motor.lab_settings.MOTOR_SETTLE_S`), not a GUI setting. |
 | `motor_move_timeout_s`, `motor_arrival_tolerance_mm`, `motor_approach_*` | Settings used. Before the first recorded step the stage stops `motor_approach_mm` short of it, opposite the scan direction, so every point is approached from the same side. |
 | `motor_move_confirm_settle_s` | Move start → arrival confirmed and settled. |
 | `timing_motor_move_started_perf_ns`, `timing_motor_ready_perf_ns`, `timing_acquisition_finished_perf_ns` | PC `perf_counter` ns, the same clock as each frame's `host_frame_read_monotonic_ns`. |

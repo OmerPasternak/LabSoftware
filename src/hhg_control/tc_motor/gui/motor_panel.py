@@ -14,7 +14,8 @@ from PyQt6.QtWidgets import (
 
 from hhg_control.tc_motor.drivers.base import MotorSafetyError
 from hhg_control.tc_motor.drivers.smc100 import HARD_TRAVEL_MM
-from hhg_control.tc_motor.lab_settings import LAB_PROFILE_PATH, SCAN_SETTLE_S
+from hhg_control.tc_motor import lab_settings
+from hhg_control.tc_motor.lab_settings import LAB_PROFILE_PATH
 from hhg_control.tc_motor.range_tests import EXPERIMENT_DEFAULTS, experiment_options
 from hhg_control.tc_motor.transport_compare import COMPARE_DEFAULTS
 from hhg_control.tc_motor.scan_test import (
@@ -189,9 +190,9 @@ class MotorPanel(QWidget):
         relative_row.addWidget(self.plus_button)
         motion_form.addRow("Relative step", relative_row)
         self.timeout_spin = self._spin(1, .1, 600, 30, " s")
-        self.settle_spin = self._spin(2, 0, 60, SCAN_SETTLE_S, " s")
         motion_form.addRow("Completion timeout", self.timeout_spin)
-        motion_form.addRow("Stationary settling time", self.settle_spin)
+        self.settle_label = QLabel(f"{lab_settings.MOTOR_SETTLE_S:g} s after confirmed arrival (lab-wide setting)")
+        motion_form.addRow("Settling time", self.settle_label)
         layout.addWidget(self.motion_group)
 
         self.stop_button = QPushButton("STOP — keep servo holding")
@@ -250,7 +251,7 @@ class MotorPanel(QWidget):
 
     def _move(self, operation, value) -> None:
         """Submit one mm move; authoritative validation stays in the sequencer/driver."""
-        self.worker.submit(operation, value, self.timeout_spin.value(), self.settle_spin.value())
+        self.worker.submit(operation, value, self.timeout_spin.value(), lab_settings.MOTOR_SETTLE_S)
 
     def _start_motor_test(self) -> None:
         """Keep automatic reads from competing with the run request during modal dialogs."""
@@ -304,7 +305,7 @@ class MotorPanel(QWidget):
                 self._show_error(f"Experiment-like run settings not accepted: {error}")
                 return
             points = round((options["end_mm"] - options["start_mm"]) / options["step_mm"]) + 1
-            minutes = points * options["sweeps"] * (1.3 + options["dwell_s"] + self.settle_spin.value()) / 60
+            minutes = points * options["sweeps"] * (0.5 + options["dwell_s"] + lab_settings.MOTOR_SETTLE_S) / 60
             warning = (f"The stage will scan {options['start_mm']:g}–{options['end_mm']:g} mm in "
                        f"{options['step_mm']:g} mm steps ({points} points) with {options['dwell_s']:g} s dwell, "
                        f"{options['sweeps']} sweeps (about {minutes:.0f} min), then return to its current location. ")
@@ -321,7 +322,7 @@ class MotorPanel(QWidget):
                 return
         path = REPORTS_DIR / f"TC_motor_test_{kind}_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
         if not self.worker.submit("run_motor_test", kind, path, seconds, poll_s, cycles,
-                                  self.timeout_spin.value(), self.settle_spin.value(), options):
+                                  self.timeout_spin.value(), lab_settings.MOTOR_SETTLE_S, options):
             self._show_error("Motor test could not start. Wait for the current action or acknowledge STOP.")
 
     def _save_setup_report(self) -> None:
@@ -496,8 +497,7 @@ class MotorPanel(QWidget):
         ))
         for widget in (self.target_spin, self.step_spin):
             widget.setEnabled(permitted and not test_mode)
-        for widget in (self.timeout_spin, self.settle_spin):
-            widget.setEnabled(permitted and not self._working)
+        self.timeout_spin.setEnabled(permitted and not self._working)
         for widget in (self.move_button, self.plus_button, self.minus_button):
             widget.setEnabled(permitted and ready and not self._working and not test_mode)
         stop_label = "STOP unavailable in inspection mode" if inspection else "STOP — keep servo holding"

@@ -4,10 +4,12 @@
   COM21 (0.1–40 mm, 5 mm/s, 20 mm/s²). Every physical connection that may move
   the stage loads it through ``load_lab_profile()``; the driver additionally
   enforces the 0–40 mm hard travel limit in code.
-* ``SCAN_SETTLE_S``: the stable hold after arrival is confirmed and before a
-  scan step is recorded. It is deliberately not a GUI setting: replace this one
-  value with the result of the settle-time test (camera window, Tests, button 3;
-  hhg_control.scan.settle_test).
+* ``MOTOR_SETTLE_S``: the stable hold after arrival is confirmed, for every
+  TC motor move (GUI moves, acceptance tests, camera scans, benchmarks). Code
+  that does not pass ``settle_s`` reads this value when it runs; a different
+  hold must be passed explicitly as ``settle_s=...``. It is deliberately not a
+  GUI setting: change it only here, from the settle-time test (camera window,
+  Tests, button 3; hhg_control.scan.settle_test).
 """
 
 from __future__ import annotations
@@ -18,8 +20,12 @@ LAB_MOTOR_PORT = "COM21"
 LAB_MOTOR_AXIS = 1
 LAB_PROFILE_PATH = Path(__file__).resolve().parent / "profiles" / "TC_motor_LTA-HS_COM21_profile.json"
 
-# Seconds. Single source for every scan; to be replaced by the settle-time test result.
-SCAN_SETTLE_S = 0.2
+# Seconds. Single source for every TC motor move. 0.0 from the settle-time test of
+# 2026-12-01 (settle_test_20261201T153907.json): after the driver's arrival check
+# (two agreeing READY readbacks), 30 moves of 1/10/100 um each read ~31 positions
+# over 2 s and none moved by even one encoder count (35 nm), so any hold is pure
+# dead time. The encoder cannot see vibration of parts mounted beyond it.
+MOTOR_SETTLE_S = 0.0
 
 
 def load_lab_profile():

@@ -22,7 +22,7 @@ recorded per step in every scan file (before/after readbacks).
 
 Default tolerance 0.1 µm: the LTA-HS's minimum incremental motion; position
 errors below it cannot be corrected by the stage anyway. Units: mm and s.
-Settle time counts from confirmed arrival, as ``SCAN_SETTLE_S`` does in scans.
+Settle time counts from confirmed arrival, as ``MOTOR_SETTLE_S`` does for every move.
 """
 
 from __future__ import annotations
@@ -232,5 +232,5 @@ def format_settle_result(result: dict) -> str:
             f"max error {row['max_abs_error_mm'] * 1000:.2f} µm, "
             f"offset from target {row['mean_abs_offset_from_target_mm'] * 1000:.2f} µm"
         )
-    lines.append("To use it everywhere, set SCAN_SETTLE_S in hhg_control/tc_motor/lab_settings.py.")
+    lines.append("To use it everywhere, set MOTOR_SETTLE_S in hhg_control/tc_motor/lab_settings.py.")
     return "\n".join(lines)
