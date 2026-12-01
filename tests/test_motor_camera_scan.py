@@ -141,7 +141,12 @@ def test_benchmark_runs_every_combination_and_restores_camera(tmp_path):
     assert [row["status"] for row in result["rows"]] == ["ok"] * 8
     assert {row["trigger"] for row in result["rows"]} == {"free", "triggered"}
     assert all(row["average_fps"] > 0 for row in result["rows"])
-    assert best_row(result["rows"]) is not None
+    # The mock camera returns each step's frames in one batch, so its recording
+    # time is ~0 and efficiency is often NaN (depends on the runner's clock).
+    # Check best_row's rule here; test_best_row_* pins it deterministically.
+    finite = [r for r in result["rows"] if math.isfinite(r["efficiency_pct"])]
+    best = best_row(result["rows"])
+    assert best is (max(finite, key=lambda r: r["efficiency_pct"]) if finite else None)
     assert (tmp_path / "bench" / "benchmark_results.csv").is_file()
     assert len(list((tmp_path / "bench").rglob("*.h5"))) == 16
     assert camera.get_exposure_time() == pytest.approx(0.001)
@@ -149,6 +154,16 @@ def test_benchmark_runs_every_combination_and_restores_camera(tmp_path):
     assert manager.storage_dir == tmp_path
     motor.disconnect()
     camera.close()
+
+
+def test_best_row_picks_highest_finite_efficiency_among_successful_runs():
+    from hhg_control.scan.benchmark import best_row
+
+    rows = [{"status": "ok", "efficiency_pct": 40.0}, {"status": "ok", "efficiency_pct": math.nan},
+            {"status": "error: TimeoutError: x", "efficiency_pct": 90.0}, {"status": "ok", "efficiency_pct": 55.0}]
+    assert best_row(rows) is rows[3]
+    assert best_row([{"status": "ok", "efficiency_pct": math.nan}]) is None
+    assert best_row([]) is None
 
 
 def test_benchmark_stop_keeps_partial_results(tmp_path):
