@@ -16,10 +16,15 @@ src/hhg_control/
   tc_motor/                self-contained TC motor (LTA-HS/SMC100) feature
     drivers/               abstract motor, project mock, physical adapter
     sequencer.py           bounded moves and reusable measurement loops
+    lab_settings.py        lab safety profile path/loader and SCAN_SETTLE_S
     gui/                   separate motor window and background worker
     tests/                 offline motor and Qt regression tests
     docs/                  motor guide, profile template, and agent handoff
     run_TC_motor.bat       launcher resolving this checkout from its own path
+  scan/                    camera + TC motor stop-and-go scans, per-step
+                           metadata, the saved-file timing report and the
+                           scan benchmark (benchmark.py and phase_tests.py
+                           are temporary bring-up code)
   safe_io.py               shared filesystem/resource checks
   project_paths.py         checkout-resource discovery, independent of cwd
 ```

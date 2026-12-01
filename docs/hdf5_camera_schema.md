@@ -4,7 +4,10 @@
 pixel and frame identity. Derived analysis belongs in separate outputs; follow
 the [raw-data integrity policy](raw_data_integrity_policy.md).
 
-Each completed scan step is one `.h5` file. Acquisition writes to a matching
+Each measurement started from the camera window is saved in its own folder,
+named after the measurement's header (`<storage folder>/<header>`, or
+`<header>_2`, `_3`... if that name exists). Each completed scan step is one
+`.h5` file in that folder; "Continue from step N" keeps writing into it. Acquisition writes to a matching
 `.h5.partial` file first and renames it after the camera, metadata, and file
 close complete. A partial file is evidence of an interrupted or failed step;
 readers should only treat completed `.h5` files as scan inputs.
@@ -41,6 +44,32 @@ For MATLAB, inspect the dataset size and attributes with `h5info`, then read
 different order, so verify the resulting array shape against the stored axis
 attributes before indexing frames. The `frame_metadata/json` values are UTF-8
 JSON strings that can be decoded separately.
+
+## TC motor scan step attributes (additive, `motor_step_metadata_version` 1.0)
+
+When the camera window's scan axis is **TC motor (mm)**, the stage moves to
+each setpoint before that step is recorded (one FIFO recording per step; the
+camera never records while the stage moves). The schema stays 2.0; these root
+attributes are added to every step file and are absent from label-only scans:
+
+| Attribute | Meaning |
+| --- | --- |
+| `motor_setpoint_mm` | Commanded position (start + i·step, rounded to 1 nm). |
+| `motor_position_before_acquisition_mm` | Readback after arrival was confirmed (two agreeing READY readbacks) and the settle time elapsed. |
+| `motor_position_after_acquisition_mm` | Readback once the recording stopped, before the file closed. NaN if the read failed. |
+| `motor_drift_during_acquisition_mm`, `motor_drift_exceeded` | After − before, and whether it exceeds `motor_drift_tolerance_mm`. Flagged frames are kept, never dropped. |
+| `motor_state_*_acquisition`, `motor_error_code_*_acquisition`, `motor_moving_after_acquisition` | Controller state at both readbacks. |
+| `motor_reply_recoveries_during_step` | SMC100 serial re-asks during this step (−1 if not counted). |
+| `motor_settle_s` | The lab-wide settle time (`hhg_control.tc_motor.lab_settings.SCAN_SETTLE_S`), not a GUI setting. |
+| `motor_move_timeout_s`, `motor_arrival_tolerance_mm`, `motor_approach_*` | Settings used. Before the first recorded step the stage stops `motor_approach_mm` short of it, opposite the scan direction, so every point is approached from the same side. |
+| `motor_move_confirm_settle_s` | Move start → arrival confirmed and settled. |
+| `timing_motor_move_started_perf_ns`, `timing_motor_ready_perf_ns`, `timing_acquisition_finished_perf_ns` | PC `perf_counter` ns, the same clock as each frame's `host_frame_read_monotonic_ns`. |
+| `motor_source`, `motor_limits_json`, `motor_scan_plan_json` | Simulated or physical, the reviewed limits, and the whole scan plan. |
+| `motor_post_check_error` | Present only if the readback after recording failed or showed a fault; the scan stops before the next move. |
+
+`hhg_control.scan.scan_report.summarize_motor_scan(paths)` reads only these
+attributes and the first/last frame records to report average FPS, duty cycle
+and per-step overhead.
 
 The older `/entry/...` layout described in some general lab examples is not
 this camera schema. Do not silently mix the two layouts in one analysis path;

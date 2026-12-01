@@ -92,6 +92,25 @@ def sanitize_filename_component(value: str, fallback: str = "HHG_Scan") -> str:
     return cleaned[:96]
 
 
+def new_measurement_folder(root: Path | str, name: str) -> Path:
+    """Create and return ``root/<name>`` for one measurement's step files.
+
+    The name is sanitized like file names. An existing folder is never reused
+    or overwritten: the next free ``<name>_2``, ``<name>_3``... is created instead.
+    """
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    base = sanitize_filename_component(name, fallback="Measurement")
+    for index in range(1, 10_000):
+        folder = root / (base if index == 1 else f"{base}_{index}")
+        try:
+            folder.mkdir()
+            return folder
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"No free measurement folder name for {base!r} in {root}.")
+
+
 def _json_safe(value: Any) -> Any:
     if isinstance(value, np.generic):
         return value.item()
@@ -308,7 +327,18 @@ class CameraScanManager:
         queue_batches: int | None,
         abort_check: Optional[Callable[[], bool]],
         source=None,
+        extra_attrs: Optional[dict[str, Any]] = None,
+        after_frames: Optional[Callable[[], dict[str, Any]]] = None,
     ) -> tuple[Path, np.ndarray]:
+        """Write one step file.
+
+        ``extra_attrs`` adds root attributes at file creation (for example the
+        actuator readback before acquisition); it may not replace a camera key.
+        ``after_frames`` runs on the producer thread once the camera recording
+        has stopped and before the file closes; its dict is written as root
+        attributes. If it raises, the step fails and the partial file is kept,
+        because the step's actuator state could not be confirmed.
+        """
         step_started = time.perf_counter()
         self.last_step_timing = {}
         if not self.camera.is_connected:
@@ -391,6 +421,12 @@ class CameraScanManager:
         mode = self.camera.get_readout_mode()
         attrs["readout_mode"] = mode.name
         attrs["readout_mode_value"] = int(mode.value)
+        if extra_attrs:
+            clashes = sorted(set(extra_attrs) & set(attrs))
+            if clashes:
+                raise ValueError(f"Step metadata may not replace camera attributes: {clashes}")
+            attrs.update(extra_attrs)
+        post_attrs: dict[str, Any] = {}
         if source is not None:
             source.prepare_manifest(filepath, attrs)
         pending: Queue[tuple[np.ndarray, list[dict[str, Any]]]] = Queue(maxsize=queue_batches)
@@ -487,6 +523,9 @@ class CameraScanManager:
                             flush_started = time.perf_counter()
                             h5f.flush()
                             periodic_flush_durations.append(time.perf_counter() - flush_started)
+                    # Set by the producer before producer_done, so it is complete here.
+                    for key, value in post_attrs.items():
+                        h5f.attrs[key] = value
                     h5f.attrs["frames_written"] = written
                     h5f.attrs["writer_queue_max_batches_used"] = max_pending_batches
                     if producer_complete and written == num_frames:
@@ -616,6 +655,14 @@ class CameraScanManager:
                     if producer_error is None:
                         producer_error = exc
                         producer_complete = False
+                if after_frames is not None:
+                    try:
+                        post_attrs.update(after_frames())
+                    except BaseException as exc:
+                        post_attrs["post_acquisition_check_error"] = f"{type(exc).__name__}: {exc}"
+                        if producer_error is None:
+                            producer_error = exc
+                            producer_complete = False
                 producer_done.set()
                 drain_started = time.perf_counter()
                 writer.join()
@@ -681,6 +728,8 @@ class CameraScanManager:
         run_id: str | None = None,
         continuous: bool = False,
         preview=None,
+        step_attrs: Optional[Callable[[int, float], dict[str, Any]]] = None,
+        after_frames: Optional[Callable[[int, float], dict[str, Any]]] = None,
     ) -> Iterator[tuple[int, float, Path, np.ndarray]]:
         """Run steps with dedicated retrieval and overlapped durable pixel checks.
 
@@ -695,6 +744,11 @@ class CameraScanManager:
         Never enable it around physical actuator changes.
         Optional ``preview`` is a nonblocking MeasurementPreview handoff; only
         display offers may be skipped, never saved frames or source checks.
+        ``on_step_start`` may raise AcquisitionAborted to end the scan like
+        STOP (closed files still finish their checks). ``step_attrs(step,
+        value)`` runs after it and returns extra root attributes for the step
+        file; ``after_frames(step, value)`` runs once that step's recording has
+        stopped, before the file closes (see ``_acquire_and_save_step``).
         """
         if not self.camera.is_connected:
             raise RuntimeError("Cannot execute scan: Camera is disconnected.")
@@ -704,6 +758,8 @@ class CameraScanManager:
             raise ValueError("num_frames must be >= 1.")
         if start_step < 0 or start_step >= num_steps:
             raise ValueError(f"start_step must be between 0 and {num_steps - 1}, got {start_step}.")
+        if continuous and (step_attrs is not None or after_frames is not None):
+            raise ValueError("Per-step actuator metadata requires gated (non-continuous) recording.")
         run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
 
         from .capture_pipeline import BufferedCamera, ClosedFilePipeline
@@ -728,7 +784,15 @@ class CameraScanManager:
                         break
                     value = start_value + step * step_size
                     if on_step_start is not None:
-                        on_step_start(step, value)
+                        try:
+                            on_step_start(step, value)
+                        except AcquisitionAborted:
+                            break
+                    extra_attrs = step_attrs(step, value) if step_attrs is not None else None
+                    step_after_frames = (
+                        (lambda step=step, value=value: after_frames(step, value))
+                        if after_frames is not None else None
+                    )
                     if continuous and continuous_source is None:
                         continuous_source = BufferedCamera(self.camera, (num_steps-start_step)*num_frames, 4,
                             self.writer_queue_byte_budget, self.writer_memory_reserve_bytes, storage.collect,
@@ -747,6 +811,7 @@ class CameraScanManager:
                             experiment_name, step, param_name, value, num_frames,
                             run_id=run_id, batch_size=4, queue_batches=1,
                             abort_check=abort_check, source=source,
+                            extra_attrs=extra_attrs, after_frames=step_after_frames,
                         )
                         manifest = source.finish_manifest()
                         storage.submit(filepath, manifest, acquisition={"started_at": started_at,

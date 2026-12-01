@@ -1,0 +1,336 @@
+"""Stop-and-go delay scans: move the TC motor, confirm, record, read back.
+
+For every step the sequence is:
+
+1. Move to the setpoint and confirm arrival with the motor sequencer's own
+   rule (two agreeing READY readbacks), then hold for ``settle_s``. The last
+   readback of that hold is the position *before* recording.
+2. Record the camera step file (one FIFO recording per step; the camera is
+   never recording while the stage moves).
+3. Once the recording has stopped, read the position again *before* the file
+   closes. Both readbacks, the drift between them and the step timing are
+   written as root attributes of that step's HDF5 file.
+
+Units: positions in mechanical mm (controller coordinates), times in s.
+Timestamps named ``*_perf_ns`` use ``time.perf_counter_ns`` on the
+acquisition PC, the same clock as each frame's ``host_frame_read_monotonic_ns``,
+so motion, recorder start and frame delivery can be lined up per step.
+
+Safety: every setpoint (and the backlash approach point) is validated against
+the connected motor's reviewed limits before anything moves. A motor fault or
+an unreadable position stops the scan before the next move; files that are
+already closed still finish their integrity checks. Raw camera data are never
+changed or dropped: a step whose stage drifted during recording is flagged in
+its metadata, not discarded.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator, Optional
+
+import numpy as np
+
+from hhg_control.camera.sequencer.scan_manager import AcquisitionAborted
+from hhg_control.tc_motor.drivers.base import MotorError, MotorSafetyError, MotorStatus
+from hhg_control.tc_motor.lab_settings import SCAN_SETTLE_S
+from hhg_control.tc_motor.sequencer import MotionAborted
+
+MOTOR_STEP_METADATA_VERSION = "1.0"
+DEFAULT_PARAMETER_NAME = "TC motor position (mm)"
+# Setpoints are rounded to 1 nm so start + i*step float noise never reaches PA.
+SETPOINT_DECIMALS = 6
+
+
+class MotorScanError(MotorError):
+    """The scan stopped because the motor could not be moved or read reliably."""
+
+
+@dataclass(frozen=True)
+class MotorScanPlan:
+    """Scan geometry in mechanical mm and timing in s.
+
+    ``start_mm`` and ``step_mm``: setpoint i is ``start_mm + i * step_mm``
+    (the step may be 0 for a stationary test, or negative).
+    ``frames_per_step``: camera frames recorded at every setpoint.
+    ``settle_s``: stable hold after confirmed arrival, before recording (>= 0);
+    defaults to the lab-wide ``SCAN_SETTLE_S``, which scans should keep using.
+    ``move_timeout_s``: per-step limit for move, arrival check and settle (> 0).
+    ``drift_tolerance_mm``: readback change during recording that flags the
+    step in its metadata (> 0). Flagged data are kept, never dropped.
+    ``approach_mm``: before the first recorded step, stop this far before it
+    on the side opposite the scan direction, so every point is approached
+    from the same side (backlash). 0 disables it.
+    """
+
+    start_mm: float
+    step_mm: float
+    num_steps: int
+    frames_per_step: int
+    settle_s: float = SCAN_SETTLE_S
+    move_timeout_s: float = 30.0
+    drift_tolerance_mm: float = 0.002
+    approach_mm: float = 0.05
+
+    def __post_init__(self) -> None:
+        for name in ("start_mm", "step_mm", "settle_s", "move_timeout_s", "drift_tolerance_mm", "approach_mm"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number.")
+            object.__setattr__(self, name, value)
+        for name in ("num_steps", "frames_per_step"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or int(value) != value or value < 1:
+                raise ValueError(f"{name} must be a whole number >= 1.")
+            object.__setattr__(self, name, int(value))
+        if self.settle_s < 0 or self.approach_mm < 0:
+            raise ValueError("settle_s and approach_mm must not be negative.")
+        if self.move_timeout_s <= 0 or self.drift_tolerance_mm <= 0:
+            raise ValueError("move_timeout_s and drift_tolerance_mm must be positive.")
+
+    @property
+    def direction(self) -> float:
+        """+1 for an increasing (or stationary) scan, -1 for a decreasing one."""
+        return -1.0 if self.step_mm < 0 else 1.0
+
+    def setpoint(self, step: int) -> float:
+        """Setpoint of step ``step`` in mm, rounded to 1 nm."""
+        return round(self.start_mm + step * self.step_mm, SETPOINT_DECIMALS)
+
+    def approach_point(self, start_step: int) -> float | None:
+        """Backlash approach position before ``start_step``, or None if disabled."""
+        if self.approach_mm == 0:
+            return None
+        return round(self.setpoint(start_step) - self.direction * self.approach_mm, SETPOINT_DECIMALS)
+
+
+class _AbortFlag:
+    """Present a GUI abort callback as the event the motor sequencer polls."""
+
+    def __init__(self, check: Callable[[], bool]) -> None:
+        self._check = check
+
+    def is_set(self) -> bool:
+        return bool(self._check())
+
+
+def _state_text(status: MotorStatus) -> str:
+    return f"{status.state_code}: {status.state}"
+
+
+def _position(status: MotorStatus | None) -> float:
+    """HDF5 attributes cannot hold None; an unknown position is NaN."""
+    if status is None or status.position_mm is None:
+        return float("nan")
+    return float(status.position_mm)
+
+
+def _recovery_count(motor) -> int:
+    """Total serial re-asks so far, or -1 when the driver does not count them."""
+    count = getattr(motor.driver, "reply_recovery_count", None)
+    return int(count) if count is not None else -1
+
+
+def preflight_motor_scan(motor, plan: MotorScanPlan, start_step: int = 0) -> MotorStatus:
+    """Check the motor and the whole path before any motion; return the readback.
+
+    Requires a connected, motion-enabled sequencer under a reviewed profile
+    that reports READY without a controller error. Every remaining setpoint
+    and the approach point must be inside the limits, and each consecutive
+    move (from the current position) must respect the per-move limit. A
+    latched STOP from an earlier, stopped segment is acknowledged here; this
+    is only reached from an explicit Take/Continue Measurement click.
+    """
+    if not 0 <= start_step < plan.num_steps:
+        raise ValueError(f"start_step must be between 0 and {plan.num_steps - 1}.")
+    if not motor.is_connected:
+        raise MotorSafetyError("Connect the TC motor before a motor scan.")
+    if not motor.motion_enabled or motor.limits is None:
+        raise MotorSafetyError("TC motor motion is locked; connect with the reviewed lab profile.")
+    if motor.communication_uncertain:
+        raise MotorSafetyError("TC motor communication is uncertain; reconnect before scanning.")
+    if motor.stop_requested:
+        motor.acknowledge_stop()
+    targets = [motor.driver.validate_position(plan.setpoint(i)) for i in range(start_step, plan.num_steps)]
+    approach = plan.approach_point(start_step)
+    if approach is not None:
+        motor.driver.validate_position(approach)
+    status = motor.snapshot()
+    if status.error_code:
+        raise MotorSafetyError(f"TC motor reports controller error {status.error_code:#x}.")
+    if status.is_moving or not status.is_ready or status.position_mm is None:
+        raise MotorSafetyError(f"TC motor is not READY ({_state_text(status)}).")
+    current = status.position_mm
+    for target in ([approach] if approach is not None else []) + targets:
+        motor.limits.validate_move(current, target)
+        current = target
+    return status
+
+
+def run_motor_camera_scan(
+    scan_manager,
+    motor,
+    plan: MotorScanPlan,
+    *,
+    experiment_name: str,
+    param_name: str = DEFAULT_PARAMETER_NAME,
+    start_step: int = 0,
+    run_id: str | None = None,
+    abort_check: Optional[Callable[[], bool]] = None,
+    preview=None,
+    on_step_start: Optional[Callable[[int, float], None]] = None,
+    motor_source: str = "unknown",
+    clock_ns: Callable[[], int] = time.perf_counter_ns,
+) -> Iterator[tuple[int, float, Path, np.ndarray, dict[str, Any]]]:
+    """Run a stop-and-go scan; yield ``(step, setpoint_mm, file, last_frame, motor_metadata)``.
+
+    ``scan_manager`` is a connected ``CameraScanManager``; ``motor`` is a
+    connected ``MotorSequencer``. The camera's ROI, exposure and trigger mode
+    are whatever is configured and verified before the call; they are not
+    changed between steps. Normal exhaustion means every step was recorded and
+    every closed file passed its checks. When ``abort_check`` returns True the
+    scan ends after the current batch or move, like the camera scan's STOP;
+    the caller decides whether that was a stop. A motor fault raises
+    ``MotorScanError`` after already closed files finish their checks.
+    """
+    abort = abort_check or (lambda: False)
+    preflight_motor_scan(motor, plan, start_step)
+    cancel = _AbortFlag(abort)
+    plan_json = json.dumps({**asdict(plan), "start_step": int(start_step)}, sort_keys=True)
+    limits_json = json.dumps(asdict(motor.limits), sort_keys=True)
+    steps: dict[int, dict[str, Any]] = {}
+    errors: list[BaseException] = []
+
+    def move(step: int, value: float) -> None:
+        if errors:
+            # A motor problem was recorded after the previous recording.
+            raise AcquisitionAborted("Scan stopped: the TC motor state could not be confirmed.")
+        target = plan.setpoint(step)
+        if on_step_start is not None:
+            on_step_start(step, target)
+        record: dict[str, Any] = {
+            "move_started_utc": datetime.now(timezone.utc).isoformat(),
+            "move_started_ns": clock_ns(),
+            "recoveries_before": _recovery_count(motor),
+            "approach_position_mm": float("nan"),
+        }
+        try:
+            approach = plan.approach_point(start_step) if step == start_step else None
+            if approach is not None:
+                motor.move_to(approach, timeout_s=plan.move_timeout_s, settle_s=0.0, cancel_event=cancel)
+                record["approach_position_mm"] = approach
+            ready = motor.move_to(target, timeout_s=plan.move_timeout_s, settle_s=plan.settle_s,
+                                  cancel_event=cancel)
+        except MotionAborted as exc:
+            if not abort():
+                errors.append(exc)
+            raise AcquisitionAborted(str(exc)) from exc
+        except BaseException as exc:
+            errors.append(exc)
+            raise AcquisitionAborted(f"TC motor move to {target:g} mm failed: {exc}") from exc
+        record["ready_ns"] = clock_ns()
+        record["before"] = ready
+        steps[step] = record
+
+    def attrs_before(step: int, value: float) -> dict[str, Any]:
+        record = steps[step]
+        before: MotorStatus = record["before"]
+        return {
+            "motor_step_metadata_version": MOTOR_STEP_METADATA_VERSION,
+            "motor_source": str(motor_source),
+            "motor_setpoint_mm": plan.setpoint(step),
+            "motor_position_before_acquisition_mm": _position(before),
+            "motor_state_before_acquisition": _state_text(before),
+            "motor_error_code_before_acquisition": int(before.error_code),
+            "motor_settle_s": plan.settle_s,
+            "motor_move_timeout_s": plan.move_timeout_s,
+            "motor_arrival_tolerance_mm": float(motor.position_tolerance_mm),
+            "motor_drift_tolerance_mm": plan.drift_tolerance_mm,
+            "motor_approach_direction": plan.direction,
+            "motor_approach_mm": plan.approach_mm,
+            "motor_approach_position_mm": record["approach_position_mm"],
+            "motor_move_started_utc": record["move_started_utc"],
+            "motor_move_confirm_settle_s": (record["ready_ns"] - record["move_started_ns"]) / 1e9,
+            "motor_limits_json": limits_json,
+            "motor_scan_plan_json": plan_json,
+            "timing_motor_move_started_perf_ns": int(record["move_started_ns"]),
+            "timing_motor_ready_perf_ns": int(record["ready_ns"]),
+        }
+
+    def attrs_after(step: int, value: float) -> dict[str, Any]:
+        record = steps[step]
+        finished = clock_ns()
+        record["acquisition_finished_ns"] = finished
+        attrs: dict[str, Any] = {"timing_acquisition_finished_perf_ns": int(finished)}
+        try:
+            after = motor.snapshot()
+        except BaseException as exc:
+            errors.append(exc)
+            attrs.update({
+                "motor_position_after_acquisition_mm": float("nan"),
+                "motor_post_check_error": f"Position readback after recording failed: {exc}",
+                "motor_drift_exceeded": True,
+            })
+            record["after_attrs"] = attrs
+            return attrs
+        recoveries_after = _recovery_count(motor)
+        before_mm = _position(record["before"])
+        after_mm = _position(after)
+        drift = after_mm - before_mm
+        exceeded = not (abs(drift) <= plan.drift_tolerance_mm)  # NaN counts as exceeded
+        attrs.update({
+            "motor_position_after_acquisition_mm": after_mm,
+            "motor_state_after_acquisition": _state_text(after),
+            "motor_error_code_after_acquisition": int(after.error_code),
+            "motor_moving_after_acquisition": bool(after.is_moving),
+            "motor_drift_during_acquisition_mm": drift,
+            "motor_drift_exceeded": bool(exceeded),
+            "motor_reply_recoveries_during_step": (
+                recoveries_after - record["recoveries_before"]
+                if recoveries_after >= 0 and record["recoveries_before"] >= 0 else -1
+            ),
+        })
+        if after.error_code or after.is_moving or not after.is_ready:
+            message = (f"TC motor was not READY and still after step {step + 1} "
+                       f"({_state_text(after)}, error {after.error_code:#x}).")
+            attrs["motor_post_check_error"] = message
+            errors.append(MotorScanError(message))
+        record["after_attrs"] = attrs
+        return attrs
+
+    for step, value, path, frame in scan_manager.execute_scan(
+        experiment_name=experiment_name,
+        param_name=param_name,
+        start_value=plan.start_mm,
+        step_size=plan.step_mm,
+        num_steps=plan.num_steps,
+        num_frames=plan.frames_per_step,
+        start_step=start_step,
+        on_step_start=move,
+        abort_check=abort,
+        run_id=run_id,
+        continuous=False,
+        preview=preview,
+        step_attrs=attrs_before,
+        after_frames=attrs_after,
+    ):
+        record = steps.pop(step, {})
+        summary = {**attrs_before_summary(record), **record.get("after_attrs", {})}
+        yield step, plan.setpoint(step), path, frame, summary
+    if errors:
+        raise MotorScanError(f"Motor scan stopped: {errors[0]}") from errors[0]
+
+
+def attrs_before_summary(record: dict[str, Any]) -> dict[str, Any]:
+    """Small per-step summary for logs: readback before recording and move time."""
+    if not record:
+        return {}
+    return {
+        "motor_position_before_acquisition_mm": _position(record.get("before")),
+        "motor_move_confirm_settle_s": (record["ready_ns"] - record["move_started_ns"]) / 1e9,
+    }
