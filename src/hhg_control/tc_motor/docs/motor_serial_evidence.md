@@ -3,6 +3,32 @@
 Updated November 30, 2026. Start with the
 [development handoff](motor_development_handoff.md) for current work.
 
+## December 1 · Step overhead profile and optimization
+
+With flow control off, the 600-step fine scan (13.1 min, median 1.30 s/step) and
+the four-sweep experiment run (1,200 moves, 28.9 min, 1.42 s/point with 0.1 s
+dwell) passed with a worst arrival error of 40 nm. Rejected `SR?` replies in
+both runs now show the 0x13 byte (for example `91 2A AA 13 6A 0A`), confirming
+the phantom-XOFF mechanism. Arrival errors vary from −40 to 0 nm per point and
+repeat exactly across sweeps (each target lands on the same encoder count),
+so readbacks are live.
+
+Each step used 19 serial queries: sequencer pre-move TS/TP (2), identity
+ZX?/VE (2), seven settings plus TE (8), driver TS/TP (2), TE after PA (1), and
+two agreeing TS/TP arrival readings (4). Changes:
+
+- Identity and settings are verified at connect and then re-verified before a
+  move every 100 moves or 120 s, and always after a fault, STOP or VA change.
+  The exclusive port prevents other programs from changing them in between.
+- The sequencer no longer repeats a pre-move TS/TP; the driver still reads a
+  fresh TS/TP immediately before every PA.
+- After a query whose reply has fully arrived, the next query waits 20 ms
+  (was 60 ms); 60 ms still follows PA, ST and VA.
+
+A steady-state step is now 7 queries plus PA. Reports record telemetry:
+total queries and time, rejected replies, re-ask attempts, unrecovered queries,
+per-command counts, writes, settings checks and per-move averages.
+
 ## December 1 · Phantom XOFF from a slipped `SR?` reply; host flow control off
 
 The fine-scan timing test stopped after 248 of 600 steps: a corrupt `1SR?`

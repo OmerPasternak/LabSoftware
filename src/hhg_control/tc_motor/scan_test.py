@@ -10,7 +10,9 @@ from .drivers.base import MotorError, MotorLimits, MotorSafetyError
 from .drivers.mock import MockMotor
 from .reporting import save_setup_report
 from .range_tests import EXPERIMENT, FINE_SCAN, FREE_RUN, LARGE_STEPS, RANGE_TESTS, run_range_test
+from .drivers.smc100 import telemetry_delta, telemetry_snapshot
 from .sequencer import MotionAborted, MotorSequencer
+from .transport_compare import TRANSPORT_COMPARE, run_transport_comparison
 
 ENDURANCE = "link_endurance"
 MOCK_FAULTS = "mock_faults"
@@ -241,6 +243,21 @@ def _motion_test(seq, kind, cycles, timeout_s, settle_s, cancel, report, progres
         seq.position_tolerance_mm = original_tolerance
 
 
+def _telemetry_summary(delta: dict, elapsed_s: float) -> dict:
+    """Totals plus per-move and per-query averages for one test's serial traffic."""
+    queries, moves = delta["queries"], delta["moves"]
+    summary = dict(delta)
+    summary["rejected_per_1000_queries"] = 1000 * delta["rejected_replies"] / queries if queries else None
+    summary["mean_query_s"] = delta["query_s"] / queries if queries else None
+    if moves:
+        summary["per_move"] = {
+            "queries": queries / moves,
+            "dispatch_s": delta["move_dispatch_s"] / moves,
+            "wall_s": elapsed_s / moves,
+        }
+    return summary
+
+
 def run_motor_test(seq, kind, *, seconds, poll_s, cycles, timeout_s, settle_s,
                    cancel, path: str | Path, progress, on_position, options: dict | None = None) -> None:
     """Write a local report with completed work and any abort or raw serial error."""
@@ -257,10 +274,14 @@ def run_motor_test(seq, kind, *, seconds, poll_s, cycles, timeout_s, settle_s,
     driver = getattr(seq, "driver", None)
     recoveries_before = {id(entry) for entry in getattr(driver, "reply_recoveries", []) or []}
     count_before = getattr(driver, "reply_recovery_count", 0)
+    telemetry_before = telemetry_snapshot(driver.telemetry) if hasattr(driver, "telemetry") else None
     try:
         _check_cancel(cancel)
         if kind == MOCK_FAULTS:
             _mock_faults(cancel, report)
+        elif kind == TRANSPORT_COMPARE:
+            run_transport_comparison(options, cancel, report, progress,
+                                     checkpoint=lambda: save_setup_report(report, path))
         elif kind == RECOVERY_CHECK:
             _recovery_check(seq, cancel, report, progress)
         elif kind == ENDURANCE:
@@ -292,6 +313,9 @@ def run_motor_test(seq, kind, *, seconds, poll_s, cycles, timeout_s, settle_s,
     if driver is not None and hasattr(driver, "reply_recovery_count"):
         # The "transport" block above is a snapshot from the start; record the
         # bad replies that were re-asked while this test itself ran.
+        if telemetry_before is not None:
+            report["telemetry_during_test"] = _telemetry_summary(
+                telemetry_delta(driver.telemetry, telemetry_before), report["elapsed_s"])
         report["reply_recoveries_during_test"] = {
             "recovered": driver.reply_recovery_count - count_before,
             "entries": [entry for entry in driver.reply_recoveries if id(entry) not in recoveries_before],

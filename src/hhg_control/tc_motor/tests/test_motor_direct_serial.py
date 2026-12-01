@@ -85,7 +85,7 @@ def test_direct_port_is_explicit_and_nonblocking_with_finite_writes(direct_peer)
     assert not peer.rtscts and not peer.dsrdtr
     assert transport.query("1TP") == "1TP29.99999"
     assert transport.query("1TP") == "1TP29.99999"
-    assert peer.write_times[1] - peer.write_times[0] >= .06 - 1e-12
+    assert peer.write_times[1] - peer.write_times[0] >= transport.REPLY_GAP_S - 1e-12
     before = clock.now
     transport.write("1ST")
     assert clock.now == before
@@ -200,5 +200,5 @@ def test_minimum_receive_timeout_survives_sequential_query_pacing(direct_peer):
     transport.timeout_ms = 50
     assert transport.query("1TP") == "1TP2"
     assert transport.query("1TP") == "1TP2"
-    assert peer.write_times[1]-peer.write_times[0] >= .06-1e-12
+    assert peer.write_times[1]-peer.write_times[0] >= transport.REPLY_GAP_S-1e-12
     assert clock.now < .12

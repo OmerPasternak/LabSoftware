@@ -33,6 +33,28 @@ _VISA_MANAGERS: dict[str, object] = {}
 _MANAGER_LOCK = RLock()
 
 
+def _new_telemetry() -> dict:
+    """Counters for serial transactions, rejected replies, re-asks and timing."""
+    return {"queries": 0, "query_s": 0.0, "rejected_replies": 0, "reask_attempts": 0,
+            "unrecovered_queries": 0, "by_command": {}, "writes": {}, "moves": 0,
+            "move_dispatch_s": 0.0, "settings_checks": 0, "settings_checks_skipped": 0}
+
+
+def telemetry_snapshot(telemetry: dict) -> dict:
+    """Deep copy of a telemetry dict (counts and seconds)."""
+    return {key: ({k: (dict(v) if isinstance(v, dict) else v) for k, v in value.items()}
+                  if isinstance(value, dict) else value) for key, value in telemetry.items()}
+
+
+def telemetry_delta(after: dict, before: dict) -> dict:
+    """after - before for every numeric counter, recursively."""
+    out = {}
+    for key, value in after.items():
+        old = before.get(key, 0 if not isinstance(value, dict) else {})
+        out[key] = telemetry_delta(value, old) if isinstance(value, dict) else value - old
+    return out
+
+
 def _is_finite_number(body: str) -> bool:
     """Accept only a finite decimal reply body; anything else is re-asked."""
     try:
@@ -231,7 +253,8 @@ class SMC100Motor(BaseMotor):
     """Physical adapter with explicit identity, unit, state, and limit checks.
 
     ``profile=None`` is inspection-only. A valid profile permits bounded PA
-    moves only while READY. Configuration is read back before every move and
+    moves only while READY. Configuration is verified at connect and periodically
+    (SETTINGS_RECHECK_MOVES/_S, and after any fault, STOP or VA change) and
     is never rewritten. Any observed fault latches movement off until reconnect.
     """
 
@@ -240,6 +263,12 @@ class SMC100Motor(BaseMotor):
     # Total tries per read query (1 + re-asks) after a garbled reply.
     QUERY_ATTEMPTS = 4
     RECOVERY_LOG_SIZE = 50
+    # Identity (ZX?/VE) and settings (SU..BH, TE) are verified at connect and then
+    # re-verified before a move at least every SETTINGS_RECHECK_MOVES moves or
+    # SETTINGS_RECHECK_S seconds, and always after a fault, STOP or VA change.
+    # The port is opened exclusively, so no other program can change them between.
+    SETTINGS_RECHECK_MOVES = 100
+    SETTINGS_RECHECK_S = 120.0
 
     def __init__(self, resource: str, axis: int = 1, profile: SafetyProfile | None = None,
                  *, transport_factory=None, backend: str = "", timeout_ms: int = 300,
@@ -274,6 +303,9 @@ class SMC100Motor(BaseMotor):
         self.reply_recovery_count = 0
         self.reply_recoveries: list[dict] = []
         self.stale_command_error_at_connect: str | None = None
+        self._settings_verified_at: float | None = None
+        self._moves_since_verify = 0
+        self.telemetry = _new_telemetry()
 
     @property
     def transport_details(self) -> dict:
@@ -281,6 +313,9 @@ class SMC100Motor(BaseMotor):
         details = dict(getattr(self._transport, "session_details", {}))
         details["last_serial_exchange"] = dict(getattr(self._transport, "last_exchange", {}))
         details["stale_command_error_at_connect"] = self.stale_command_error_at_connect
+        details["telemetry"] = telemetry_snapshot(self.telemetry)
+        details["settings_recheck"] = {"every_moves": self.SETTINGS_RECHECK_MOVES,
+                                       "every_s": self.SETTINGS_RECHECK_S}
         details["reply_recovery_count"] = self.reply_recovery_count
         details["reply_recoveries"] = list(self.reply_recoveries)
         return details
@@ -328,6 +363,7 @@ class SMC100Motor(BaseMotor):
         self._motion_enabled = False
         self._fault = self._fault or message
         self._stream_uncertain |= stream
+        self._settings_verified_at = None
         self._units_verified = False
         if self.info is not None:
             self.info = replace(self.info, units_verified=False)
@@ -371,14 +407,22 @@ class SMC100Motor(BaseMotor):
             try:
                 if attempt > 1:
                     self._check_preparation()
-                body = self._exchange(command, valid)
+                    self.telemetry["reask_attempts"] += 1
+                started = time.monotonic()
+                try:
+                    body = self._exchange(command, valid)
+                finally:
+                    self._count_query(command, time.monotonic() - started)
             except MotorSafetyError as exc:
                 self._fail(str(exc), stream=True)
                 raise
             except Exception as exc:
+                self.telemetry["rejected_replies"] += 1
+                self.telemetry["by_command"][command]["rejected"] += 1
                 rejected.append({"command": command, "attempt": attempt, "error": str(exc),
                                  "wire": dict(getattr(self._transport, "last_exchange", {}))})
                 if attempt == attempts:
+                    self.telemetry["unrecovered_queries"] += 1
                     self._record_recovery(command, rejected, recovered=False)
                     self._fail(str(exc), stream=True)
                     raise MotorError(f"SMC100 query {command} failed: {exc}") from exc
@@ -394,6 +438,29 @@ class SMC100Motor(BaseMotor):
                 self._record_recovery(command, rejected, recovered=True)
             return body
         raise AssertionError("unreachable")
+
+    def _count_query(self, command: str, seconds: float) -> None:
+        """Count one query attempt and its wall time, overall and per command."""
+        t = self.telemetry
+        t["queries"] += 1
+        t["query_s"] += seconds
+        per = t["by_command"].setdefault(command, {"queries": 0, "rejected": 0, "s": 0.0})
+        per["queries"] += 1
+        per["s"] += seconds
+
+    def _count_write(self, kind: str) -> None:
+        """Count a command that has no reply (PA, ST, VA)."""
+        self.telemetry["writes"][kind] = self.telemetry["writes"].get(kind, 0) + 1
+
+    def _settings_check_due(self) -> bool:
+        """True when identity/settings must be re-verified before the next move."""
+        return (self._settings_verified_at is None
+                or self._moves_since_verify >= self.SETTINGS_RECHECK_MOVES
+                or time.monotonic() - self._settings_verified_at >= self.SETTINGS_RECHECK_S)
+
+    def _mark_settings_verified(self) -> None:
+        self._settings_verified_at = time.monotonic()
+        self._moves_since_verify = 0
 
     def _record_recovery(self, command: str, rejected: list, *, recovered: bool) -> None:
         """Keep a bounded log of bad replies; TS/TE re-reads may have cleared a register."""
@@ -463,6 +530,7 @@ class SMC100Motor(BaseMotor):
             self._units_verified = False
             self._last_status_moving = True
             self._stop_attempted = False
+            self._settings_verified_at = None
             self._transport = self._transport_factory()
             # Own the connection attempt until even a failed open is cleaned up.
             # A cleanup failure must remain visible to the GUI close guard.
@@ -485,6 +553,7 @@ class SMC100Motor(BaseMotor):
                 stale = self._query("TE", lambda body: re.fullmatch(r"[@A-Z]", body) is not None)
                 self.stale_command_error_at_connect = None if stale == "@" else stale
                 self._validate_settings(self._read_settings())
+                self._mark_settings_verified()
                 if self.profile is not None:
                     self._units_verified = True
                     self.info = replace(self.info, units_verified=True)
@@ -555,8 +624,15 @@ class SMC100Motor(BaseMotor):
                            native_position=position)
 
     def move_to(self, target_mm: float) -> None:
-        """Start one PA move after fresh identity/settings/readiness/rounded-target checks."""
+        """Start one PA move after readiness/position and rounded-target checks.
+
+        A fresh TS/TP readback (READY, position) precedes every PA. Identity and
+        settings are re-verified when due (see SETTINGS_RECHECK_MOVES/_S), and
+        always after connect, any fault, STOP or VA change. TE is checked after
+        every PA. PA is never re-sent automatically.
+        """
         with self._lock:
+            dispatch_started = time.monotonic()
             target = self.validate_position(target_mm)
             low, high = HARD_TRAVEL_MM
             half_count = self.inspection_settings.get("SU", 0.0) / 2
@@ -569,10 +645,16 @@ class SMC100Motor(BaseMotor):
             self._preparing_move = True
             try:
                 # Detect a changed stage/configuration without silently reprogramming it.
-                if self._query("ZX?") != self.info.stage_reference or self._query("VE") != self.info.controller_version:
-                    raise MotorSafetyError("Instrument identity changed during this session.")
-                settings = self._read_settings()
-                self._validate_settings(settings)
+                if self._settings_check_due():
+                    if (self._query("ZX?") != self.info.stage_reference
+                            or self._query("VE") != self.info.controller_version):
+                        raise MotorSafetyError("Instrument identity changed during this session.")
+                    self._validate_settings(self._read_settings())
+                    self._mark_settings_verified()
+                    self.telemetry["settings_checks"] += 1
+                else:
+                    self.telemetry["settings_checks_skipped"] += 1
+                settings = self.inspection_settings
                 status = self.get_status()
                 if not status.is_ready:
                     raise MotorSafetyError(f"Controller is not READY: {status.state} ({status.state_code}).")
@@ -588,7 +670,11 @@ class SMC100Motor(BaseMotor):
                 self._preparing_move = False
                 self._owned_motion = True  # A failed write may still have reached the motor.
                 self._transport.write(f"{self.axis}PA{target:.12f}")
+                self._count_write("PA")
                 self._command_error()
+                self._moves_since_verify += 1
+                self.telemetry["moves"] += 1
+                self.telemetry["move_dispatch_s"] += time.monotonic() - dispatch_started
             except Exception as exc:
                 self._preparing_move = False
                 if not self.stop_requested or self._owned_motion:
@@ -631,7 +717,9 @@ class SMC100Motor(BaseMotor):
 
     def _set_velocity(self, velocity: float) -> None:
         """Write VA, check TE and confirm by readback; any doubt latches a fault."""
+        self._settings_verified_at = None
         self._transport.write(f"{self.axis}VA{velocity:.6g}")
+        self._count_write("VA")
         self._command_error()
         readback = self._number("VA?")
         if not isclose(readback, velocity, rel_tol=1e-6, abs_tol=1e-9):
@@ -649,7 +737,9 @@ class SMC100Motor(BaseMotor):
             self._preparing_move = False
             try:
                 self._stop_attempted = True
+                self._settings_verified_at = None
                 self._transport.write(f"{self.axis}ST")
+                self._count_write("ST")
                 if self._stream_uncertain:
                     raise MotorError("STOP sent, but communication loss prevents verification.")
                 self._command_error()

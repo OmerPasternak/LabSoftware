@@ -15,9 +15,10 @@ from PyQt6.QtWidgets import (
 from hhg_control.tc_motor.drivers.base import MotorSafetyError
 from hhg_control.tc_motor.drivers.smc100 import HARD_TRAVEL_MM
 from hhg_control.tc_motor.range_tests import EXPERIMENT_DEFAULTS, experiment_options
+from hhg_control.tc_motor.transport_compare import COMPARE_DEFAULTS
 from hhg_control.tc_motor.scan_test import (
     ENDURANCE, EXPERIMENT, FINE_SCAN, FREE_RUN, LARGE_STEPS, MOCK_FAULTS, MOTION_TESTS, PACE_MATRIX,
-    RECOVERY_CHECK, SHORT_MOVE,
+    RECOVERY_CHECK, SHORT_MOVE, TRANSPORT_COMPARE,
 )
 
 # Physical hard travel limit, shown wherever a position is entered or displayed.
@@ -167,6 +168,8 @@ class MotorPanel(QWidget):
         self.test_combo.addItem("Free run: back and forth across 10–40 mm at 5 mm/s", FREE_RUN)
         self.test_combo.addItem("Fine scan timing: 24.6–25.2 mm in 0.001 mm steps", FINE_SCAN)
         self.test_combo.addItem("Experiment-like run: scan with dwell, repeated sweeps", EXPERIMENT)
+        self.test_combo.addItem("VISA vs native serial comparison (read-only, while disconnected)",
+                                TRANSPORT_COMPARE)
         self.test_combo.currentIndexChanged.connect(self._refresh_controls)
         self.test_button = QPushButton("Run selected test…")
         self.test_button.clicked.connect(self._start_motor_test)
@@ -298,6 +301,9 @@ class MotorPanel(QWidget):
                 return
         options = None
         warning = RANGE_WARNINGS.get(kind)
+        if kind == TRANSPORT_COMPARE:
+            options = {**COMPARE_DEFAULTS, "resource": f"COM{self.com_port_spin.value()}",
+                       "axis": self.axis_spin.value()}
         if kind == EXPERIMENT:
             d = EXPERIMENT_DEFAULTS
             text, accepted = QInputDialog.getText(
@@ -501,6 +507,7 @@ class MotorPanel(QWidget):
         self.test_combo.setEnabled(can_choose_test)
         self.test_button.setEnabled(can_choose_test and (
             selected_test in (MOCK_FAULTS, RECOVERY_CHECK)
+            or (selected_test == TRANSPORT_COMPARE and not state.has_session)
             or (selected_test == ENDURANCE and state.connected and not state.communication_uncertain
                 and not state.polling_paused)
             or (selected_test in MOTION_TESTS and permitted and ready)

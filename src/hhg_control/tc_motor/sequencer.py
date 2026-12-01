@@ -467,12 +467,17 @@ class MotorSequencer:
                 for target in targets:
                     self.limits.validate_move(current, target)
                     current = target
+                previous = initial
                 for target in targets:
                     deadline = time.monotonic() + timeout
-                    status = self._move(target, timeout, settle, cancel_event, on_status, deadline=deadline)
+                    # The previous arrival (or the scan's initial READY check) is the
+                    # starting point; the driver still reads a fresh TS/TP before PA.
+                    status = self._move(target, timeout, settle, cancel_event, on_status,
+                                        deadline=deadline, initial=previous)
                     self._check_motion_deadline(deadline, cancel_event)
                     measurement = measure(status)
                     results.append(ScanPoint(status, measurement))
+                    previous = status
                     self._check_cancel(cancel_event)
                 return results
             except BaseException as error:

@@ -73,6 +73,7 @@ def test_stop_during_physical_preflight_prevents_pa():
     sequencer = MotorSequencer(reviewed_driver(peer))
     sequencer.connect()
     peer.commands.clear()
+    sequencer.driver._settings_verified_at = None  # Force the identity/settings preflight.
 
     def cancel_on_preflight(command):
         if command == "1ZX?":
@@ -92,6 +93,7 @@ def test_physical_preflight_guard_prevents_late_dispatch(monkeypatch, cause):
     seq = MotorSequencer(reviewed_driver(peer))
     seq.connect()
     peer.commands.clear()
+    seq.driver._settings_verified_at = None  # Force the identity/settings preflight.
     clock = [0.0]
     cancel = threading.Event()
     monkeypatch.setattr(seq_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))

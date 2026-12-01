@@ -235,7 +235,7 @@ def test_visa_query_pacing_is_independent_of_receive_wait(serial_peer):
     transport, session, clock = serial_peer([b"1TP2\r\n"])
     transport.query("1TP")
     transport.query("1TP")
-    assert session.write_times[1] - session.write_times[0] >= .06 - 1e-12
+    assert session.write_times[1] - session.write_times[0] >= transport.REPLY_GAP_S - 1e-12
     before = clock.now
     transport.write("1ST")
     assert clock.now == before and session.writes[-1] == "1ST"
@@ -262,7 +262,7 @@ def test_minimum_receive_timeout_survives_sequential_query_pacing(serial_peer):
     transport.timeout_ms = 50
     assert transport.query("1TP") == "1TP2"
     assert transport.query("1TP") == "1TP2"
-    assert peer.write_times[1]-peer.write_times[0] >= .06-1e-12
+    assert peer.write_times[1]-peer.write_times[0] >= transport.REPLY_GAP_S-1e-12
     assert clock.now < .12
 
 
@@ -422,3 +422,15 @@ def test_sequencer_scan_completes_through_repeated_lab_corruption(serial_peer):
         assert status.position_mm == pytest.approx(target)
     assert len([w for w in session.writes if w.startswith("1PA")]) == 3
     assert driver.reply_recovery_count >= 3 and not driver.communication_uncertain
+
+
+def test_full_query_gap_still_follows_a_command_without_reply(serial_peer):
+    """PA/ST/VA get no reply, so the next query keeps the full QUERY_GAP_S spacing."""
+    transport, session, clock = serial_peer(lambda command: [] if command == "1PA3" else [b"1TE@\r\n"])
+    assert transport.QUERY_GAP_S > transport.REPLY_GAP_S
+    transport.write("1PA3")
+    transport.query("1TE")
+    assert session.write_times[1] - session.write_times[0] >= transport.QUERY_GAP_S - 1e-12
+    transport.query("1TE")
+    gap = session.write_times[2] - session.write_times[1]
+    assert transport.REPLY_GAP_S - 1e-12 <= gap < transport.QUERY_GAP_S

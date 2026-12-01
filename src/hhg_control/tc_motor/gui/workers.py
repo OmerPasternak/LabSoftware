@@ -13,7 +13,9 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from hhg_control.tc_motor.drivers.base import MotorError, MotorLimits, MotorSafetyError
 from hhg_control.tc_motor.drivers.labview_inspection import LABVIEW_INSPECTION, LabviewInspectionMotor
-from hhg_control.tc_motor.scan_test import ENDURANCE, MOCK_FAULTS, MOTION_TESTS, RECOVERY_CHECK, run_motor_test
+from hhg_control.tc_motor.scan_test import (
+    ENDURANCE, MOCK_FAULTS, MOTION_TESTS, RECOVERY_CHECK, TRANSPORT_COMPARE, run_motor_test,
+)
 from hhg_control.tc_motor.sequencer import MotionAborted
 
 
@@ -349,9 +351,14 @@ class MotorWorker(QThread):
                 test_seq = seq if live_ready else None
             elif kind == MOCK_FAULTS:
                 test_seq = None
+            elif kind == TRANSPORT_COMPARE:
+                # Opens its own short inspection-only sessions on each transport.
+                if seq is not None:
+                    raise MotorSafetyError("Disconnect first: the transport comparison opens its own sessions.")
+                test_seq = None
             else:
                 test_seq = seq
-            if kind not in (MOCK_FAULTS, RECOVERY_CHECK):
+            if kind not in (MOCK_FAULTS, RECOVERY_CHECK, TRANSPORT_COMPARE):
                 if seq is None or settings.transport != LABVIEW_INSPECTION or not seq.is_connected:
                     raise MotorSafetyError("Connect in TC motor test mode first.")
                 if self._poll_faulted or seq.communication_uncertain:

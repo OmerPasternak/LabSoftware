@@ -14,6 +14,7 @@ class LabviewReferenceTransport(VisaSerialTransport):
 
     FIRST_POLL_DELAY_S = 0.100
     QUERY_GAP_S = 0.130
+    REPLY_GAP_S = 0.130  # Keep the traced LabVIEW send spacing.
     FLUSH_ON_OPEN = False
     ALLOWED_QUERIES = frozenset({"TS", "TP"})
 

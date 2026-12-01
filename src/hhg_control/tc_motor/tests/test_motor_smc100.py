@@ -134,6 +134,8 @@ def test_configuration_changes_are_rejected_before_motion(key, value):
     driver, io = make_driver()
     driver.connect()
     io.responses[key] = value
+    # The periodic re-verification is due (same state as after 100 moves or a fault).
+    driver._moves_since_verify = driver.SETTINGS_RECHECK_MOVES
     with pytest.raises(MotorSafetyError):
         driver.move_to(3)
     assert not driver.motion_enabled

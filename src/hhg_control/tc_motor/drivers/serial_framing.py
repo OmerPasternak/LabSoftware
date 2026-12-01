@@ -16,6 +16,10 @@ class FramedSerialTransport:
     POLL_INTERVAL_S = 0.01
     FIRST_POLL_DELAY_S = POLL_INTERVAL_S
     QUERY_GAP_S = 0.06
+    # After a query whose complete reply was already received, the controller is
+    # idle again; the next query only needs this shorter spacing. QUERY_GAP_S
+    # still applies after commands that get no reply (PA, ST, VA) or a failure.
+    REPLY_GAP_S = 0.02
     MAX_REPLY_BYTES = 256
 
     def __init__(self, resource: str, *, timeout_ms: int = 300):
@@ -30,6 +34,7 @@ class FramedSerialTransport:
         self.timeout_ms = timeout_ms
         self._session = None
         self._last_write_at = None
+        self._last_reply_at = None
         self._expected_host = None
         self.session_details = {}
         self.last_exchange = {}
@@ -66,9 +71,13 @@ class FramedSerialTransport:
         before = {}
         try:
             if self._last_write_at is not None:
-                wait = self._last_write_at + self.QUERY_GAP_S - time.monotonic()
+                ready_at = self._last_write_at + self.QUERY_GAP_S
+                if self._last_reply_at is not None and self._last_reply_at >= self._last_write_at:
+                    ready_at = min(ready_at, self._last_reply_at + self.REPLY_GAP_S)
+                wait = ready_at - time.monotonic()
                 if wait > 0:
                     time.sleep(wait)
+            self._last_reply_at = None
             # Pacing is at most QUERY_GAP_S; the configured receive budget
             # starts afterwards, so supported 50-ms peers retain their full budget.
             deadline = time.monotonic() + self.timeout_ms / 1000
@@ -110,6 +119,7 @@ class FramedSerialTransport:
                     raise MotorError("Unexpected extra frame or malformed CRLF reply.")
                 if self._available():
                     raise MotorError("Unexpected trailing input after CRLF reply.")
+                self._last_reply_at = time.monotonic()
                 return bytes(received[:-2]).decode("ascii")
         except Exception as exc:
             failure = str(exc)
