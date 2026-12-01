@@ -3,6 +3,21 @@
 Updated November 30, 2026. Start with the
 [development handoff](motor_development_handoff.md) for current work.
 
+## December 1 · Phantom XOFF from a slipped `SR?` reply; host flow control off
+
+The fine-scan timing test stopped after 248 of 600 steps: a corrupt `1SR?`
+reply (`99 2A AA 6A 0A`) was followed by three timeouts, the same pattern that
+ended the November 30 large-step run at 18 mm (`4C 2A AA 6A 0A`). The UART
+simulation shows that a slipped `1SR50` reply is `4C 2A AA 13 6A 0A`: the
+fourth byte is 0x13 (XOFF). With host XON/XOFF enabled, Windows consumed it as
+flow control and held every later write, including STOP, until an XON that
+never arrived. `TS`/`TP` slips never produce 0x13, which is why the read-only
+runs and LabVIEW (status and position only during motion) never hung.
+
+All transports (VISA, LabVIEW-reference/inspection, Direct serial) now open
+57600 8N1 without flow control. Commands are short and sent one at a time, so
+flow control had no function. The PowerShell diagnostics still use XON/XOFF.
+
 ## November 30 · Stage-end jam and the 0–40 mm hard limit
 
 A free-run test with a near-full-stroke profile (0.5–49.5 mm) drove the LTA-HS

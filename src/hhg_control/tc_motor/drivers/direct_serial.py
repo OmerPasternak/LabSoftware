@@ -12,7 +12,7 @@ class DirectSerialTransport(FramedSerialTransport):
     """Windows-native exclusive COM access through pySerial, with no VISA runtime.
 
     This explicitly selected alternative bypasses the failing VISA path. It is
-    never an automatic fallback. Port settings are 57600/8N1/XON-XOFF; reads are
+    never an automatic fallback. Port settings are 57600/8N1 without flow control (see VisaSerialTransport); reads are
     nonblocking and writes have a timeout. No ports are discovered or reopened.
     """
 
@@ -27,13 +27,13 @@ class DirectSerialTransport(FramedSerialTransport):
         try:
             self._session = serial.Serial(port=None, baudrate=57600, bytesize=serial.EIGHTBITS,
                                           parity=serial.PARITY_NONE, stopbits=serial.STOPBITS_ONE,
-                                          xonxoff=True, rtscts=False, dsrdtr=False,
+                                          xonxoff=False, rtscts=False, dsrdtr=False,
                                           timeout=0, write_timeout=self.timeout_ms / 1000)
             self._session.port = self.com_port
             self._session.open()  # Windows CreateFile uses share mode 0.
             self._session.reset_input_buffer()
             self._expected_host = {"baud_rate": 57600, "data_bits": 8, "parity": "N",
-                                   "stop_bits": 1, "xonxoff": True, "rtscts": False, "dsrdtr": False}
+                                   "stop_bits": 1, "xonxoff": False, "rtscts": False, "dsrdtr": False}
             if self._host_settings() != self._expected_host:
                 raise MotorError("pySerial did not apply the requested serial settings.")
             self.session_details = {

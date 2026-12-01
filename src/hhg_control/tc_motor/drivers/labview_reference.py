@@ -22,7 +22,10 @@ class LabviewReferenceTransport(VisaSerialTransport):
         self._session.timeout = self.timeout_ms
         self._session.baud_rate = 57600
         self._session.data_bits = 8
-        self._session.flow_control = constants.ControlFlow.xon_xoff
+        # No host flow control: a reply-start framing slip can turn a reply byte into
+        # 0x13 (XOFF). With XON/XOFF on, Windows then silently holds every later
+        # write, including STOP, until an XON that never comes (seen on 1SR? replies).
+        self._session.flow_control = constants.ControlFlow.none
         self._session.parity = constants.Parity.none
         self._session.stop_bits = constants.StopBits.one
 

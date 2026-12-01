@@ -96,7 +96,7 @@ class SafetyProfile:
 
 
 class VisaSerialTransport(FramedSerialTransport):
-    """Lazy PyVISA serial session: 57600 baud, 8N1, XON/XOFF, CRLF.
+    """Lazy PyVISA serial session: 57600 baud, 8N1, no flow control, CRLF.
 
     A resource is opened only by ``open``. No discovery or auto-reconnection.
     The default backend uses the existing system VISA installation (NI-VISA
@@ -143,7 +143,7 @@ class VisaSerialTransport(FramedSerialTransport):
             self._session.write_termination = "\r\n"
             self._session.encoding = "ascii"
             self._expected_host = {"baud_rate": 57600, "data_bits": 8, "parity": 0,
-                                   "stop_bits": 10, "flow_control": 1}
+                                   "stop_bits": 10, "flow_control": 0}
             if self._host_settings() != self._expected_host:
                 raise MotorError("VISA did not apply the requested serial settings.")
             if self.FLUSH_ON_OPEN:
@@ -174,7 +174,10 @@ class VisaSerialTransport(FramedSerialTransport):
         self._session.data_bits = 8
         self._session.parity = constants.Parity.none
         self._session.stop_bits = constants.StopBits.one
-        self._session.flow_control = constants.ControlFlow.xon_xoff
+        # No host flow control: a reply-start framing slip can turn a reply byte into
+        # 0x13 (XOFF). With XON/XOFF on, Windows then silently holds every later
+        # write, including STOP, until an XON that never comes (seen on 1SR? replies).
+        self._session.flow_control = constants.ControlFlow.none
 
     def _configure_receive(self, constants) -> str:
         """Configure the standard transport's raw serial reads."""

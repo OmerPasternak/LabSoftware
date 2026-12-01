@@ -247,9 +247,9 @@ def test_visa_setting_drift_is_reported_before_any_new_command(serial_peer):
     session.data_bits = 8
     session.parity = 0
     session.stop_bits = 10
-    session.flow_control = 1
+    session.flow_control = 0
     transport._expected_host = {"baud_rate": 57600, "data_bits": 8, "parity": 0,
-                                "stop_bits": 10, "flow_control": 1}
+                                "stop_bits": 10, "flow_control": 0}
     with pytest.raises(MotorError, match="Host serial settings changed"):
         transport.query("1TS")
     assert not session.writes

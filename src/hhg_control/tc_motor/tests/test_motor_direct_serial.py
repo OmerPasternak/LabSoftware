@@ -80,7 +80,7 @@ def test_direct_port_is_explicit_and_nonblocking_with_finite_writes(direct_peer)
     transport, peer, clock = direct_peer([b"1TP", b"29.99999\r", b"\n"])
     assert peer.is_open and peer.resets == 1
     assert peer.baudrate == 57600 and peer.bytesize == 8
-    assert peer.parity == "N" and peer.stopbits == 1 and peer.xonxoff
+    assert peer.parity == "N" and peer.stopbits == 1 and not peer.xonxoff
     assert peer.timeout == 0 and peer.write_timeout == .3
     assert not peer.rtscts and not peer.dsrdtr
     assert transport.query("1TP") == "1TP29.99999"
