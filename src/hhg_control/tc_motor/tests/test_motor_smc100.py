@@ -330,3 +330,29 @@ def test_hard_travel_limit_rejects_profiles_and_targets_outside_0_to_40_mm():
     with pytest.raises(MotorSafetyError, match="hard travel limit"):
         driver.move_to(41)
     assert not any(command.startswith("1PA") for command in io.commands)
+
+
+def test_connect_records_and_clears_a_stale_command_error_instead_of_refusing():
+    driver, io = make_driver()
+    io.responses["TE"] = "M"  # Left by another program, e.g. LabVIEW sending while moving.
+    original_query = io.query
+
+    def query(text):
+        reply = original_query(text)
+        if text == "1TE":
+            io.responses["TE"] = "@"  # Reading TE clears the register.
+        return reply
+
+    io.query = query
+    info = driver.connect()
+    assert info is not None and driver.motion_enabled
+    assert driver.stale_command_error_at_connect == "M"
+    assert driver.transport_details["stale_command_error_at_connect"] == "M"
+
+
+def test_connect_still_refuses_a_fresh_command_error_after_settings_reads():
+    driver, io = make_driver()
+    io.responses["TE"] = "C"  # Persisting error: the later strict TE check must still refuse.
+    with pytest.raises(MotorError, match="Controller command error C"):
+        driver.connect()
+    assert not driver.is_connected

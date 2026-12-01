@@ -270,12 +270,14 @@ class SMC100Motor(BaseMotor):
         self.inspection_settings: dict[str, float] = {}
         self.reply_recovery_count = 0
         self.reply_recoveries: list[dict] = []
+        self.stale_command_error_at_connect: str | None = None
 
     @property
     def transport_details(self) -> dict:
         """Copy cached host connection diagnostics, without serial I/O."""
         details = dict(getattr(self._transport, "session_details", {}))
         details["last_serial_exchange"] = dict(getattr(self._transport, "last_exchange", {}))
+        details["stale_command_error_at_connect"] = self.stale_command_error_at_connect
         details["reply_recovery_count"] = self.reply_recovery_count
         details["reply_recoveries"] = list(self.reply_recoveries)
         return details
@@ -473,7 +475,12 @@ class SMC100Motor(BaseMotor):
                 status = self.get_status()
                 if status.error_code or status.is_moving:
                     raise MotorSafetyError("Connect requires a stationary, fault-free controller.")
-                self._command_error()
+                # TE holds the last command error until it is read, including errors
+                # left by another program (e.g. LabVIEW) or an earlier session. It
+                # describes a past command, not the stage: record it and clear it.
+                # Stage health is checked above (TS) and later TE reads stay strict.
+                stale = self._query("TE", lambda body: re.fullmatch(r"[@A-Z]", body) is not None)
+                self.stale_command_error_at_connect = None if stale == "@" else stale
                 self._validate_settings(self._read_settings())
                 if self.profile is not None:
                     self._units_verified = True

@@ -275,6 +275,10 @@ class MotorWorker(QThread):
                 settings = getattr(seq, "inspection_settings", {})
                 if settings:
                     self.activity.emit("Inspected native controller settings: " + repr(settings))
+                stale = getattr(seq.driver, "stale_command_error_at_connect", None)
+                if stale:
+                    self.activity.emit(f"Inspected native controller settings: cleared an earlier command error "
+                                       f"code {stale!r} left by a previous program or session (not a stage fault).")
         elif operation == "disconnect":
             released_unverified = False
             message = "Stopped and disconnected."
