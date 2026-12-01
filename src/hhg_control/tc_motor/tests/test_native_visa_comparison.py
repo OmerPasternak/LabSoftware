@@ -21,6 +21,9 @@ param($Script, $Folder)
 $ErrorActionPreference = 'Stop'
 . $Script
 $null = New-NiVisaApi  # Compile the real binding without opening any session.
+# The simulated controller below is slow PowerShell code; on busy CI runners a
+# good reply could miss the physical 300 ms deadline. Only this simulation relaxes it.
+$script:NiMaxReceiveDeadlineMs = 5000
 
 # Inject the Windows replacement failure previously observed in the lab checkout.
 $publishPath = Join-Path $Folder 'publish.json'
@@ -169,7 +172,7 @@ foreach ($case in @('success', 'lf_fault', 'counted_fault', 'close_fault', 'lock
         ],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 

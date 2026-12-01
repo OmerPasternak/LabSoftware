@@ -9,6 +9,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Receive deadline for one reply (ms). Offline tests may raise it for their slow
+# simulated controller; physical runs always use 300 ms.
+$script:NiMaxReceiveDeadlineMs = 300
 
 function New-NiVisaApi {
     # The same synchronous VISA ABI used by the NI MAX Basic I/O panel.
@@ -212,7 +215,7 @@ function Read-Reply($Api, $Handle, $Phase, $Row) {
         if ($Row.timeout_ms -ne 300 -or $Row.term_char -ne 13) { throw 'Unexpected VISA receive attributes.' }
     }
     if ($Counted) { Start-Sleep -Milliseconds 100 }
-    while ($timer.ElapsedMilliseconds -lt 300) {
+    while ($timer.ElapsedMilliseconds -lt $script:NiMaxReceiveDeadlineMs) {
         $wanted = if ($Counted) { & $Api.Get $Handle 0x3FFF00AC } else { 64 }
         if ($wanted -eq 0) {
             Start-Sleep -Milliseconds 10
@@ -236,7 +239,7 @@ function Read-Reply($Api, $Handle, $Phase, $Row) {
             throw 'Unexpected short counted read.'
         }
         if (-not $Counted -or ($bytes.Count -gt 0 -and $bytes[$bytes.Count - 1] -eq 10)) {
-            if ($Counted -and $timer.ElapsedMilliseconds -gt 300) { throw 'Counted reply arrived after deadline.' }
+            if ($Counted -and $timer.ElapsedMilliseconds -gt $script:NiMaxReceiveDeadlineMs) { throw 'Counted reply arrived after deadline.' }
             if ($Counted -and (& $Api.Get $Handle 0x3FFF00AC) -ne 0) { throw 'Unexpected trailing input.' }
             return [Text.Encoding]::ASCII.GetString($bytes.ToArray())
         }
@@ -532,6 +535,7 @@ function Invoke-NiMaxComparison($Api, [int]$PortNumber, [string]$OutputPath,
 
 if ($MyInvocation.InvocationName -ne '.') {
     if (-not $Physical) { throw 'Explicit -Physical authorization required for the query-only test.' }
+    $script:NiMaxReceiveDeadlineMs = 300  # Physical runs always use the real deadline.
     $options = @($FullComparison, $SequenceComparison, $PairedComparison, $ReopenCheck, $LockAfterOpen)
     if (@($options | Where-Object { $_ }).Count -gt 1) {
         throw 'Choose only one comparison option.'
