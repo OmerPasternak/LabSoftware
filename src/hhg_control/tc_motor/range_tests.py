@@ -27,7 +27,8 @@ FREE_RANGE_MM = (10.0, 40.0)
 FREE_RUN_SPEED_MM_S = 5.0
 FINE_RANGE_MM = (24.6, 25.2)
 FINE_STEP_MM = 0.001
-EXPERIMENT_DEFAULTS = {"start_mm": 24.6, "end_mm": 25.2, "step_mm": 0.002, "dwell_s": 0.5, "sweeps": 5}
+# About 30 min: 301 points x 4 sweeps x ~1.4 s per point (move, arrival check, 0.1 s dwell).
+EXPERIMENT_DEFAULTS = {"start_mm": 24.6, "end_mm": 25.2, "step_mm": 0.002, "dwell_s": 0.1, "sweeps": 4}
 
 
 def _hops(start: float, end: float, max_hop: float) -> list[float]:
