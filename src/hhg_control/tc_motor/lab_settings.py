@@ -6,7 +6,8 @@
   enforces the 0–40 mm hard travel limit in code.
 * ``SCAN_SETTLE_S``: the stable hold after arrival is confirmed and before a
   scan step is recorded. It is deliberately not a GUI setting: replace this one
-  value once the bench benchmark has established the ideal settle time.
+  value with the result of the settle-time test (camera window, Tests, button 3;
+  hhg_control.scan.settle_test).
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ LAB_MOTOR_PORT = "COM21"
 LAB_MOTOR_AXIS = 1
 LAB_PROFILE_PATH = Path(__file__).resolve().parent / "profiles" / "TC_motor_LTA-HS_COM21_profile.json"
 
-# Seconds. Single source for every scan; to be replaced by the measured ideal.
+# Seconds. Single source for every scan; to be replaced by the settle-time test result.
 SCAN_SETTLE_S = 0.2
 
 

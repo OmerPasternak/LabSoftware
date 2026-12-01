@@ -1,4 +1,4 @@
-"""TEMPORARY scan tests in the camera window: two buttons.
+"""TEMPORARY scan tests in the camera window: three buttons.
 
 1. **Offline check**: simulated camera + simulated motor with injected faults
    (no hardware). Proves STOP/continue, lost motor replies, drift flags and
@@ -7,9 +7,13 @@
    from the motor's current position for every combination of step size,
    exposure, frames per step and trigger mode (free / triggered), reporting
    average FPS, recording FPS, efficiency and per-step overhead.
+3. **Settle time**: TC motor only. Moves of several sizes out and back from
+   the current position, reading the position right after confirmed arrival,
+   and recommends the shortest settle time whose average position error stays
+   within the tolerance (``hhg_control.scan.settle_test``).
 
 Remove once scans are validated: delete this file, ``hhg_control/scan/phase_tests.py``,
-``hhg_control/scan/benchmark.py``, ``BenchmarkTask`` in ``workers.py``, the
+``hhg_control/scan/benchmark.py``, ``hhg_control/scan/settle_test.py``, ``BenchmarkTask`` in ``workers.py``, the
 "Tests" button and the TEMPORARY section of ``CameraMainWindow``.
 """
 
@@ -19,9 +23,11 @@ import math
 import re
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+import threading
+
+from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+    QAbstractItemView, QCheckBox, QDialog, QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
@@ -61,6 +67,12 @@ class OfflineCheckTask(QThread):
             self.done.emit(run_phase1(self.base_dir, progress=self.progress.emit))
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class _ProgressRelay(QObject):
+    """Carry progress text from the motor worker thread to the dialog (queued signal)."""
+
+    message = pyqtSignal(str)
 
 
 class ScanPhaseTestsDialog(QDialog):
@@ -116,6 +128,45 @@ class ScanPhaseTestsDialog(QDialog):
         self.btn_benchmark.clicked.connect(self._run_benchmark)
         b.addWidget(self.btn_benchmark, 4, 3)
         layout.addWidget(bench)
+
+        settle = QGroupBox("3. Settle time — TC motor only")
+        st = QGridLayout(settle)
+        intro = QLabel("Moves out and back from the current position and reads the position right after "
+                       "arrival. Recommends the shortest settle time whose average position error stays "
+                       "within the tolerance.")
+        intro.setWordWrap(True)
+        st.addWidget(intro, 0, 0, 1, 4)
+        st.addWidget(QLabel("Step sizes (µm):"), 1, 0)
+        self.txt_settle_steps = QLineEdit("1, 10, 100")
+        st.addWidget(self.txt_settle_steps, 1, 1)
+        st.addWidget(QLabel("Tolerance (µm):"), 1, 2)
+        self.spn_settle_tol_um = QDoubleSpinBox()
+        self.spn_settle_tol_um.setRange(0.01, 10.0)
+        self.spn_settle_tol_um.setDecimals(2)
+        self.spn_settle_tol_um.setValue(0.10)
+        self.spn_settle_tol_um.setToolTip("Default 0.1 µm: the stage's minimum incremental motion "
+                                          "(about 0.7 fs of delay for a double pass).")
+        st.addWidget(self.spn_settle_tol_um, 1, 3)
+        st.addWidget(QLabel("Repeats per size:"), 2, 0)
+        self.spn_settle_repeats = QSpinBox()
+        self.spn_settle_repeats.setRange(1, 50)
+        self.spn_settle_repeats.setValue(5)
+        st.addWidget(self.spn_settle_repeats, 2, 1)
+        st.addWidget(QLabel("Watch window (s):"), 2, 2)
+        self.spn_settle_window = QDoubleSpinBox()
+        self.spn_settle_window.setRange(0.5, 30.0)
+        self.spn_settle_window.setDecimals(1)
+        self.spn_settle_window.setValue(2.0)
+        st.addWidget(self.spn_settle_window, 2, 3)
+        self.btn_settle = QPushButton("Find settle time")
+        self.btn_settle.setStyleSheet("font-weight: bold; padding: 5px;")
+        self.btn_settle.clicked.connect(self._toggle_settle_test)
+        st.addWidget(self.btn_settle, 3, 3)
+        layout.addWidget(settle)
+        self._settle_stop = threading.Event()
+        self._settle_running = False
+        self._relay = _ProgressRelay()
+        self._relay.message.connect(lambda text: self.lbl_result.setText(text))
         for widget in (self.txt_steps, self.txt_exposures, self.txt_frames):
             widget.textChanged.connect(self._update_estimate)
         self.spn_steps_per_run.valueChanged.connect(self._update_estimate)
@@ -238,6 +289,39 @@ class ScanPhaseTestsDialog(QDialog):
                      f"{best['exposure_ms']:g} ms, {best['frames_per_step']} frames)." if best else "")
         self.lbl_result.setText(f"Benchmark {result.get('state')}.{best_text}\nTable: "
                                 f"{Path(result.get('folder', '')) / 'benchmark_results.csv'}")
+        self.show()
+        self.raise_()
+
+    # ---- 3. settle time -------------------------------------------------------
+    def _toggle_settle_test(self) -> None:
+        if self._settle_running:
+            self._settle_stop.set()
+            self.btn_settle.setText("Stopping...")
+            return
+        try:
+            steps_um = parse_numbers(self.txt_settle_steps.text())
+        except ValueError as exc:
+            self.lbl_result.setText(f"Check the settle settings: {exc}")
+            return
+        self._settle_stop.clear()
+        task = self.main_window.start_settle_test(
+            [s / 1000.0 for s in steps_um], self.spn_settle_tol_um.value() / 1000.0,
+            self.spn_settle_repeats.value(), self.spn_settle_window.value(),
+            stop_check=self._settle_stop.is_set, progress=self._relay.message.emit,
+        )
+        if task is None:
+            return
+        self._settle_running = True
+        self.btn_settle.setText("Stop settle test")
+        self.lbl_result.setText("Settle test running...")
+        task.finished.connect(self._on_settle_finished)
+
+    def _on_settle_finished(self) -> None:
+        self._settle_running = False
+        self.btn_settle.setText("Find settle time")
+
+    def show_settle_result(self, text: str) -> None:
+        self.lbl_result.setText(text)
         self.show()
         self.raise_()
 

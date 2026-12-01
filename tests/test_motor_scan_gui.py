@@ -102,3 +102,22 @@ def test_benchmark_button_fills_table_and_saves_results(qtbot, tmp_path, monkeyp
     assert all(float(row["average_fps"]) > 0 for row in rows)
     assert len(list(folder.rglob("*.h5"))) == 4  # every step file is kept, one subfolder per scan
     assert window.camera.get_trigger_mode() == TriggerMode.AUTO_SEQUENCE
+
+
+def test_settle_test_button_reports_a_recommendation(qtbot, tmp_path, monkeypatch):
+    window = _connected_window(qtbot, tmp_path)
+    monkeypatch.setattr(camera_panel.QMessageBox, "question",
+                        lambda *args, **kwargs: camera_panel.QMessageBox.StandardButton.Yes)
+    window._open_scan_phase_tests()
+    dialog = window._phase_dialog
+    dialog.txt_settle_steps.setText("1, 10")
+    dialog.spn_settle_repeats.setValue(1)
+    dialog.spn_settle_window.setValue(0.5)
+    dialog._toggle_settle_test()
+    assert dialog.btn_settle.text() == "Stop settle test"
+    qtbot.waitUntil(lambda: window.active_motor_task is None
+                    and "Recommended settle time" in dialog.lbl_result.text(), timeout=30000)
+    assert "0.00 s" in dialog.lbl_result.text()  # the simulated stage does not ring
+    assert list((tmp_path / "settle_time_tests").glob("settle_test_*.json"))
+    assert dialog.btn_settle.text() == "Find settle time"
+    assert window.active_scan_task is None

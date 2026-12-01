@@ -1066,6 +1066,68 @@ class CameraMainWindow(QMainWindow):
         self._scan_preview_timer.start(100)
         task.start()
 
+    def start_settle_test(self, step_sizes_mm, tolerance_mm, repeats, window_s, *, stop_check, progress):
+        """Run the settle-time search as a motor task; return the task, or None if refused.
+
+        The camera is not used. Scans and the benchmark are refused while it
+        runs (they require an idle motor).
+        """
+        from hhg_control.scan.settle_test import SettleTestConfig, measure_settle_time, save_settle_report
+
+        def refuse(message: str):
+            self._append_log(f"[SETTLE TEST BLOCKED] {message}")
+            QMessageBox.information(self, "Settle test", message)
+            return None
+
+        if self._scan_running() or self.active_motor_task is not None:
+            return refuse("Wait for the current measurement or motor command to finish.")
+        if self.motor is None or self._motor_position_mm is None:
+            return refuse("The TC motor is not connected. Press GO (or 'Reconnect motor') first.")
+        try:
+            config = SettleTestConfig(start_mm=round(self._motor_position_mm, 4),
+                                      step_sizes_mm=tuple(step_sizes_mm), repeats=repeats,
+                                      window_s=window_s, tolerance_mm=tolerance_mm,
+                                      move_timeout_s=MOTOR_MOVE_TIMEOUT_S)
+        except ValueError as exc:
+            return refuse(str(exc))
+        low, high = config.extent_mm()
+        limits = self.motor.limits
+        if low < limits.min_position_mm or high > limits.max_position_mm:
+            return refuse(f"The test would move within {low:.4f}–{high:.4f} mm, outside the motor limits.")
+        minutes = config.moves * (window_s + 0.5) / 60
+        answer = QMessageBox.question(
+            self, "Run the settle-time test?",
+            f"The TC motor ({'physical' if self._motor_source == 'physical' else 'simulated'}) will make "
+            f"{config.moves} moves within {low:.4f}–{high:.4f} mm (about {minutes:.1f} min). "
+            "The camera is not used.\n\nContinue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return None
+        motor = self.motor
+        folder = Path(self.txt_storage_dir.text().strip()).expanduser() / "settle_time_tests"
+
+        def run():
+            result = measure_settle_time(motor, config, abort_check=stop_check, progress=progress)
+            return result, save_settle_report(result, folder)
+
+        self._append_log(f"[SETTLE TEST] {config.moves} moves from {config.start_mm:.4f} mm, "
+                         f"tolerance {tolerance_mm * 1000:g} µm.")
+        if not self._start_motor_task(run, "Settle test", self._on_settle_done):
+            return None
+        task = self.active_motor_task
+        task.finished.connect(self._read_motor_position)
+        return task
+
+    def _on_settle_done(self, outcome) -> None:
+        from hhg_control.scan.settle_test import format_settle_result
+
+        result, path = outcome
+        text = f"{format_settle_result(result)}\nReport: {path}"
+        self._append_log(f"[SETTLE TEST] {text}")
+        if self._phase_dialog is not None:
+            self._phase_dialog.show_settle_result(text)
+
     def _on_benchmark_run_done(self, index: int, total: int, row: dict) -> None:
         self._append_log(
             f"[BENCHMARK] Run {index + 1}/{total} ({row['trigger']}, {row['step_um']:g} µm, "
