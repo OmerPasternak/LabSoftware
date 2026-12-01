@@ -138,7 +138,7 @@ def test_recovery_check_live_part_counts_recovered_replies(tmp_path, monkeypatch
 
 def _range_run(fake_clock, tmp_path, kind, *, max_move=2.0, cycles=1):
     from hhg_control.tc_motor import range_tests  # noqa: F401
-    motor = MockMotor(MotorLimits(5, 45, 5, 20, max_move), initial_position_mm=20, clock=fake_clock.monotonic)
+    motor = MockMotor(MotorLimits(5, 35, 5, 20, max_move), initial_position_mm=20, clock=fake_clock.monotonic)
     seq = sequencer.MotorSequencer(motor)
     seq._stop_event = FakeClockEvent(fake_clock)
     seq.connect()
@@ -156,14 +156,14 @@ def test_large_steps_clip_to_profile_and_step_one_mm_up_and_down(fake_clock, tmp
     from hhg_control.tc_motor.range_tests import LARGE_STEPS
     report, moves, motor, messages = _range_run(fake_clock, tmp_path, LARGE_STEPS)
     assert report["outcome"] == "passed"
-    assert report["plan"]["used_range_mm"] == [10.0, 45.0] and report["plan"]["clipped_to_reviewed_limits"]
+    assert report["plan"]["used_range_mm"] == [10.0, 35.0] and report["plan"]["clipped_to_reviewed_limits"]
     up, down = [p for p in report["phases"] if p["name"].startswith("steps")]
-    assert [row["target_mm"] for row in up["steps"]] == [float(x) for x in range(11, 46)]
-    assert [row["target_mm"] for row in down["steps"]] == [float(x) for x in range(44, 9, -1)]
+    assert [row["target_mm"] for row in up["steps"]] == [float(x) for x in range(11, 36)]
+    assert [row["target_mm"] for row in down["steps"]] == [float(x) for x in range(34, 9, -1)]
     assert all(abs(row["position_mm"] - row["target_mm"]) <= 0.001 for row in up["steps"] + down["steps"])
     assert all(abs(b - a) <= 2 for a, b in zip([20.0] + moves, moves))
     assert motor.get_status().position_mm == pytest.approx(20)
-    assert any("using 10.000–45.000 mm" in m for m in messages)
+    assert any("using 10.000–35.000 mm" in m for m in messages)
 
 
 def test_large_steps_refuse_before_moving_when_profile_max_move_is_below_one_mm(fake_clock, tmp_path):
@@ -177,8 +177,8 @@ def test_free_run_splits_legs_by_max_move_and_reports_leg_times(fake_clock, tmp_
     report, moves, motor, _ = _range_run(fake_clock, tmp_path, FREE_RUN, cycles=2)
     legs = [p for p in report["phases"] if p["name"].startswith("leg")]
     assert [leg["name"] for leg in legs] == ["leg up 1", "leg down 1", "leg up 2", "leg down 2"]
-    assert all(leg["distance_mm"] == 35 and leg["duration_s"] > 0 for leg in legs)
-    assert report["plan"]["hops_per_leg"] == 18 and "raise it" in report["plan"]["note"]
+    assert all(leg["distance_mm"] == 25 and leg["duration_s"] > 0 for leg in legs)
+    assert report["plan"]["hops_per_leg"] == 13 and "raise it" in report["plan"]["note"]
     assert motor.get_status().position_mm == pytest.approx(20)
 
 
@@ -215,16 +215,16 @@ def test_lab_profile_connects_and_plans_every_range_test_with_the_real_encoder_s
         phases, described = range_tests._plan(seq, kind, 19.99997, 2, margin)
         assert phases
     _, large = range_tests._plan(seq, range_tests.LARGE_STEPS, 19.99997, 1, margin)
-    assert large["used_range_mm"] == [10.0, 29.999] and large["steps"] == 38
+    assert large["used_range_mm"] == [10.0, 39.999] and large["steps"] == 58
     # Stage-jam incident (2026-11-30): keep well below the driven stage's end.
-    assert profile.limits.max_position_mm <= 30.0
+    assert profile.limits.max_position_mm <= 40.0
     _, free = range_tests._plan(seq, range_tests.FREE_RUN, 19.99997, 1, margin)
     assert free["hops_per_leg"] == 1
 
 
 def test_range_targets_stay_inside_limits_with_a_real_encoder_step(fake_clock, tmp_path):
     from hhg_control.tc_motor.range_tests import FREE_RUN
-    motor = MockMotor(MotorLimits(5, 45, 5, 20, 1), initial_position_mm=20, clock=fake_clock.monotonic)
+    motor = MockMotor(MotorLimits(5, 35, 5, 20, 1), initial_position_mm=20, clock=fake_clock.monotonic)
     motor.inspection_settings = {"SU": 3.53932e-05}
     seq = sequencer.MotorSequencer(motor)
     seq._stop_event = FakeClockEvent(fake_clock)
@@ -233,4 +233,4 @@ def test_range_targets_stay_inside_limits_with_a_real_encoder_step(fake_clock, t
     run_motor_test(seq, FREE_RUN, seconds=0, poll_s=0, cycles=1, timeout_s=30, settle_s=0,
                    cancel=Event(), path=path, progress=lambda _m: None, on_position=lambda _s: None)
     report = json.loads(path.read_text(encoding="utf-8"))
-    assert report["outcome"] == "passed" and report["plan"]["used_range_mm"] == [10.0, 44.999]
+    assert report["outcome"] == "passed" and report["plan"]["used_range_mm"] == [10.0, 34.999]

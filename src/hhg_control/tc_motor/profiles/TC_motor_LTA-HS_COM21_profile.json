@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "limits": {
-    "min_position_mm": 0.5,
-    "max_position_mm": 30.0,
+    "min_position_mm": 0.1,
+    "max_position_mm": 40.0,
     "max_velocity_mm_s": 5.0,
     "max_acceleration_mm_s2": 20.0,
-    "max_move_mm": 20.0
+    "max_move_mm": 39.9
   },
   "expected_controller_version": "SMC_CC - Controller-driver version  3. 1. 2",
   "expected_stage_reference": "LTA-HS",

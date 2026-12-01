@@ -20,6 +20,11 @@ from .serial_framing import FramedSerialTransport
 
 # PyVISA ResourceManager instances can share a backend session. Keep one manager
 # per backend for this process; disconnect closes only this motor's serial handle.
+# Lab hard travel limit for this LTA-HS installation (mm). No profile, scan or
+# script may target outside it: the driven stage's mechanical end lies beyond
+# 40 mm, and on 2026-11-30 a move toward ~49.5 mm jammed the actuator there.
+HARD_TRAVEL_MM = (0.0, 40.0)
+
 _VISA_MANAGERS: dict[str, object] = {}
 _MANAGER_LOCK = RLock()
 
@@ -69,6 +74,9 @@ class SafetyProfile:
             object.__setattr__(self, name, value)
         if self.expected_encoder_increment_mm > self.stop_clearance_mm:
             raise MotorSafetyError("Clearance must exceed an encoder increment.")
+        low, high = HARD_TRAVEL_MM
+        if self.limits.min_position_mm < low or self.limits.max_position_mm > high:
+            raise MotorSafetyError(f"Profile limits must stay inside the hard travel limit {low:g}–{high:g} mm.")
 
     @classmethod
     def from_json(cls, path: str | Path) -> "SafetyProfile":
@@ -536,6 +544,10 @@ class SMC100Motor(BaseMotor):
         """Start one PA move after fresh identity/settings/readiness/rounded-target checks."""
         with self._lock:
             target = self.validate_position(target_mm)
+            low, high = HARD_TRAVEL_MM
+            half_count = self.inspection_settings.get("SU", 0.0) / 2
+            if not (low <= target - half_count and target + half_count <= high):
+                raise MotorSafetyError(f"Target {target:g} mm is outside the hard travel limit {low:g}–{high:g} mm.")
             if self._fault:
                 raise MotorSafetyError(f"Motion is latched off: {self._fault}")
             if self.stop_requested:

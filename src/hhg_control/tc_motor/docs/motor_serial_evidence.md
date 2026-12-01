@@ -3,23 +3,27 @@
 Updated November 30, 2026. Start with the
 [development handoff](motor_development_handoff.md) for current work.
 
-## November 30 · Stage-end jam and the 30 mm profile limit
+## November 30 · Stage-end jam and the 0–40 mm hard limit
 
 A free-run test with a near-full-stroke profile (0.5–49.5 mm) drove the LTA-HS
 into the driven stage's end of range. From the log timing (long move started
 about 16:29:45 from 10 mm at 5 mm/s; fault logged 16:29:51) the RMS current
 limit (0x0008, state 0D) tripped at roughly 37–44 mm, after the actuator had
 stalled against the stage. Homing (HT4, toward 0 mm) then failed with the peak
-current limit (0x0004) until the load was relieved with the stage's knob.
-Powering the controller before connecting the actuator cable gives state 10
-(ESP stage error); connect the cable first. After freeing, homing and moves
-1–20 mm were READY within 0.03 µm.
+current limit (0x0004) until the actuator was backed off with its own manual
+knob and re-homed. Homing restores the actuator's scale from its home switch,
+so positions and the stage contact point are unchanged. Powering the
+controller before connecting the actuator cable gives state 10 (ESP stage
+error); connect the cable first. After recovery, moves 1–20 mm were READY
+within 0.03 µm.
 
-The knob changed the contact geometry, so the old contact point is not a
-limit. `profiles/TC_motor_LTA-HS_COM21_profile.json` now allows 0.5–30 mm
-(single moves up to 20 mm), at least 7 mm below the lowest estimate of the
-old contact point. Widen it only after physically confirming
-clearance, and re-check time-zero after any change to the stage.
+The lab confirmed 40 mm as safe. `HARD_TRAVEL_MM = (0, 40)` in
+`drivers/smc100.py` is a hard limit: every reviewed profile must lie inside it
+and every `PA` target (including encoder rounding) is checked against it, so
+GUI moves, scans, tests and Python scripts cannot exceed it. Commands sent
+directly to the controller (LabVIEW, terminal) bypass this software limit.
+`profiles/TC_motor_LTA-HS_COM21_profile.json` allows 0.1–40 mm (0.1 mm stop
+clearance above the controller's SL = 0).
 
 ## November 30 · Corruption is a reply-start framing slip; in-session re-ask
 

@@ -17,7 +17,7 @@ FREE_RUN = "free_run"
 FINE_SCAN = "fine_scan_timing"
 RANGE_TESTS = frozenset({LARGE_STEPS, FREE_RUN, FINE_SCAN})
 
-LARGE_RANGE_MM = (10.0, 60.0)
+LARGE_RANGE_MM = (10.0, 40.0)
 LARGE_STEP_MM = 1.0
 FINE_RANGE_MM = (24.6, 25.2)
 FINE_STEP_MM = 0.001
@@ -65,7 +65,7 @@ def _plan(seq, kind: str, anchor: float, cycles: int, margin: float) -> tuple[li
     else:
         low, high = _clip(seq, LARGE_RANGE_MM, margin)
         if high - low < LARGE_STEP_MM:
-            raise MotorSafetyError("The reviewed limits leave less than one 1 mm step inside 10–60 mm.")
+            raise MotorSafetyError("The reviewed limits leave less than one 1 mm step inside 10–40 mm.")
         described = {"requested_range_mm": list(LARGE_RANGE_MM), "used_range_mm": [low, high],
                      "clipped_to_reviewed_limits": [low, high] != list(LARGE_RANGE_MM)}
         if kind == LARGE_STEPS:
@@ -129,7 +129,7 @@ def run_range_test(seq, kind, cycles, timeout_s, settle_s, cancel, report, progr
     blocks = report["phases"] = []
     if described.get("clipped_to_reviewed_limits"):
         low, high = described["used_range_mm"]
-        progress(f"Motor test: requested 10–60 mm; using {low:.3f}–{high:.3f} mm (reviewed profile limits).")
+        progress(f"Motor test: requested 10–40 mm; using {low:.3f}–{high:.3f} mm (reviewed profile limits).")
     original_tolerance = seq.position_tolerance_mm
     try:
         for phase in phases:

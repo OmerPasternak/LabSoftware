@@ -12,15 +12,19 @@ from PyQt6.QtWidgets import (
     QSpinBox, QVBoxLayout, QWidget,
 )
 
+from hhg_control.tc_motor.drivers.smc100 import HARD_TRAVEL_MM
 from hhg_control.tc_motor.scan_test import (
     ENDURANCE, FINE_SCAN, FREE_RUN, LARGE_STEPS, MOCK_FAULTS, MOTION_TESTS, PACE_MATRIX, RECOVERY_CHECK,
     SHORT_MOVE,
 )
 
+# Physical hard travel limit, shown wherever a position is entered or displayed.
+RANGE_TEXT = f"({HARD_TRAVEL_MM[0]:g}–{HARD_TRAVEL_MM[1]:g} mm)"
+
 RANGE_WARNINGS = {
-    LARGE_STEPS: "The stage will travel across 10–60 mm (clipped to the reviewed profile limits) in 1 mm steps, "
+    LARGE_STEPS: "The stage will travel across 10–40 mm (clipped to the reviewed profile limits) in 1 mm steps, "
                  "up and back down, then return to its current location. ",
-    FREE_RUN: "The stage will travel back and forth across 10–60 mm (clipped to the reviewed profile limits) "
+    FREE_RUN: "The stage will travel back and forth across 10–40 mm (clipped to the reviewed profile limits) "
               "without stopping between steps, then return to its current location. ",
     FINE_SCAN: "The stage will travel to 24.6 mm, scan to 25.2 mm in 0.001 mm steps (about 15 minutes), "
                "then return to its current location. ",
@@ -134,7 +138,7 @@ class MotorPanel(QWidget):
         form.addRow(self.report_button)
         layout.addWidget(connection_group)
 
-        self.position_label = QLabel("Motor location: —")
+        self.position_label = QLabel(f"Motor location {RANGE_TEXT}: —")
         self.position_label.setFont(QFont("Consolas", 23, QFont.Weight.Bold))
         self.position_label.setWordWrap(True)
         layout.addWidget(self.position_label)
@@ -157,8 +161,8 @@ class MotorPanel(QWidget):
         self.test_combo.addItem("Offline fault containment", MOCK_FAULTS)
         self.test_combo.addItem("Supervised short moves", SHORT_MOVE)
         self.test_combo.addItem("Scan pace and step-size matrix", PACE_MATRIX)
-        self.test_combo.addItem("Large steps: 10–60 mm in 1 mm steps, up and down", LARGE_STEPS)
-        self.test_combo.addItem("Free run: back and forth across 10–60 mm", FREE_RUN)
+        self.test_combo.addItem("Large steps: 10–40 mm in 1 mm steps, up and down", LARGE_STEPS)
+        self.test_combo.addItem("Free run: back and forth across 10–40 mm", FREE_RUN)
         self.test_combo.addItem("Fine scan timing: 24.6–25.2 mm in 0.001 mm steps", FINE_SCAN)
         self.test_combo.currentIndexChanged.connect(self._refresh_controls)
         self.test_button = QPushButton("Run selected test…")
@@ -169,13 +173,13 @@ class MotorPanel(QWidget):
 
         self.motion_group = QGroupBox("Mechanical position — mm")
         motion_form = QFormLayout(self.motion_group)
-        self.target_spin = self._spin(6, -1e6, 1e6, 0, " mm")
+        self.target_spin = self._spin(6, HARD_TRAVEL_MM[0], HARD_TRAVEL_MM[1], 0, " mm")
         self.move_button = QPushButton("Move to target")
         self.move_button.clicked.connect(lambda: self._move("move_to", self.target_spin.value()))
         absolute_row = QHBoxLayout()
         absolute_row.addWidget(self.target_spin)
         absolute_row.addWidget(self.move_button)
-        motion_form.addRow("Absolute target", absolute_row)
+        motion_form.addRow(f"Absolute target {RANGE_TEXT}", absolute_row)
         self.step_spin = self._spin(6, .000001, 50, .1, " mm")
         self.minus_button = QPushButton("− Step")
         self.plus_button = QPushButton("+ Step")
@@ -353,7 +357,7 @@ class MotorPanel(QWidget):
             if native is not None:
                 position = native
         location = f"{position:.6f}" if position is not None else "—"
-        self.position_label.setText(f"Motor location: {location}")
+        self.position_label.setText(f"Motor location {RANGE_TEXT}: {location}")
         self.state_label.setText(f"{status.state}  |  code {status.state_code}  |  error {status.error_code}")
         self._refresh_controls()
 
@@ -375,7 +379,7 @@ class MotorPanel(QWidget):
             self.activity_label.setText(
                 "Automatic reads paused after a status error. Check the log before disconnecting."
             )
-            self.position_label.setText("Motor location: unknown")
+            self.position_label.setText(f"Motor location {RANGE_TEXT}: unknown")
             self.state_label.setText("Controller state unverified")
             if state.communication_uncertain:
                 self.banner.setText(
@@ -397,7 +401,7 @@ class MotorPanel(QWidget):
         if not state.has_session:
             self._status = None
             self._units_verified = False
-            self.position_label.setText("Motor location: —")
+            self.position_label.setText(f"Motor location {RANGE_TEXT}: —")
             self.identity_label.setText("Disconnected")
             self.state_label.setText("No session")
             if was_faulted:

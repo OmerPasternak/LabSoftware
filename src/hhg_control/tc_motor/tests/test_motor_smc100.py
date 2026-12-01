@@ -315,3 +315,18 @@ def test_motion_capable_serial_corruption_requires_external_verification_to_rele
     seq.release_after_manual_verification()
     assert io.closed and not driver.is_connected
     assert io.commands == commands_before_release  # Recovery closes the port; it sends no command.
+
+
+def test_hard_travel_limit_rejects_profiles_and_targets_outside_0_to_40_mm():
+    from hhg_control.tc_motor.drivers.smc100 import HARD_TRAVEL_MM
+    assert HARD_TRAVEL_MM == (0.0, 40.0)
+    with pytest.raises(MotorSafetyError, match="hard travel limit"):
+        SafetyProfile(MotorLimits(1, 45, 1, 2, 2), VERSION, "LTA-HS", 0.0001, 0.1, True, True, True)
+    driver, io = make_driver()
+    driver.connect()
+    driver.limits = MotorLimits(1, 45, 1, 2, 44)  # Simulate a profile that bypassed review.
+    io.responses["TP"] = "39.5"
+    io.commands.clear()
+    with pytest.raises(MotorSafetyError, match="hard travel limit"):
+        driver.move_to(41)
+    assert not any(command.startswith("1PA") for command in io.commands)

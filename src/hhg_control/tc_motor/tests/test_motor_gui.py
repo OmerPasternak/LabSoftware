@@ -97,7 +97,7 @@ def test_explicit_transport_choice_reaches_worker_and_locks_while_connected(qtbo
     assert not panel.transport_combo.isEnabled()
     panel.mode_combo.setCurrentText("Physical")
     assert selections == [] and "INSPECTION ONLY" in panel.banner.text()
-    assert panel.position_label.text() == "Motor location: —" and "not loaded" in panel.limits_label.text()
+    assert panel.position_label.text() == "Motor location (0–40 mm): —" and "not loaded" in panel.limits_label.text()
     panel.transport_combo.setCurrentIndex(1)
     assert panel.transport_combo.currentData() == "serial"
     connect_mock(qtbot, panel)
@@ -130,7 +130,7 @@ def test_report_write_failure_keeps_connection_and_window(qtbot, motor_window, t
     report = json.loads(destination[0].read_text(encoding="utf-8"))
     assert report["identity"]["simulation"] is True
     assert report["connection_request"]["mode"] == "Mock"
-    assert panel.position_label.text() == "Motor location: 0.000000"
+    assert panel.position_label.text() == "Motor location (0–40 mm): 0.000000"
 
 
 def test_report_cannot_overwrite_selected_safety_profile(qtbot, motor_window, tmp_path, monkeypatch):
@@ -418,13 +418,13 @@ def test_inspection_serial_fault_pauses_polling_and_closes_without_stop(qtbot, m
     panel.mode_combo.setCurrentText("Physical")
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
-    assert panel.position_label.text() == "Motor location: 2.000000"
+    assert panel.position_label.text() == "Motor location (0–40 mm): 2.000000"
     assert "inspection only" in panel.identity_label.text() and not panel.move_button.isEnabled()
     serial.corrupt_position = True
     assert panel.worker.submit("snapshot")
     qtbot.waitUntil(lambda: panel._connection.communication_uncertain and not panel.worker.is_busy)
     assert not panel.poll_timer.isActive()
-    assert panel.position_label.text() == "Motor location: unknown"
+    assert panel.position_label.text() == "Motor location (0–40 mm): unknown"
     assert "state unverified" in panel.state_label.text()
     assert panel.worker.submit("snapshot") is False
     first_error_count = panel.log.toPlainText().count("SMC100 query TP failed")
@@ -483,7 +483,7 @@ def test_labview_inspection_recovers_on_separate_polls_and_pauses_on_failed_retr
     peer.responses["TP"] = "2.125"
     assert panel.worker.submit("snapshot")
     qtbot.waitUntil(lambda: "Inspection recovered on a fresh session:" in panel.log.toPlainText())
-    assert peer.opens == 4 and panel.position_label.text() == "Motor location: 2.125000"
+    assert peer.opens == 4 and panel.position_label.text() == "Motor location (0–40 mm): 2.125000"
     assert peer.commands[-len(snapshot):] == snapshot
     assert frame in panel.log.toPlainText()
     qtbot.waitUntil(lambda: not panel.worker.is_busy)
@@ -499,7 +499,7 @@ def test_labview_inspection_recovers_on_separate_polls_and_pauses_on_failed_retr
     qtbot.waitUntil(lambda: panel._connection.communication_uncertain and not panel.worker.is_busy)
     assert peer.opens == 8 and not panel.poll_timer.isActive()
     assert "fresh inspection read failed" in panel.log.toPlainText()
-    assert panel.position_label.text() == "Motor location: unknown"
+    assert panel.position_label.text() == "Motor location (0–40 mm): unknown"
     assert not panel.worker.submit("snapshot")
     qtbot.mouseClick(panel.disconnect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: not panel._connection.has_session and not panel.worker.is_busy)
