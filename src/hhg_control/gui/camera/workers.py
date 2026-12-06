@@ -3,7 +3,6 @@
 from pathlib import Path
 from threading import Event
 import time
-import shutil
 import os
 import sys
 import subprocess
@@ -301,7 +300,6 @@ class ScanSequenceTask(QThread):
         run_id: str | None = None,
         expected_roi=None,
         expected_trigger=None,
-        target_dir=None,
         motor=None,
         motor_plan=None,
         motor_source: str = "unknown",
@@ -324,7 +322,6 @@ class ScanSequenceTask(QThread):
         self._abort_requested = False
         self._current_step = start_step
         self._next_step = start_step
-        self.target_dir = target_dir
         self.acquisition_started = False
         self.preview = MeasurementPreview()
 
@@ -338,15 +335,6 @@ class ScanSequenceTask(QThread):
 
     def run(self) -> None:
         try:
-            if self.target_dir is not None:
-                target = Path(self.target_dir).expanduser().resolve()
-                filesystem_path(target).mkdir(parents=True, exist_ok=True)
-                roi = self.scan_mgr.get_roi()
-                required = int((roi[2]-roi[0]) * (roi[3]-roi[1]) * 2 * self.num_frames * (self.num_steps-self.start_step) * 1.1) + 100_000_000
-                free = shutil.disk_usage(filesystem_path(target)).free
-                if required > free:
-                    raise OSError(f"Insufficient storage: need {required} bytes; {free} bytes free in {target}.")
-                self.scan_mgr.set_storage_dir(target)
             if self.expected_roi is not None:
                 if self.scan_mgr.get_roi() != self.expected_roi:
                     self.scan_mgr.set_roi(self.expected_roi)

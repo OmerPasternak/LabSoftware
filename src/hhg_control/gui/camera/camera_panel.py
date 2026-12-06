@@ -37,6 +37,7 @@ from hhg_control.camera.drivers.camera_defaults import DEFAULT_CAMERA_SERIAL
 from hhg_control.camera.drivers.mock_camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager, new_measurement_folder
 from hhg_control.project_paths import project_root
+from hhg_control.safe_io import filesystem_path
 from .workers import (
     CameraConnectTask,
     CameraDisconnectTask,
@@ -714,7 +715,7 @@ class CameraMainWindow(QMainWindow):
         # TEMPORARY: scan bring-up tests; remove with scan_phase_tests.py.
         self.btn_scan_tests = QPushButton("Tests")
         self.btn_scan_tests.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.btn_scan_tests.setToolTip("Temporary scan tests: offline check and benchmark.")
+        self.btn_scan_tests.setToolTip("Temporary scan tests: offline check, ROI speed, benchmark, motor settle and saved-data checks.")
         self.btn_scan_tests.clicked.connect(self._open_scan_phase_tests)
         motor_row.addWidget(self.btn_scan_tests, stretch=2)
         lay_exp.addLayout(motor_row, 3, 2)
@@ -1045,7 +1046,8 @@ class CameraMainWindow(QMainWindow):
             process.deleteLater()
 
     # =========================================================================
-    # TEMPORARY scan tests: offline check + benchmark (remove with scan_phase_tests.py)
+    # TEMPORARY scan tests: offline check, ROI speed, benchmark, motor settle and
+    # saved-data checks (remove with scan_phase_tests.py)
     # =========================================================================
     def _open_scan_phase_tests(self) -> None:
         from .scan_phase_tests import ScanPhaseTestsDialog
@@ -2412,7 +2414,12 @@ class CameraMainWindow(QMainWindow):
         self.canvas.draw_idle()
 
     def _request_roi_change(self, roi: tuple[int, int, int, int], *, full_sensor: bool) -> None:
-        """Serialize ROI changes with live acquisition and reject duplicate clicks."""
+        """Serialize ROI changes with live acquisition and reject duplicate clicks.
+
+        No button calls this now: Apply ROI only zooms the view and a
+        measurement applies the typed ROI itself (ScanSequenceTask). Kept with
+        its safety test as the one serialized path for a hardware ROI change.
+        """
         if self._configuration_busy() or self.active_preview_task is not None or self._hardware_state_unknown:
             return
         if self.active_trigger_task is not None:
@@ -2455,7 +2462,7 @@ class CameraMainWindow(QMainWindow):
         if self._roi_change_full_sensor:
             self._append_log(
                 "[FULL SENSOR] Switched readout to full 2560x2160. "
-                "Configured ROI preserved; Apply ROI reactivates it."
+                "Configured ROI preserved; the next measurement applies it."
             )
             self._sync_roi_patch_from_spinboxes()
         else:
@@ -2783,7 +2790,6 @@ class CameraMainWindow(QMainWindow):
             self._current_run_id = self._paused_run_id
 
         target_dir = Path(self.txt_storage_dir.text().strip()).expanduser().resolve()
-        target_dir.mkdir(parents=True, exist_ok=True)
         remaining_steps = self.spn_num_steps.value() - start_step
         raw_bytes = (
             (selected_roi[2] - selected_roi[0]) * (selected_roi[3] - selected_roi[1])
@@ -2791,9 +2797,10 @@ class CameraMainWindow(QMainWindow):
         )
         required_bytes = int(raw_bytes * 1.1) + 100_000_000
         try:
-            free_bytes = shutil.disk_usage(target_dir).free
+            filesystem_path(target_dir).mkdir(parents=True, exist_ok=True)
+            free_bytes = shutil.disk_usage(filesystem_path(target_dir)).free
         except OSError as exc:
-            message = f"Cannot check free space in {target_dir}: {exc}"
+            message = f"Cannot use or check free space in {target_dir}: {exc}"
             self._append_log(f"[SCAN BLOCKED] {message}")
             QMessageBox.warning(self, "Storage Check Failed", message)
             self._resume_live_if_scan_not_started()
@@ -2815,10 +2822,17 @@ class CameraMainWindow(QMainWindow):
 
         # Every measurement gets its own folder named after its header; a
         # continued (paused) measurement keeps writing into the same folder.
-        if start_step == 0 or self._measurement_dir is None:
-            self._measurement_dir = new_measurement_folder(
-                target_dir, self.txt_file_header.text().strip() or "HHG_Scan")
-        self.scan_manager.set_storage_dir(self._measurement_dir)
+        try:
+            if start_step == 0 or self._measurement_dir is None:
+                self._measurement_dir = new_measurement_folder(
+                    target_dir, self.txt_file_header.text().strip() or "HHG_Scan")
+            self.scan_manager.set_storage_dir(self._measurement_dir)
+        except OSError as exc:
+            message = f"Cannot create the measurement folder in {target_dir}: {exc}"
+            self._append_log(f"[SCAN BLOCKED] {message}")
+            QMessageBox.warning(self, "Storage Check Failed", message)
+            self._resume_live_if_scan_not_started()
+            return
         self._configure_writer_memory()
         if start_step == 0:
             self._append_log(f"[SCAN] Saving this measurement in {self._measurement_dir}")
@@ -3163,7 +3177,11 @@ class CameraMainWindow(QMainWindow):
         self._set_ui_scanning_state(is_scanning=False)
         if self._hardware_state_unknown:
             self._configuration_controls(False)
-        self.scan_manager.set_storage_dir(Path(self.txt_storage_dir.text().strip()).expanduser())
+        try:
+            self.scan_manager.set_storage_dir(Path(self.txt_storage_dir.text().strip()).expanduser())
+        except OSError as exc:
+            # The next measurement selects its own folder; finish the cleanup.
+            self._append_log(f"[STORAGE] Could not reset the storage folder: {exc}")
         if self._phase_dialog is not None:
             self._phase_dialog.measurement_finished()
         if self.motor is not None and not self._closing:

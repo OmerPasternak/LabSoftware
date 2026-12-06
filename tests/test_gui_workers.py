@@ -382,6 +382,65 @@ def test_measurement_rejects_run_larger_than_free_space(qtbot, tmp_path, monkeyp
     camera.close()
 
 
+def test_measurement_with_invalid_typed_roi_fails_without_writing(qtbot, tmp_path, monkeypatch):
+    """A typed ROI the camera rejects stops the scan before any frame is saved."""
+    camera = MockPcoCamera()
+    camera.connect()
+    camera.set_roi((0, 0, 64, 16))
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    window.camera = camera
+    window.scan_manager = CameraScanManager(camera, tmp_path)
+    window.txt_storage_dir.setText(str(tmp_path))
+    window.spn_frames.setValue(2)
+    window.spn_num_steps.setValue(1)
+    # x0 = 2 is not on the 4-pixel horizontal grid, so validate_roi rejects it.
+    for spin, value in ((window.spn_roi_x0, 2), (window.spn_roi_y0, 0),
+                        (window.spn_roi_x1, 66), (window.spn_roi_y1, 16)):
+        spin.setValue(value)
+    warnings = []
+    monkeypatch.setattr(camera_panel.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
+    try:
+        window._toggle_measurement_scan()
+        qtbot.waitUntil(lambda: window.active_scan_task is None, timeout=5000)
+        assert warnings and "multiples of 4" in warnings[-1]
+        assert window._scan_preflight_failed
+        assert camera.get_roi() == (0, 0, 64, 16)
+        assert not list(tmp_path.rglob("*.h5")) and not list(tmp_path.rglob("*.partial"))
+    finally:
+        window.close()
+        camera.close()
+
+
+def test_measurement_folder_failure_blocks_scan_and_keeps_window_usable(qtbot, tmp_path, monkeypatch):
+    """An unusable storage drive is reported instead of escaping the Qt slot."""
+    camera = MockPcoCamera()
+    camera.connect()
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    window.camera = camera
+    window.scan_manager = CameraScanManager(camera, tmp_path)
+    window.txt_storage_dir.setText(str(tmp_path))
+    window.spn_frames.setValue(2)
+    window.spn_num_steps.setValue(1)
+    warnings = []
+    monkeypatch.setattr(camera_panel.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("drive unavailable")
+
+    monkeypatch.setattr(camera_panel, "new_measurement_folder", unavailable)
+    try:
+        window._toggle_measurement_scan()
+        assert window.active_scan_task is None
+        assert "Cannot create the measurement folder" in warnings[0]
+        assert not list(tmp_path.rglob("*.h5"))
+        assert window.btn_take_measurement.isEnabled()
+    finally:
+        window.close()
+        camera.close()
+
+
 def test_measurement_duration_accumulates_active_time_across_pause(qtbot, monkeypatch):
     """Resume totals exclude time spent waiting for the user between segments."""
     window = CameraMainWindow()
