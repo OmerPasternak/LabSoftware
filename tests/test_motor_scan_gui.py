@@ -121,3 +121,42 @@ def test_settle_test_button_reports_a_recommendation(qtbot, tmp_path, monkeypatc
     assert list((tmp_path / "settle_time_tests").glob("settle_test_*.json"))
     assert dialog.btn_settle.text() == "Find settle time"
     assert window.active_scan_task is None
+
+
+def test_tests_dialog_has_one_tab_per_test(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    window._open_scan_phase_tests()
+    dialog = window._phase_dialog
+    assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == [
+        "1. Offline check", "2. ROI speed", "3. Benchmark", "4. Motor settle", "5. Saved data"]
+    assert dialog.chk_free.isChecked() and not dialog.chk_triggered.isChecked()
+
+
+def test_roi_speed_button_fills_its_table_and_restores_the_roi(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    before = window.camera.get_roi()
+    window._open_scan_phase_tests()
+    dialog = window._phase_dialog
+    dialog.txt_roi_rows.setText("64, 32")
+    dialog.spn_roi_frames.setValue(12)
+    dialog._run_roi_speed()
+    assert not dialog.btn_roi_speed.isEnabled()
+    qtbot.waitUntil(lambda: window.active_scan_task is None
+                    and "ROI speed test complete" in dialog.lbl_result.text(), timeout=30000)
+    assert dialog.roi_table.rowCount() == 2 and dialog.roi_table.item(0, 0).text() == "64"
+    assert window.camera.get_roi() == before
+    assert dialog.btn_roi_speed.isEnabled()
+    assert not list(tmp_path.rglob("*.h5"))
+
+
+def test_saved_data_buttons_report_on_a_folder(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    window._open_scan_phase_tests()
+    dialog = window._phase_dialog
+    dialog.txt_data_folder.setText(str(tmp_path))
+    dialog._run_pixel_diagnosis()
+    qtbot.waitUntil(lambda: dialog.analysis_task is None
+                    and "No steps with FAILED" in dialog.txt_data_result.toPlainText(), timeout=10000)
+    dialog._run_camera_settle_check()
+    qtbot.waitUntil(lambda: dialog.analysis_task is None
+                    and "no motor-scan steps" in dialog.txt_data_result.toPlainText(), timeout=10000)

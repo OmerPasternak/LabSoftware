@@ -1,43 +1,55 @@
-"""TEMPORARY scan tests in the camera window: three buttons.
+"""TEMPORARY scan tests in the camera window: one tab per test, one button each.
 
 1. **Offline check**: simulated camera + simulated motor with injected faults
-   (no hardware). Proves STOP/continue, lost motor replies, drift flags and
-   recorder faults are handled before the real instruments are used.
-2. **Benchmark**: the real camera and TC motor (press GO first). Short scans
-   from the motor's current position for every combination of step size,
-   exposure, frames per step and trigger mode (free / triggered), reporting
-   average FPS, recording FPS, efficiency and per-step overhead.
-3. **Settle time**: TC motor only. Moves of several sizes out and back from
-   the current position, reading the position right after confirmed arrival,
-   and recommends the shortest settle time whose average position error stays
-   within the tolerance (``hhg_control.scan.settle_test``).
+   (no hardware): STOP/continue, lost motor replies, drift flags, recorder faults.
+2. **ROI speed**: camera only, free-running. Frame rate for several centred ROI
+   heights (no frames saved), against the USB 3.0 Global Shutter datasheet
+   (455 fps at 2560 x 128), and which laser pulses each height could catch.
+3. **Benchmark**: camera + TC motor. Short scans for every combination of step
+   size, exposure, frames per step (and trigger mode, free-running by default):
+   average FPS, efficiency and per-step overhead. With single values and many
+   steps per scan it doubles as an endurance run.
+4. **Motor settle**: TC motor only. Recommends the lab-wide settle time from
+   the actuator's position readback (``hhg_control.scan.settle_test``).
+5. **Saved data**: read-only checks of a measurement folder: why steps failed
+   pixel verification (``hhg_control.camera.analysis.pixel_diagnosis``) and
+   whether the first frames after a move differ (``hhg_control.scan.settle_check``).
 
 Remove once scans are validated: delete this file, ``hhg_control/scan/phase_tests.py``,
-``hhg_control/scan/benchmark.py``, ``hhg_control/scan/settle_test.py``, ``BenchmarkTask`` in ``workers.py``, the
-"Tests" button and the TEMPORARY section of ``CameraMainWindow``.
+``benchmark.py``, ``settle_test.py``, ``roi_speed.py``, ``settle_check.py``, ``BenchmarkTask``
+and ``RoiSpeedTask`` in ``workers.py``, the "Tests" button and the TEMPORARY section of
+``CameraMainWindow``. Keep ``pixel_diagnosis`` (a general saved-data tool).
 """
 
 from __future__ import annotations
 
 import math
 import re
-from pathlib import Path
-
 import threading
+from pathlib import Path
 
 from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QAbstractItemView, QCheckBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QVBoxLayout,
+    QWidget,
 )
 
 from hhg_control.camera.drivers.base_camera import TriggerMode
+
+from .motor_axis import MotorCallTask
 
 TABLE_COLUMNS = (
     ("trigger", "Trigger", "{}"), ("step_um", "Step µm", "{:g}"), ("exposure_ms", "Exp ms", "{:g}"),
     ("frames_per_step", "Frames", "{}"), ("average_fps", "Avg FPS", "{:.1f}"),
     ("recording_fps", "Rec FPS", "{:.1f}"), ("efficiency_pct", "Eff %", "{:.0f}"),
     ("overhead_per_step_s", "Overhead s", "{:.3f}"), ("status", "Status", "{}"),
+)
+ROI_COLUMNS = (
+    ("rows", "Rows", "{}"), ("measured_fps", "Measured fps", "{:.0f}"), ("frame_time_ms", "Frame ms", "{:.2f}"),
+    ("datasheet_fps", "Datasheet fps", "{:.0f}"), ("every_nth_pulse_1000hz", "1 kHz: every n-th", "{}"),
+    ("triggered_fps_1000hz", "1 kHz fps", "{:.0f}"), ("every_nth_pulse_500hz", "500 Hz: every n-th", "{}"),
+    ("triggered_fps_500hz", "500 Hz fps", "{:.0f}"),
 )
 
 
@@ -47,6 +59,34 @@ def parse_numbers(text: str) -> list[float]:
     if not parts:
         raise ValueError("Enter at least one value.")
     return [float(part) for part in parts]
+
+
+def _fill_row(table: QTableWidget, columns, row: dict) -> None:
+    index = table.rowCount()
+    table.insertRow(index)
+    for column, (key, _title, fmt) in enumerate(columns):
+        value = row.get(key, "")
+        try:
+            text = "n/a" if isinstance(value, float) and not math.isfinite(value) else fmt.format(value)
+        except (TypeError, ValueError):
+            text = str(value)
+        table.setItem(index, column, QTableWidgetItem(text))
+    table.resizeColumnsToContents()
+
+
+def _table(columns) -> QTableWidget:
+    table = QTableWidget(0, len(columns))
+    table.setHorizontalHeaderLabels([title for _, title, _ in columns])
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.verticalHeader().setVisible(False)
+    return table
+
+
+def _intro(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setWordWrap(True)
+    label.setStyleSheet("color: #495057;")
+    return label
 
 
 class OfflineCheckTask(QThread):
@@ -70,35 +110,79 @@ class OfflineCheckTask(QThread):
 
 
 class _ProgressRelay(QObject):
-    """Carry progress text from the motor worker thread to the dialog (queued signal)."""
+    """Carry progress text from worker threads to the dialog (queued signal)."""
 
     message = pyqtSignal(str)
 
 
 class ScanPhaseTestsDialog(QDialog):
-    """Non-modal window: offline check, benchmark settings and a results table."""
+    """Non-modal window: one tab per test, a shared status line at the bottom."""
 
     def __init__(self, main_window) -> None:
         super().__init__(main_window)
         self.main_window = main_window
         self.offline_task: OfflineCheckTask | None = None
+        self.analysis_task: MotorCallTask | None = None
         self.setWindowTitle("Scan tests (temporary)")
-        self.resize(720, 620)
+        self.resize(760, 560)
         layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, stretch=1)
+        self._relay = _ProgressRelay()
+        self._relay.message.connect(lambda text: self.lbl_result.setText(text))
+        self._build_offline_tab()
+        self._build_roi_tab()
+        self._build_benchmark_tab()
+        self._build_settle_tab()
+        self._build_saved_data_tab()
+        self.lbl_result = QLabel("Pick a tab and press its button. STOP in the main window stops camera tests.")
+        self.lbl_result.setWordWrap(True)
+        self.lbl_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.lbl_result)
+        self._update_estimate()
 
-        offline = QGroupBox("1. Offline check — no hardware")
-        o = QHBoxLayout(offline)
-        o.addWidget(QLabel("Simulated camera and motor with injected faults:\nSTOP + continue, lost motor "
-                           "reply, stage drift, recorder fault."), stretch=1)
+    # ---- tabs -----------------------------------------------------------------
+    def _build_offline_tab(self) -> None:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.addWidget(_intro("No hardware. The simulated camera and motor run real scans with injected faults: "
+                             "STOP and continue, a lost motor reply, stage drift and a camera recorder fault. "
+                             "Every case must PASS."))
         self.btn_offline = QPushButton("Run offline check")
         self.btn_offline.clicked.connect(self._run_offline)
-        o.addWidget(self.btn_offline)
-        layout.addWidget(offline)
+        lay.addWidget(self.btn_offline)
+        lay.addStretch(1)
+        self.tabs.addTab(tab, "1. Offline check")
 
-        bench = QGroupBox("2. Benchmark — camera + TC motor (press GO in the main window first)")
-        b = QGridLayout(bench)
-        b.addWidget(QLabel("Every combination below is a short scan from the motor's current position. "
-                           "Uses the main window's ROI, header and folder."), 0, 0, 1, 4)
+    def _build_roi_tab(self) -> None:
+        tab = QWidget()
+        lay = QGridLayout(tab)
+        lay.addWidget(_intro("Camera only, free-running, no frames saved (like live view). For each height the "
+                             "ROI is centred on the sensor with the current X range; the ROI is restored "
+                             "afterwards. Datasheet: 455 fps at 2560 x 128 (USB 3.0, Global Shutter). Press GO "
+                             "first."), 0, 0, 1, 4)
+        lay.addWidget(QLabel("ROI heights (rows):"), 1, 0)
+        self.txt_roi_rows = QLineEdit("128, 112, 96, 80, 64, 56, 48")
+        lay.addWidget(self.txt_roi_rows, 1, 1)
+        lay.addWidget(QLabel("Frames per height:"), 1, 2)
+        self.spn_roi_frames = QSpinBox()
+        self.spn_roi_frames.setRange(10, 10000)
+        self.spn_roi_frames.setValue(500)
+        lay.addWidget(self.spn_roi_frames, 1, 3)
+        self.btn_roi_speed = QPushButton("Run ROI speed test")
+        self.btn_roi_speed.setStyleSheet("font-weight: bold; padding: 5px;")
+        self.btn_roi_speed.clicked.connect(self._run_roi_speed)
+        lay.addWidget(self.btn_roi_speed, 2, 3)
+        self.roi_table = _table(ROI_COLUMNS)
+        lay.addWidget(self.roi_table, 3, 0, 1, 4)
+        self.tabs.addTab(tab, "2. ROI speed")
+
+    def _build_benchmark_tab(self) -> None:
+        tab = QWidget()
+        b = QGridLayout(tab)
+        b.addWidget(_intro("Camera + TC motor (press GO first). Every combination is a short scan from the "
+                           "motor's current position, using the main window's ROI, header and folder. For an "
+                           "endurance run, enter one value per field and many steps per scan."), 0, 0, 1, 4)
         b.addWidget(QLabel("Step sizes (µm):"), 1, 0)
         self.txt_steps = QLineEdit("0, 10, 100")
         self.txt_steps.setToolTip("0 = stationary: measures the fixed overhead without motion between steps.")
@@ -111,7 +195,7 @@ class ScanPhaseTestsDialog(QDialog):
         b.addWidget(self.txt_frames, 2, 1)
         b.addWidget(QLabel("Steps per scan:"), 2, 2)
         self.spn_steps_per_run = QSpinBox()
-        self.spn_steps_per_run.setRange(2, 100)
+        self.spn_steps_per_run.setRange(2, 1000)
         self.spn_steps_per_run.setValue(3)
         b.addWidget(self.spn_steps_per_run, 2, 3)
         self.chk_free = QCheckBox("Free-running")
@@ -129,15 +213,21 @@ class ScanPhaseTestsDialog(QDialog):
         self.btn_benchmark.setStyleSheet("font-weight: bold; padding: 5px;")
         self.btn_benchmark.clicked.connect(self._run_benchmark)
         b.addWidget(self.btn_benchmark, 4, 3)
-        layout.addWidget(bench)
+        self.table = _table(TABLE_COLUMNS)
+        b.addWidget(self.table, 5, 0, 1, 4)
+        for widget in (self.txt_steps, self.txt_exposures, self.txt_frames):
+            widget.textChanged.connect(self._update_estimate)
+        self.spn_steps_per_run.valueChanged.connect(self._update_estimate)
+        self.chk_free.toggled.connect(self._update_estimate)
+        self.chk_triggered.toggled.connect(self._update_estimate)
+        self.tabs.addTab(tab, "3. Benchmark")
 
-        settle = QGroupBox("3. Settle time — TC motor only")
-        st = QGridLayout(settle)
-        intro = QLabel("Moves out and back from the current position and reads the position right after "
-                       "arrival. Recommends the shortest settle time whose average position error stays "
-                       "within the tolerance.")
-        intro.setWordWrap(True)
-        st.addWidget(intro, 0, 0, 1, 4)
+    def _build_settle_tab(self) -> None:
+        tab = QWidget()
+        st = QGridLayout(tab)
+        st.addWidget(_intro("TC motor only. Moves out and back from the current position and reads the position "
+                            "right after arrival. Recommends the shortest settle time whose average position "
+                            "error stays within the tolerance."), 0, 0, 1, 4)
         st.addWidget(QLabel("Step sizes (µm):"), 1, 0)
         self.txt_settle_steps = QLineEdit("1, 10, 100")
         st.addWidget(self.txt_settle_steps, 1, 1)
@@ -164,31 +254,39 @@ class ScanPhaseTestsDialog(QDialog):
         self.btn_settle.setStyleSheet("font-weight: bold; padding: 5px;")
         self.btn_settle.clicked.connect(self._toggle_settle_test)
         st.addWidget(self.btn_settle, 3, 3)
-        layout.addWidget(settle)
+        st.setRowStretch(4, 1)
         self._settle_stop = threading.Event()
         self._settle_running = False
-        self._relay = _ProgressRelay()
-        self._relay.message.connect(lambda text: self.lbl_result.setText(text))
-        for widget in (self.txt_steps, self.txt_exposures, self.txt_frames):
-            widget.textChanged.connect(self._update_estimate)
-        self.spn_steps_per_run.valueChanged.connect(self._update_estimate)
-        self.chk_free.toggled.connect(self._update_estimate)
-        self.chk_triggered.toggled.connect(self._update_estimate)
+        self.tabs.addTab(tab, "4. Motor settle")
 
-        self.table = QTableWidget(0, len(TABLE_COLUMNS))
-        self.table.setHorizontalHeaderLabels([title for _, title, _ in TABLE_COLUMNS])
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.verticalHeader().setVisible(False)
-        layout.addWidget(self.table, stretch=2)
-        self.lbl_result = QLabel("Results appear here; STOP in the main window stops a benchmark.")
-        self.lbl_result.setWordWrap(True)
-        self.lbl_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(self.lbl_result)
-        self._update_estimate()
+    def _build_saved_data_tab(self) -> None:
+        tab = QWidget()
+        lay = QGridLayout(tab)
+        lay.addWidget(_intro("Read-only checks of saved measurements; nothing in the folder is changed.\n"
+                             "• Check failed files: explains steps whose pixel verification FAILED.\n"
+                             "• Settle check from camera frames: do the first frames after a move differ "
+                             "from the later ones? (Use a benchmark or scan folder.)"), 0, 0, 1, 4)
+        lay.addWidget(QLabel("Folder:"), 1, 0)
+        self.txt_data_folder = QLineEdit(self.main_window.txt_storage_dir.text())
+        lay.addWidget(self.txt_data_folder, 1, 1, 1, 2)
+        browse = QPushButton("Browse")
+        browse.clicked.connect(self._browse_data_folder)
+        lay.addWidget(browse, 1, 3)
+        self.btn_check_files = QPushButton("Check failed files")
+        self.btn_check_files.clicked.connect(self._run_pixel_diagnosis)
+        lay.addWidget(self.btn_check_files, 2, 2)
+        self.btn_settle_check = QPushButton("Settle check from camera frames")
+        self.btn_settle_check.clicked.connect(self._run_camera_settle_check)
+        lay.addWidget(self.btn_settle_check, 2, 3)
+        self.txt_data_result = QTextEdit()
+        self.txt_data_result.setReadOnly(True)
+        self.txt_data_result.setStyleSheet("font-family: Consolas, monospace; font-size: 10px;")
+        lay.addWidget(self.txt_data_result, 3, 0, 1, 4)
+        self.tabs.addTab(tab, "5. Saved data")
 
     # ---- shared -------------------------------------------------------------
     def is_busy(self) -> bool:
-        return self.offline_task is not None
+        return self.offline_task is not None or self.analysis_task is not None
 
     def _modes(self) -> list[TriggerMode]:
         modes = []
@@ -224,6 +322,11 @@ class ScanPhaseTestsDialog(QDialog):
         self.lbl_estimate.setText(f"{runs} scans · {runs * per_run} steps · {total_frames:,} frames · "
                                   f"≈{gib:.1f} GiB at the current ROI")
 
+    def measurement_finished(self) -> None:
+        """Re-enable camera-test buttons after any measurement worker ends (also on errors)."""
+        self.btn_benchmark.setEnabled(True)
+        self.btn_roi_speed.setEnabled(True)
+
     # ---- 1. offline check ------------------------------------------------------
     def _run_offline(self) -> None:
         if self.offline_task is not None:
@@ -254,7 +357,28 @@ class ScanPhaseTestsDialog(QDialog):
         if getattr(self.main_window, "_closing", False):
             self.main_window.close()
 
-    # ---- 2. benchmark -------------------------------------------------------------
+    # ---- 2. ROI speed -------------------------------------------------------------
+    def _run_roi_speed(self) -> None:
+        try:
+            heights = [int(h) for h in parse_numbers(self.txt_roi_rows.text())]
+        except ValueError as exc:
+            self.lbl_result.setText(f"Check the ROI heights: {exc}")
+            return
+        if self.main_window.start_roi_speed_test(heights, self.spn_roi_frames.value()):
+            self.roi_table.setRowCount(0)
+            self.btn_roi_speed.setEnabled(False)
+            self.lbl_result.setText("ROI speed test running...")
+
+    def add_roi_row(self, row: dict) -> None:
+        _fill_row(self.roi_table, ROI_COLUMNS, row)
+
+    def roi_speed_finished(self, text: str) -> None:
+        self.btn_roi_speed.setEnabled(True)
+        self.lbl_result.setText(text)
+        self.show()
+        self.raise_()
+
+    # ---- 3. benchmark -------------------------------------------------------------
     def _run_benchmark(self) -> None:
         try:
             steps_um, exposures_ms, frames = self._settings()
@@ -271,16 +395,7 @@ class ScanPhaseTestsDialog(QDialog):
             self.lbl_result.setText("Benchmark running...")
 
     def add_benchmark_row(self, row: dict) -> None:
-        index = self.table.rowCount()
-        self.table.insertRow(index)
-        for column, (key, _title, fmt) in enumerate(TABLE_COLUMNS):
-            value = row.get(key, "")
-            try:
-                text = "n/a" if isinstance(value, float) and not math.isfinite(value) else fmt.format(value)
-            except (TypeError, ValueError):
-                text = str(value)
-            self.table.setItem(index, column, QTableWidgetItem(text))
-        self.table.resizeColumnsToContents()
+        _fill_row(self.table, TABLE_COLUMNS, row)
 
     def benchmark_finished(self, result: dict) -> None:
         from hhg_control.scan.benchmark import best_row
@@ -291,10 +406,11 @@ class ScanPhaseTestsDialog(QDialog):
                      f"{best['exposure_ms']:g} ms, {best['frames_per_step']} frames)." if best else "")
         self.lbl_result.setText(f"Benchmark {result.get('state')}.{best_text}\nTable: "
                                 f"{Path(result.get('folder', '')) / 'benchmark_results.csv'}")
+        self.txt_data_folder.setText(str(result.get("folder", self.txt_data_folder.text())))
         self.show()
         self.raise_()
 
-    # ---- 3. settle time -------------------------------------------------------
+    # ---- 4. motor settle -------------------------------------------------------
     def _toggle_settle_test(self) -> None:
         if self._settle_running:
             self._settle_stop.set()
@@ -327,6 +443,60 @@ class ScanPhaseTestsDialog(QDialog):
         self.show()
         self.raise_()
 
-    def measurement_finished(self) -> None:
-        """Re-enable the benchmark button after any measurement worker ends (also on errors)."""
-        self.btn_benchmark.setEnabled(True)
+    # ---- 5. saved data ------------------------------------------------------------
+    def _browse_data_folder(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Measurement folder", self.txt_data_folder.text())
+        if chosen:
+            self.txt_data_folder.setText(chosen)
+
+    def _start_analysis(self, label: str, call, on_done) -> None:
+        if self.analysis_task is not None:
+            return
+        folder = Path(self.txt_data_folder.text().strip()).expanduser()
+        if not folder.exists():
+            self.txt_data_result.setPlainText(f"Folder not found: {folder}")
+            return
+        self.btn_check_files.setEnabled(False)
+        self.btn_settle_check.setEnabled(False)
+        self.txt_data_result.setPlainText(f"{label} running on {folder} ...")
+        task = MotorCallTask(lambda: call(folder), label)
+        task.succeeded.connect(on_done)
+        task.failed.connect(lambda error: self.txt_data_result.setPlainText(f"{label} failed: {error}"))
+        task.finished.connect(self._on_analysis_finished)
+        self.analysis_task = task
+        task.start()
+
+    def _on_analysis_finished(self) -> None:
+        task, self.analysis_task = self.analysis_task, None
+        if task is not None:
+            task.deleteLater()
+        self.btn_check_files.setEnabled(True)
+        self.btn_settle_check.setEnabled(True)
+        if getattr(self.main_window, "_closing", False):
+            self.main_window.close()
+
+    def _run_pixel_diagnosis(self) -> None:
+        from hhg_control.camera.analysis.pixel_diagnosis import diagnose_folder
+
+        self._start_analysis("Check failed files", diagnose_folder, self._show_pixel_diagnosis)
+
+    def _show_pixel_diagnosis(self, reports: list) -> None:
+        from hhg_control.camera.analysis.pixel_diagnosis import format_reports
+
+        text = format_reports(reports)
+        self.txt_data_result.setPlainText(text)
+        self.main_window._append_log(f"[SAVED DATA] {text.splitlines()[0] if text else ''}")
+
+    def _run_camera_settle_check(self) -> None:
+        from hhg_control.scan.settle_check import camera_settle_check
+
+        self._start_analysis("Settle check from camera frames",
+                             lambda folder: camera_settle_check([folder], progress=self._relay.message.emit),
+                             self._show_camera_settle_check)
+
+    def _show_camera_settle_check(self, result: dict) -> None:
+        from hhg_control.scan.settle_check import format_settle_check
+
+        text = format_settle_check(result)
+        self.txt_data_result.setPlainText(text)
+        self.main_window._append_log(f"[SAVED DATA] {text.splitlines()[0]}")

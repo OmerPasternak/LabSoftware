@@ -12,7 +12,8 @@ src/hhg_control/
   camera/                  camera instrument implementation
     drivers/               abstract camera, physical PCO driver, mock, defaults
     sequencer/             camera acquisition, buffering, integrity and writing
-    analysis/              read-only saved-camera analysis
+    analysis/              read-only saved-camera analysis (incl. pixel_diagnosis
+                           for steps that fail pixel verification)
   tc_motor/                self-contained TC motor (LTA-HS/SMC100) feature
     drivers/               abstract motor, project mock, physical adapter
     sequencer.py           bounded moves and reusable measurement loops

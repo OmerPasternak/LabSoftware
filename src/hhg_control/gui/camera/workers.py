@@ -415,3 +415,30 @@ class BenchmarkTask(ScanSequenceTask):
             self.benchmark_done.emit(result)
         except Exception as exc:
             self.error_occurred.emit(str(exc))
+
+
+class RoiSpeedTask(ScanSequenceTask):
+    """TEMPORARY ROI speed test worker (camera only, no frames saved); reuses the scan task's STOP.
+
+    ``row_done`` reports each height's result, ``speed_done`` the summary.
+    No scan signals are emitted, so a stopped test offers no "Continue".
+    """
+
+    row_done = pyqtSignal(dict)
+    speed_done = pyqtSignal(dict)
+
+    def __init__(self, scan_mgr, heights, frames) -> None:
+        super().__init__(scan_mgr=scan_mgr, exp_name="ROI speed", param_name="ROI rows",
+                         start_val=0.0, step_size=0.0, num_steps=len(heights), num_frames=frames)
+        self.heights, self.frames = list(heights), frames
+
+    def run(self) -> None:
+        from hhg_control.scan.roi_speed import measure_roi_speed
+
+        try:
+            result = measure_roi_speed(self.scan_mgr, self.heights, frames=self.frames,
+                                       abort_check=lambda: self._abort_requested,
+                                       on_row=lambda row: self.row_done.emit(dict(row)))
+            self.speed_done.emit(result)
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))

@@ -9,7 +9,8 @@ import pytest
 
 from hhg_control.camera.drivers.mock_camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
-import scripts.diagnose_pixel_mismatch as diagnose
+import hhg_control.camera.analysis.pixel_diagnosis as diagnose
+import scripts.diagnose_pixel_mismatch as cli
 
 
 @pytest.fixture(scope="module")
@@ -108,7 +109,7 @@ def test_folder_search_finds_failed_steps_and_writes_a_report(step_file, tmp_pat
     ok = _copy(step_file, tmp_path / "scan", "ok")
     ok.with_suffix(".verification.json").write_text(json.dumps({"status": "VERIFIED"}), encoding="utf-8")
     assert diagnose.find_steps(tmp_path) == [path]
-    assert diagnose.main([str(tmp_path), "--report", str(tmp_path / "out" / "diagnosis.json")]) == 0
+    assert cli.main([str(tmp_path), "--report", str(tmp_path / "out" / "diagnosis.json")]) == 0
     saved = json.loads((tmp_path / "out" / "diagnosis.json").read_text(encoding="utf-8"))
     assert saved[0]["verdict"] == "DUPLICATE_FRAMES"
     assert "DUPLICATE_FRAMES" in capsys.readouterr().out

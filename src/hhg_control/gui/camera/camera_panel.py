@@ -1066,6 +1066,67 @@ class CameraMainWindow(QMainWindow):
         self._scan_preview_timer.start(100)
         task.start()
 
+    def start_roi_speed_test(self, heights, frames) -> bool:
+        """Free-running frame rate per ROI height (camera only, no frames saved); refuses if busy."""
+        from .workers import RoiSpeedTask
+
+        def refuse(message: str) -> bool:
+            self._append_log(f"[ROI SPEED BLOCKED] {message}")
+            QMessageBox.information(self, "ROI speed test", message)
+            return False
+
+        if self._scan_running() or self._paused_step is not None:
+            return refuse("Finish or cut the current measurement first.")
+        if not self.camera.is_connected:
+            return refuse("Press GO first to connect the camera.")
+        if (self._configuration_busy() or self.active_preview_task is not None or self._hardware_state_unknown
+                or self._roi_change_pending):
+            return refuse("Wait for the current camera command to finish.")
+        if not heights or any(h < 1 for h in heights):
+            return refuse("Enter positive ROI heights in rows.")
+
+        def launch() -> None:
+            if self._closing:
+                return
+            self._scan_completed_successfully = False
+            self._set_ui_scanning_state(is_scanning=True)
+            self._append_log(f"[ROI SPEED] Heights {', '.join(str(h) for h in heights)} rows, "
+                             f"{frames} frames each, free-running; no frames are saved.")
+            task = RoiSpeedTask(self.scan_manager, heights, frames)
+            task.error_occurred.connect(self._on_scan_error)
+            task.row_done.connect(self._on_roi_speed_row)
+            task.speed_done.connect(self._on_roi_speed_done)
+            task.finished.connect(self._on_scan_task_finished)
+            self.active_scan_task = task
+            self._scan_segment_started_at = perf_counter()
+            self._scan_final_frame = None
+            task.start()
+
+        if self._is_live_active:
+            self._resume_live_after_scan = True
+            self._stop_live(after_stop=launch)
+        else:
+            launch()
+        return True
+
+    def _on_roi_speed_row(self, row: dict) -> None:
+        self._append_log(f"[ROI SPEED] {row['rows']} rows: {row['measured_fps']:.0f} fps "
+                         f"({row['frame_time_ms']:.2f} ms; datasheet {row['datasheet_fps']:.0f} fps)")
+        if self._phase_dialog is not None:
+            self._phase_dialog.add_roi_row(row)
+
+    def _on_roi_speed_done(self, result: dict) -> None:
+        from hhg_control.scan.roi_speed import format_roi_speed
+
+        self._finish_scan_segment()
+        self._scan_active_elapsed_s = 0.0
+        self._scan_completed_successfully = result.get("state") == "complete"
+        text = format_roi_speed(result)
+        self._append_log(f"[ROI SPEED] {text}")
+        self.lbl_system_status.setText(f"Status: ROI speed test {result.get('state')}")
+        if self._phase_dialog is not None:
+            self._phase_dialog.roi_speed_finished(text)
+
     def start_settle_test(self, step_sizes_mm, tolerance_mm, repeats, window_s, *, stop_check, progress):
         """Run the settle-time search as a motor task; return the task, or None if refused.
 
