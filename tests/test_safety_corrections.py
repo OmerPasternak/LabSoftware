@@ -311,8 +311,8 @@ def test_mid_scan_low_disk_stops_and_retains_partial(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="writer failed"):
         manager.acquire_and_save_step("scan", 0, "metadata", 0, 20)
     assert manager.state == "IDLE"
-    assert not list(tmp_path.glob("*.h5"))
-    assert len(list(tmp_path.glob("*.h5.partial"))) == 1
+    assert not list(tmp_path.rglob("*.h5"))
+    assert len(list(tmp_path.rglob("*.h5.partial"))) == 1
     camera.close()
 
 

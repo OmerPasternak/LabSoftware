@@ -1,5 +1,5 @@
 HHG ANALYSIS - INACTIVE FEATURES AND RESTORATION NOTES
-Updated: 2026-11-04
+Reviewed: 2026-11-29
 
 This file is the durable checklist for asking what is missing later.
 See docs/feature_guide.md for the full active-feature inventory and methods.
@@ -24,6 +24,9 @@ IA-002  Original TC normalized / spatially averaged Fourier heatmap
         leaves its transform length, positive-half selection and frequency
         convention uncertain (the caller uses N-1 for its frequency grid).
         This is covered by IA-001; no guessed replacement is shown.
+        The original caller is archived in matlab/reference/. The helper
+        was not found in the supplied sources or checked local Git history.
+        Check the original lab MATLAB path with: which fftPerCell -all
         Devon colors ARE bundled and available without crameri; its absence
         is no longer a color-palette blocker.
 
@@ -77,3 +80,4 @@ VA-001  Real-data parity and lab acceptance
         Synthetic equation, orientation, HDF5, Fourier and GUI checks do not
         establish scientific equivalence on the lab's real measurements.
         No physical camera or motor was contacted.
+        See ../../docs/analysis_agent_handoff.md for the fixture manifest.

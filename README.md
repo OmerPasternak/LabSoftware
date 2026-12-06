@@ -53,21 +53,29 @@ troubleshooting: it leaves a console open when startup fails.
 
 ## HHG analysis
 
-Double-click `run_hhg_analysis.vbs` (or `.bat`) to open the independent analysis
-window. The camera GUI's **Fundamental Analysis** button opens the same window.
-The self-contained feature lives in [`src/HHG analysis`](src/HHG%20analysis/).
-It includes the selected original MATLAB scan analyzer, parameterized lab
-workflows, preserved source variants and independent launchers. See the
-[feature guide](src/HHG%20analysis/docs/feature_guide.md) and the durable
-[inactive-feature checklist](src/HHG%20analysis/INACTIVE_FEATURES.txt).
+Double-click `run_hhg_analysis.vbs` (or `.bat`) to open ShowScanGUI. The camera
+GUI's **Fundamental Analysis** button opens the same analyzer. The
+self-contained feature lives in [`src/HHG analysis`](src/HHG%20analysis/).
+
+- Choose a workflow for saved scans, covariance, harmonic windows or intensity
+  g² in the [offline analysis overview](docs/analysis.md).
+- See the current baseline, open scientific questions and parallel work
+  assignments in the [analysis agent handoff](docs/analysis_agent_handoff.md).
+- The [feature guide](src/HHG%20analysis/docs/feature_guide.md) and the durable
+  [inactive-feature checklist](src/HHG%20analysis/INACTIVE_FEATURES.txt) list
+  every active and inactive analysis feature.
 
 ## TC motor
 
-Launch `src/hhg_control/tc_motor/run_TC_motor.bat` or `python -m hhg_control.tc_motor.gui` for the independent
-Newport LTA-HS/SMC100 interface. It starts disconnected in mock mode. Physical
-inspection and reviewed motion profiles, STOP/close behavior, calibration, and
-measurement-loop examples are described in [the motor guide](src/hhg_control/tc_motor/docs/motor_smc100.md).
-No physical motor validation has been performed; the camera interface is separate.
+Launch [run_TC_motor.vbs](src/hhg_control/tc_motor/run_TC_motor.vbs) for the
+independent Newport LTA-HS/SMC100 interface. It starts disconnected in Mock mode.
+
+- [Operator guide](src/hhg_control/tc_motor/docs/motor_smc100.md) covers lab setup,
+  serial checks, STOP and physical acceptance.
+- [Development handoff](src/hhg_control/tc_motor/docs/motor_development_handoff.md)
+  defines the parallel workstreams for the open COM21 fault.
+- [Serial evidence](src/hhg_control/tc_motor/docs/motor_serial_evidence.md) records
+  the reproduced corruption, exact reply bytes and diagnostic history.
 
 ## Validation
 
@@ -102,8 +110,14 @@ duration includes synthetic image generation and cannot establish the physical
 camera's maximum frame rate.
 If live view was running when a measurement starts, the GUI pauses its camera
 reader for the scan and restarts live view after a successful measurement. The
-last saved frame is displayed after each scan step. STOP, scan errors, and window
-close do not restart live acquisition; GO can start it manually afterward.
+measurement display samples already acquired frames through a single pending
+preview slot. It starts at up to 10 refreshes/s and slows when painting costs
+more than roughly 10% of GUI time; acquisition never waits for the display.
+Only display offers can be skipped. Pixel copies, scaling and painting operate
+on separate display arrays. The final saved frame is displayed after the run.
+STOP, scan errors, and window close do not restart live acquisition; GO can
+start it manually afterward. Physical save-rate impact still needs validation
+on the acquisition PC because display and saving share CPU/memory resources.
 
 The current camera-file layout and MATLAB reading notes are documented in
 [docs/hdf5_camera_schema.md](docs/hdf5_camera_schema.md). The implementation uses
@@ -111,30 +125,20 @@ bounded frame batches, per-frame HDF5 chunks, and a separate file per
 scan step; changing to a different HDF5 hierarchy would require a reader
 migration and a new schema version.
 
-For camera intensity correlations, open `scripts/analyze_camera_axis_g2.m` in
-MATLAB and Run it. With no `inputFolder` set, it analyzes completed `.h5`
-files directly in this repository's `data` folder. Set `inputFolder` before
-running to analyze a different folder. If a stale `inputFolder` points to a
-folder that no longer exists, the script warns and uses the repository's
-`data` folder. The script checks that the step index,
-setpoint, ROI, exposure, and frame dimensions agree. It reads frames in
-bounded batches and uses matrix multiplication for the x-x calculation.
-It computes `g2Pixel(x,y)` at each pixel, sums over `y` in each frame, then
-computes `pearsonMatrix(x1,x2)` across those summed x traces. `g2X` is the
-separate intensity g²(0) of each x trace. Set `yRange` to `[first last]` to
-limit the summed y band. `binWidth` defaults to 1 for a pixel-by-pixel x-x
-matrix; increase it to reduce matrix size. Results and the analyzed file
-list remain in the MATLAB workspace. These are zero-lag **ADU intensity**
-statistics across frames, not time-delay correlations or photon-count
-coincidences.
-
 New scans use uncompressed HDF5 and a bounded writer queue so saving can overlap
 continuous camera acquisition. A simulated camera waits if storage is slower;
 a physical camera stops with a `.partial` file if the queue fills or frame
-integrity fails. Gzip remains available for slower scans. Before a GUI scan,
-click **Apply ROI** if the ROI controls have changed. The GUI blocks a scan if
-the controls differ from the camera's active ROI or if estimated storage for
-the remaining steps exceeds free space.
+integrity fails. Gzip remains available for slower scans. The X/Y fields are
+absolute sensor coordinates (zero-based, upper endpoint excluded). Measurement
+start automatically applies and verifies those bounds; no Apply ROI click is
+needed after editing. Invalid hardware bounds, failed readback, or insufficient
+storage still prevent acquisition.
+**Apply ROI** only zooms the display to the entered bounds. **Full Sensor** only
+shows the full sensor coordinates and preserves the X/Y acquisition fields.
+Both view buttons work during measurement without changing its frozen ROI.
+Live view uses full sensor readout, so zooming out after a measurement can show
+the surroundings again. A measurement only contains its configured sensor ROI;
+zooming out during that measurement does not acquire pixels outside it.
 The Global Shutter setting is the camera's true global exposure mode, with a
 100 ms maximum exposure; the GUI reads the current sensor mode on connection.
 

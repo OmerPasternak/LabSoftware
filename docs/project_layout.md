@@ -12,14 +12,20 @@ src/hhg_control/
   camera/                  camera instrument implementation
     drivers/               abstract camera, physical PCO driver, mock, defaults
     sequencer/             camera acquisition, buffering, integrity and writing
-    analysis/              read-only saved-camera analysis
+    analysis/              read-only saved-camera analysis (incl. pixel_diagnosis
+                           for steps that fail pixel verification)
   tc_motor/                self-contained TC motor (LTA-HS/SMC100) feature
     drivers/               abstract motor, project mock, physical adapter
     sequencer.py           bounded moves and reusable measurement loops
+    lab_settings.py        lab safety profile path/loader and MOTOR_SETTLE_S
     gui/                   separate motor window and background worker
     tests/                 offline motor and Qt regression tests
     docs/                  motor guide, profile template, and agent handoff
     run_TC_motor.bat       launcher resolving this checkout from its own path
+  scan/                    camera + TC motor stop-and-go scans, per-step
+                           metadata, the saved-file timing report and the
+                           scan benchmark (benchmark.py and phase_tests.py
+                           are temporary bring-up code)
   safe_io.py               shared filesystem/resource checks
   project_paths.py         checkout-resource discovery, independent of cwd
 ```
@@ -33,6 +39,8 @@ Qt launcher, MATLAB implementation, source archive, launchers, feature guide and
 remain aliases. The camera button imports the new module; camera acquisition,
 drivers and sequencing remain in their established packages. The installed
 `hhg-analysis` entry point and `run_hhg_analysis.vbs/.bat` open it independently.
+The [offline analysis overview](analysis.md) maps user-facing entry points to
+the MATLAB and Python workflows.
 
 No acquisition logic, numerical processing, hardware settings, data format or
 GUI appearance changes are part of this reorganization. The raw-data integrity

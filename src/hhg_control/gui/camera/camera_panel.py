@@ -17,7 +17,7 @@ from datetime import datetime
 import numpy as np
 
 from PyQt6 import sip
-from PyQt6.QtCore import Qt, QPointF, QEvent, QProcess, QProcessEnvironment
+from PyQt6.QtCore import Qt, QPointF, QEvent, QProcess, QProcessEnvironment, QTimer
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -35,9 +35,8 @@ import matplotlib.patches as mpatches
 from hhg_control.camera.drivers.base_camera import BaseCamera, ReadoutMode, TriggerMode
 from hhg_control.camera.drivers.camera_defaults import DEFAULT_CAMERA_SERIAL
 from hhg_control.camera.drivers.mock_camera import MockPcoCamera
-from hhg_control.camera.sequencer.scan_manager import CameraScanManager
+from hhg_control.camera.sequencer.scan_manager import CameraScanManager, new_measurement_folder
 from hhg_control.project_paths import project_root
-from .diagnostics import build_diagnostics_window
 from .workers import (
     CameraConnectTask,
     CameraDisconnectTask,
@@ -51,6 +50,13 @@ from .workers import (
     StorageDirectoryTask,
 )
 from .diagnostics import build_diagnostics_window
+from .motor_axis import (
+    MOTOR_APPROACH_MM,
+    MOTOR_DRIFT_TOLERANCE_MM,
+    MOTOR_MOVE_TIMEOUT_S,
+    MotorCallTask,
+    create_scan_motor,
+)
 
 IMAGE_AXIS_RECT = (0.12, 0.08, 0.83, 0.86)
 COLOR_AXIS_RECT = (0.95, 0.08, 0.05, 0.86)
@@ -176,6 +182,10 @@ class CameraMainWindow(QMainWindow):
         self._mode_change_succeeded = False
         self._roi_change_succeeded = False
         self._hardware_state_unknown = False
+        self._stop_disconnect_pending = False
+        self._stop_disconnect_timer = QTimer(self)
+        self._stop_disconnect_timer.setInterval(25)
+        self._stop_disconnect_timer.timeout.connect(self._finish_stop_disconnect)
         self._close_disconnect_done = False
         self.active_exposure_task = None
         self._exposure_change_pending = False
@@ -191,6 +201,14 @@ class CameraMainWindow(QMainWindow):
         self.active_mode_task: Optional[CameraModeTask] = None
         self.active_trigger_task: Optional[CameraTriggerTask] = None
         self.active_roi_task: Optional[CameraRoiTask] = None
+        # TC motor scan axis; all motor I/O runs in MotorCallTask or the scan worker.
+        self.motor = None
+        self._motor_source: Optional[str] = None
+        self._motor_position_mm: Optional[float] = None
+        self.active_motor_task: Optional[MotorCallTask] = None
+        # TEMPORARY scan bring-up tests (scan_phase_tests.py).
+        self._measurement_dir: Optional[Path] = None
+        self._phase_dialog = None
 
         # State tracking
         self._is_live_active: bool = False
@@ -243,6 +261,12 @@ class CameraMainWindow(QMainWindow):
         self._mode_switch_started_at = None
         self._analysis_processes: list[QProcess] = []
         self.delay_diagnostic = None
+        self._view_roi = None
+        self._scan_final_frame = None
+        self._scan_requested_roi = None
+        self._scan_preview_timer = QTimer(self)
+        self._scan_preview_timer.setInterval(100)
+        self._scan_preview_timer.timeout.connect(self._poll_measurement_preview)
 
         self._build_ui()
         # Block competing edits without greying out the entire settings area.
@@ -324,7 +348,7 @@ class CameraMainWindow(QMainWindow):
             "background-color: #dc3545; border: 2px solid #dc3545; color: white; "
             "font-weight: bold; font-size: 12px; padding: 4px 14px; border-radius: 4px;"
         )
-        self.btn_stop.setToolTip("Stop all operations immediately.")
+        self.btn_stop.setToolTip("Stop acquisition; disconnect the camera if its state is unknown.")
         self.btn_stop.clicked.connect(self._on_stop_clicked)
         top_bar.addWidget(self.btn_stop)
 
@@ -467,8 +491,8 @@ class CameraMainWindow(QMainWindow):
         right_pane.setSpacing(6)
         right_pane.setContentsMargins(0, 0, 0, 0)
 
-        # --- Group 1: Camera & Hardware ROI --------------------------------
-        grp_camera = QGroupBox("Camera & Hardware ROI")
+        # --- Group 1: Camera & Acquisition ROI -----------------------------
+        grp_camera = QGroupBox("Camera & Acquisition ROI")
         lay_cam = QGridLayout(grp_camera)
         lay_cam.setSpacing(4)
         lay_cam.setContentsMargins(6, 8, 12, 6)
@@ -589,6 +613,7 @@ class CameraMainWindow(QMainWindow):
         self.btn_apply_roi.setMinimumWidth(70)
         self.btn_apply_roi.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.btn_apply_roi.setStyleSheet("padding: 5px; font-weight: bold;")
+        self.btn_apply_roi.setToolTip("Zoom the display to X/Y. Measurement uses X/Y automatically.")
         self.btn_apply_roi.clicked.connect(self._apply_roi)
         roi_btn_row.addWidget(self.btn_apply_roi)
 
@@ -656,12 +681,52 @@ class CameraMainWindow(QMainWindow):
         self.spn_num_steps.valueChanged.connect(self._on_num_steps_changed)
         lay_exp.addWidget(self.spn_num_steps, 3, 1)
 
+        # Third column: scan axis (labels only, or the TC motor in mm) and the motor,
+        # which connects together with the camera from the same source selector.
+        lay_exp.addWidget(QLabel("Scan axis:"), 0, 2)
+        self.cmb_scan_axis = QComboBox()
+        self.cmb_scan_axis.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.cmb_scan_axis.addItem("Label only", userData="label")
+        self.cmb_scan_axis.addItem("TC motor (mm)", userData="tc_motor")
+        self.cmb_scan_axis.setToolTip(
+            "Label only: Start/Step are metadata; nothing moves (one recording spans all steps).\n"
+            "TC motor: the stage moves to each setpoint in mm, arrival is confirmed, it settles "
+            "for the lab-wide settle time and the position is read back before and after every "
+            "step's recording."
+        )
+        self.cmb_scan_axis.currentIndexChanged.connect(self._on_scan_axis_changed)
+        lay_exp.addWidget(self.cmb_scan_axis, 1, 2)
+        self.lbl_motor_status = QLabel("Motor: connects with the camera (GO)")
+        self.lbl_motor_status.setStyleSheet("font-size: 10px; color: #495057;")
+        self.lbl_motor_status.setWordWrap(True)
+        self.lbl_motor_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay_exp.addWidget(self.lbl_motor_status, 2, 2)
+        motor_row = QHBoxLayout()
+        motor_row.setSpacing(4)
+        self.btn_motor_connect = QPushButton("Reconnect motor")
+        self.btn_motor_connect.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.btn_motor_connect.setToolTip(
+            "The TC motor connects automatically with the camera, from the same source. Use this "
+            "only to retry after a failed motor connection. Connecting never moves it."
+        )
+        self.btn_motor_connect.clicked.connect(self._reconnect_motor)
+        motor_row.addWidget(self.btn_motor_connect, stretch=3)
+        # TEMPORARY: scan bring-up tests; remove with scan_phase_tests.py.
+        self.btn_scan_tests = QPushButton("Tests")
+        self.btn_scan_tests.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.btn_scan_tests.setToolTip("Temporary scan tests: offline check and benchmark.")
+        self.btn_scan_tests.clicked.connect(self._open_scan_phase_tests)
+        motor_row.addWidget(self.btn_scan_tests, stretch=2)
+        lay_exp.addLayout(motor_row, 3, 2)
+
         self.lbl_scan_progress = QLabel("Scan Progress: Ready (0 of 10 steps) | Delay Stage (mm): 0.0000")
         self.lbl_scan_progress.setStyleSheet(
             "font-weight: bold; font-size: 10px; color: #0d6efd; padding: 2px 0px;"
         )
         self.lbl_scan_progress.setWordWrap(True)
-        lay_exp.addWidget(self.lbl_scan_progress, 4, 0, 1, 2)
+        lay_exp.addWidget(self.lbl_scan_progress, 4, 0, 1, 3)
+        for column in range(3):
+            lay_exp.setColumnStretch(column, 1)
 
         scan_btn_row = QHBoxLayout()
         scan_btn_row.setSpacing(4)
@@ -681,7 +746,7 @@ class CameraMainWindow(QMainWindow):
         self.btn_cut_measurement.clicked.connect(self._cut_measurement)
         scan_btn_row.addWidget(self.btn_cut_measurement, stretch=1)
 
-        lay_exp.addLayout(scan_btn_row, 5, 0, 1, 2)
+        lay_exp.addLayout(scan_btn_row, 5, 0, 1, 3)
         right_pane.addWidget(grp_exp)
 
         # --- Group 3: Data Storage & Log (Compact log window) -------------
@@ -745,16 +810,184 @@ class CameraMainWindow(QMainWindow):
         root_layout.addWidget(self.control_panel)
 
         self._update_progress_display()
+        self._on_scan_axis_changed()
 
-    def _open_fundamental_analysis(self) -> None:
-        """Show the separate analysis window without coupling it to acquisition state."""
-        from hhg_control.hhg_analysis.window import main
-        main()
     def _show_diagnostics(self) -> None:
         """Show and raise the reusable diagnostics window without blocking live acquisition."""
         self.diagnostics_window.show()
         self.diagnostics_window.raise_()
         self.diagnostics_window.activateWindow()
+
+    # =========================================================================
+    # TC motor scan axis
+    # =========================================================================
+    def _motor_axis_selected(self) -> bool:
+        return self.cmb_scan_axis.currentData() == "tc_motor"
+
+    def _on_scan_axis_changed(self, *_args) -> None:
+        """Motor axis: Start/Step are stage mm and the parameter name is fixed."""
+        from hhg_control.scan.motor_scan import DEFAULT_PARAMETER_NAME
+
+        motor_axis = self._motor_axis_selected()
+        if self._paused_step is not None:
+            self._clear_paused_scan(reason="Scan axis changed")
+        if motor_axis:
+            self.txt_scan_param.setText(DEFAULT_PARAMETER_NAME)
+        self.txt_scan_param.setReadOnly(motor_axis)
+        self._refresh_motor_controls()
+
+    def _scan_running(self) -> bool:
+        return self.active_scan_task is not None and self.active_scan_task.isRunning()
+
+    def _refresh_motor_controls(self) -> None:
+        """Retry button only when the camera is connected but the motor is not."""
+        idle = self.active_motor_task is None and not self._scan_running()
+        self.btn_motor_connect.setEnabled(idle and self.motor is None and self.camera.is_connected)
+        self.cmb_scan_axis.setEnabled(idle)
+
+    def _show_motor_status(self, status=None, note: str = "") -> None:
+        if self.motor is None:
+            self.lbl_motor_status.setText(f"Motor: not connected{note}")
+            return
+        source = "sim" if self._motor_source == "simulated" else "COM21"
+        if status is not None and status.position_mm is not None:
+            self._motor_position_mm = float(status.position_mm)
+            text = f"Motor ({source}): {status.position_mm:.4f} mm, {status.state}"
+        elif self._motor_position_mm is not None:
+            text = f"Motor ({source}): {self._motor_position_mm:.4f} mm"
+        else:
+            text = f"Motor ({source}): connected"
+        self.lbl_motor_status.setText(f"{text}{note}")
+
+    def _start_motor_task(self, call, label: str, on_success) -> bool:
+        if self.active_motor_task is not None or self._scan_running():
+            self._append_log(f"[MOTOR] Busy; {label} not started.")
+            return False
+        task = MotorCallTask(call, label)
+        task.succeeded.connect(on_success)
+        task.failed.connect(lambda error, label=label: self._on_motor_task_failed(label, error))
+        task.finished.connect(self._on_motor_task_finished)
+        self.active_motor_task = task
+        self._refresh_motor_controls()
+        task.start()
+        return True
+
+    def _on_motor_task_failed(self, label: str, error: str) -> None:
+        self._append_log(f"[MOTOR ERROR] {label}: {error}")
+        if self._closing or label.startswith("Disconnect"):
+            # Never retry a release forever; closing the program releases the port.
+            self.motor, self._motor_source = None, None
+        self._show_motor_status(note=" (connection failed; see log)" if label.startswith("Connect") else "")
+
+    def _on_motor_task_finished(self) -> None:
+        task, self.active_motor_task = self.active_motor_task, None
+        if task is not None:
+            task.deleteLater()
+        self._refresh_motor_controls()
+        if self._closing:
+            self.close()
+
+    def _connect_motor(self, source: Optional[str]) -> None:
+        """Connect the motor from the camera's source (called whenever the camera connects).
+
+        Simulated: synchronous (no I/O). Physical: COM21 with the lab safety
+        profile, in a worker. A failure is logged; the camera stays usable and
+        TC motor scans are refused until 'Reconnect motor' succeeds.
+        """
+        if source not in ("simulated", "physical"):
+            return
+        if self.motor is not None:
+            if self._motor_source == source:
+                return
+            self._disconnect_motor(then_connect=source)
+            return
+        if source == "simulated":
+            try:
+                sequencer = create_scan_motor("simulated")
+                self._on_motor_connected("simulated", sequencer, sequencer.snapshot())
+            except Exception as exc:
+                self._on_motor_task_failed("Connect motor", f"{type(exc).__name__}: {exc}")
+            return
+
+        def connect():
+            sequencer = create_scan_motor("physical")
+            return sequencer, sequencer.snapshot()
+
+        self._append_log("[MOTOR] Connecting the physical TC motor on COM21 with the lab profile (no motion)...")
+        self.lbl_motor_status.setText("Motor (COM21): connecting...")
+        self._start_motor_task(connect, "Connect motor",
+                               lambda result: self._on_motor_connected("physical", *result))
+
+    def _reconnect_motor(self) -> None:
+        self._connect_motor(self._connected_source)
+
+    def _disconnect_motor(self, then_connect: Optional[str] = None) -> None:
+        """Release the motor (confirmed standstill); optionally connect another source after."""
+        if self.motor is None:
+            return
+        motor = self.motor
+        if self._motor_source == "simulated":
+            try:
+                uncertain = motor.disconnect()
+            except Exception as exc:
+                self._append_log(f"[MOTOR ERROR] Disconnect motor: {exc}")
+                uncertain = True
+            self._on_motor_disconnected(uncertain)
+            if then_connect:
+                self._connect_motor(then_connect)
+            return
+
+        def released(uncertain):
+            self._on_motor_disconnected(uncertain)
+            if then_connect and not self._closing:
+                QTimer.singleShot(0, lambda: self._connect_motor(then_connect))
+
+        self._start_motor_task(motor.disconnect, "Disconnect motor", released)
+
+    def _on_motor_connected(self, source: str, sequencer, status) -> None:
+        self.motor, self._motor_source = sequencer, source
+        limits = sequencer.limits
+        self._append_log(
+            f"[MOTOR] Connected ({source}); motion allowed within "
+            f"{limits.min_position_mm:g}–{limits.max_position_mm:g} mm; at {status.position_mm:.4f} mm."
+        )
+        self._show_motor_status(status)
+        self._refresh_motor_controls()
+
+    def _on_motor_disconnected(self, uncertain) -> None:
+        self.motor, self._motor_source, self._motor_position_mm = None, None, None
+        note = " Release could not be fully verified; check the stage." if uncertain else ""
+        self._append_log(f"[MOTOR] Disconnected.{note}")
+        self._show_motor_status()
+        self._refresh_motor_controls()
+
+    def _read_motor_position(self) -> None:
+        if self.motor is None:
+            return
+        motor = self.motor
+        if self._motor_source == "simulated":
+            try:
+                self._show_motor_status(motor.snapshot())
+            except Exception as exc:
+                self._append_log(f"[MOTOR ERROR] Read motor position: {exc}")
+            return
+        self._start_motor_task(motor.snapshot, "Read motor position", self._show_motor_status)
+
+    def _on_motor_step_recorded(self, step_idx: int, meta: dict) -> None:
+        """Log both readbacks for every recorded step and flag drift."""
+        before = meta.get("motor_position_before_acquisition_mm", float("nan"))
+        after = meta.get("motor_position_after_acquisition_mm", float("nan"))
+        drift_um = meta.get("motor_drift_during_acquisition_mm", float("nan")) * 1000
+        flag = "  ** DRIFT FLAGGED **" if meta.get("motor_drift_exceeded") else ""
+        recoveries = meta.get("motor_reply_recoveries_during_step", -1)
+        retries = f", {recoveries} serial re-asks" if recoveries and recoveries > 0 else ""
+        self._append_log(
+            f"[MOTOR] Step {step_idx + 1}: {before:.5f} -> {after:.5f} mm (drift {drift_um:+.2f} µm), "
+            f"move+settle {meta.get('motor_move_confirm_settle_s', float('nan')):.3f} s{retries}{flag}"
+        )
+        if after == after:  # not NaN
+            self._motor_position_mm = after
+            self._show_motor_status()
 
     def _launch_analysis_script(
         self, script_name: str, input_path: Path, extra_args: Optional[list[str]] = None
@@ -811,6 +1044,252 @@ class CameraMainWindow(QMainWindow):
                 self._analysis_processes.remove(process)
             process.deleteLater()
 
+    # =========================================================================
+    # TEMPORARY scan tests: offline check + benchmark (remove with scan_phase_tests.py)
+    # =========================================================================
+    def _open_scan_phase_tests(self) -> None:
+        from .scan_phase_tests import ScanPhaseTestsDialog
+
+        if self._phase_dialog is None:
+            self._phase_dialog = ScanPhaseTestsDialog(self)
+        self._phase_dialog.show()
+        self._phase_dialog.raise_()
+
+    def start_benchmark(self, step_sizes_mm, exposures_s, frames_per_step, steps_per_run, trigger_modes) -> bool:
+        """Validate, confirm and start the scan benchmark from the motor's current position."""
+        from hhg_control.scan.benchmark import BenchmarkConfig
+
+        def refuse(message: str) -> bool:
+            self._append_log(f"[BENCHMARK BLOCKED] {message}")
+            QMessageBox.information(self, "Benchmark", message)
+            return False
+
+        if self._scan_running() or self._paused_step is not None:
+            return refuse("Finish or cut the current measurement first.")
+        if not self.camera.is_connected:
+            return refuse("Press GO first: the camera and the TC motor connect together.")
+        if self.motor is None or self._motor_position_mm is None:
+            return refuse("The TC motor is not connected. Use 'Reconnect motor' and try again.")
+        if (self._configuration_busy() or self.active_preview_task is not None or self._hardware_state_unknown
+                or self._roi_change_pending or self.active_motor_task is not None):
+            return refuse("Wait for the current camera or motor command to finish.")
+        try:
+            config = BenchmarkConfig(
+                start_mm=round(self._motor_position_mm, 4), step_sizes_mm=tuple(step_sizes_mm),
+                exposures_s=tuple(exposures_s), frames_per_step=tuple(frames_per_step),
+                steps_per_run=steps_per_run, trigger_modes=tuple(trigger_modes),
+                approach_mm=MOTOR_APPROACH_MM, drift_tolerance_mm=MOTOR_DRIFT_TOLERANCE_MM,
+                move_timeout_s=MOTOR_MOVE_TIMEOUT_S,
+            )
+        except ValueError as exc:
+            return refuse(str(exc))
+        limits = self.motor.limits
+        low, high = config.extent_mm()
+        if low < limits.min_position_mm or high > limits.max_position_mm:
+            return refuse(f"The benchmark would visit {low:.4f}–{high:.4f} mm, outside the motor limits "
+                          f"{limits.min_position_mm:g}–{limits.max_position_mm:g} mm. Move the stage first.")
+        roi = self._entered_roi()
+        root = Path(self.txt_storage_dir.text().strip()).expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        need = int((roi[2] - roi[0]) * (roi[3] - roi[1]) * 2 * config.total_frames * 1.1) + 100_000_000
+        free = shutil.disk_usage(root).free
+        if need > free:
+            return refuse(f"The benchmark needs about {need / 1024**3:.1f} GiB; only {free / 1024**3:.1f} GiB "
+                          "is free. Use fewer frames, steps or values, a smaller ROI, or another drive.")
+        triggered = any(mode == TriggerMode.EXTERNAL_EXPOSURE_START for mode in config.trigger_modes)
+        answer = QMessageBox.question(
+            self, "Run the scan benchmark?",
+            f"{len(config.runs)} runs × {config.steps_per_run} steps = {config.total_steps} steps, "
+            f"{config.total_frames:,} frames, about {need / 1024**3:.1f} GiB.\n\n"
+            f"The TC motor ({'physical' if self._motor_source == 'physical' else 'simulated'}) will move "
+            f"within {low:.4f}–{high:.4f} mm, starting each run from {config.start_mm:.4f} mm."
+            + ("\n\nTriggered runs need the external trigger running." if triggered else "")
+            + "\n\nStop at any time with STOP. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self._append_log("[BENCHMARK] Cancelled before any motion.")
+            return False
+        if self._is_live_active:
+            self._resume_live_after_scan = True
+            self._stop_live(after_stop=lambda: self._launch_benchmark(config, root))
+        else:
+            self._launch_benchmark(config, root)
+        return True
+
+    def _launch_benchmark(self, config, root: Path) -> None:
+        from .workers import BenchmarkTask
+
+        if self._closing:
+            return
+        folder = new_measurement_folder(root, self.txt_file_header.text().strip() or "Benchmark")
+        self._configure_writer_memory()
+        self._scan_completed_successfully = False
+        self._set_ui_scanning_state(is_scanning=True)
+        self._append_log(f"[BENCHMARK] {len(config.runs)} runs, {config.total_frames:,} frames -> {folder}")
+        task = BenchmarkTask(self.scan_manager, self.motor, config, folder,
+                             expected_roi=self._entered_roi(), motor_source=self._motor_source or "unknown")
+        task.step_started.connect(self._on_scan_step_started)
+        task.step_completed.connect(self._on_scan_step_completed)
+        task.motor_step_recorded.connect(self._on_motor_step_recorded)
+        task.error_occurred.connect(self._on_scan_error)
+        task.run_done.connect(self._on_benchmark_run_done)
+        task.benchmark_done.connect(self._on_benchmark_done)
+        task.finished.connect(self._on_scan_task_finished)
+        self.active_scan_task = task
+        self._scan_segment_started_at = perf_counter()
+        self._scan_requested_roi = self._entered_roi()
+        self._scan_final_frame = None
+        self._scan_preview_timer.start(100)
+        task.start()
+
+    def start_roi_speed_test(self, heights, frames) -> bool:
+        """Free-running frame rate per ROI height (camera only, no frames saved); refuses if busy."""
+        from .workers import RoiSpeedTask
+
+        def refuse(message: str) -> bool:
+            self._append_log(f"[ROI SPEED BLOCKED] {message}")
+            QMessageBox.information(self, "ROI speed test", message)
+            return False
+
+        if self._scan_running() or self._paused_step is not None:
+            return refuse("Finish or cut the current measurement first.")
+        if not self.camera.is_connected:
+            return refuse("Press GO first to connect the camera.")
+        if (self._configuration_busy() or self.active_preview_task is not None or self._hardware_state_unknown
+                or self._roi_change_pending):
+            return refuse("Wait for the current camera command to finish.")
+        if not heights or any(h < 1 for h in heights):
+            return refuse("Enter positive ROI heights in rows.")
+
+        def launch() -> None:
+            if self._closing:
+                return
+            self._scan_completed_successfully = False
+            self._set_ui_scanning_state(is_scanning=True)
+            self._append_log(f"[ROI SPEED] Heights {', '.join(str(h) for h in heights)} rows, "
+                             f"{frames} frames each, free-running; no frames are saved.")
+            task = RoiSpeedTask(self.scan_manager, heights, frames)
+            task.error_occurred.connect(self._on_scan_error)
+            task.row_done.connect(self._on_roi_speed_row)
+            task.speed_done.connect(self._on_roi_speed_done)
+            task.finished.connect(self._on_scan_task_finished)
+            self.active_scan_task = task
+            self._scan_segment_started_at = perf_counter()
+            self._scan_final_frame = None
+            task.start()
+
+        if self._is_live_active:
+            self._resume_live_after_scan = True
+            self._stop_live(after_stop=launch)
+        else:
+            launch()
+        return True
+
+    def _on_roi_speed_row(self, row: dict) -> None:
+        self._append_log(f"[ROI SPEED] {row['rows']} rows: {row['measured_fps']:.0f} fps "
+                         f"({row['frame_time_ms']:.2f} ms; datasheet {row['datasheet_fps']:.0f} fps)")
+        if self._phase_dialog is not None:
+            self._phase_dialog.add_roi_row(row)
+
+    def _on_roi_speed_done(self, result: dict) -> None:
+        from hhg_control.scan.roi_speed import format_roi_speed
+
+        self._finish_scan_segment()
+        self._scan_active_elapsed_s = 0.0
+        self._scan_completed_successfully = result.get("state") == "complete"
+        text = format_roi_speed(result)
+        self._append_log(f"[ROI SPEED] {text}")
+        self.lbl_system_status.setText(f"Status: ROI speed test {result.get('state')}")
+        if self._phase_dialog is not None:
+            self._phase_dialog.roi_speed_finished(text)
+
+    def start_settle_test(self, step_sizes_mm, tolerance_mm, repeats, window_s, *, stop_check, progress):
+        """Run the settle-time search as a motor task; return the task, or None if refused.
+
+        The camera is not used. Scans and the benchmark are refused while it
+        runs (they require an idle motor).
+        """
+        from hhg_control.scan.settle_test import SettleTestConfig, measure_settle_time, save_settle_report
+
+        def refuse(message: str):
+            self._append_log(f"[SETTLE TEST BLOCKED] {message}")
+            QMessageBox.information(self, "Settle test", message)
+            return None
+
+        if self._scan_running() or self.active_motor_task is not None:
+            return refuse("Wait for the current measurement or motor command to finish.")
+        if self.motor is None or self._motor_position_mm is None:
+            return refuse("The TC motor is not connected. Press GO (or 'Reconnect motor') first.")
+        try:
+            config = SettleTestConfig(start_mm=round(self._motor_position_mm, 4),
+                                      step_sizes_mm=tuple(step_sizes_mm), repeats=repeats,
+                                      window_s=window_s, tolerance_mm=tolerance_mm,
+                                      move_timeout_s=MOTOR_MOVE_TIMEOUT_S)
+        except ValueError as exc:
+            return refuse(str(exc))
+        low, high = config.extent_mm()
+        limits = self.motor.limits
+        if low < limits.min_position_mm or high > limits.max_position_mm:
+            return refuse(f"The test would move within {low:.4f}–{high:.4f} mm, outside the motor limits.")
+        minutes = config.moves * (window_s + 0.5) / 60
+        answer = QMessageBox.question(
+            self, "Run the settle-time test?",
+            f"The TC motor ({'physical' if self._motor_source == 'physical' else 'simulated'}) will make "
+            f"{config.moves} moves within {low:.4f}–{high:.4f} mm (about {minutes:.1f} min). "
+            "The camera is not used.\n\nContinue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return None
+        motor = self.motor
+        folder = Path(self.txt_storage_dir.text().strip()).expanduser() / "settle_time_tests"
+
+        def run():
+            result = measure_settle_time(motor, config, abort_check=stop_check, progress=progress)
+            return result, save_settle_report(result, folder)
+
+        self._append_log(f"[SETTLE TEST] {config.moves} moves from {config.start_mm:.4f} mm, "
+                         f"tolerance {tolerance_mm * 1000:g} µm.")
+        if not self._start_motor_task(run, "Settle test", self._on_settle_done):
+            return None
+        task = self.active_motor_task
+        task.finished.connect(self._read_motor_position)
+        return task
+
+    def _on_settle_done(self, outcome) -> None:
+        from hhg_control.scan.settle_test import format_settle_result
+
+        result, path = outcome
+        text = f"{format_settle_result(result)}\nReport: {path}"
+        self._append_log(f"[SETTLE TEST] {text}")
+        if self._phase_dialog is not None:
+            self._phase_dialog.show_settle_result(text)
+
+    def _on_benchmark_run_done(self, index: int, total: int, row: dict) -> None:
+        self._append_log(
+            f"[BENCHMARK] Run {index + 1}/{total} ({row['trigger']}, {row['step_um']:g} µm, "
+            f"{row['exposure_ms']:g} ms, {row['frames_per_step']} f): {row['status']}; "
+            f"average {row['average_fps']:.1f} fps, efficiency {row['efficiency_pct']:.0f}%"
+        )
+        if self._phase_dialog is not None:
+            self._phase_dialog.add_benchmark_row(row)
+
+    def _on_benchmark_done(self, result: dict) -> None:
+        self._finish_scan_segment()
+        self._scan_active_elapsed_s = 0.0
+        self._scan_completed_successfully = result.get("state") == "complete"
+        note = f"; restoring camera settings failed: {result['restore_error']}" if "restore_error" in result else ""
+        self._append_log(f"[BENCHMARK] {result.get('state')}: results in {result.get('folder')}{note}")
+        self.lbl_system_status.setText(f"Status: Benchmark {result.get('state')}")
+        if self._phase_dialog is not None:
+            self._phase_dialog.benchmark_finished(result)
+
+    def _open_fundamental_analysis(self) -> None:
+        """Show the separate analysis window without coupling it to acquisition state."""
+        from hhg_control.hhg_analysis.window import main
+        main()
+
     def _set_go_button_style(self, active: bool) -> None:
         if self._go_visual_active == active:
             return
@@ -841,7 +1320,9 @@ class CameraMainWindow(QMainWindow):
                     or self.active_mode_task or self.active_trigger_task or self.active_roi_task
                     or self.active_exposure_task or self.active_connect_task or self.active_disconnect_task
                     or self._roi_change_pending or self._trigger_change_pending or self._exposure_change_pending
-                    or self._mode_change_pending)
+                    or self._mode_change_pending
+                    or (self._stop_disconnect_pending and (
+                        self._hardware_state_unknown or getattr(self.camera, "state_unknown", False))))
 
     def _configuration_controls(self, busy: bool) -> None:
         """Block competing input without flashing disabled widget styles; STOP stays usable."""
@@ -942,12 +1423,17 @@ class CameraMainWindow(QMainWindow):
             self.cmb_camera_source.setEnabled(not self._roi_change_pending)
 
     def _on_stop_clicked(self) -> None:
-        """Global Stop: halts live view or gracefully aborts in-progress scan."""
+        """Stop acquisition and disconnect an unknown camera after workers exit."""
         self._append_log("[STOP] Stop button pressed.")
         self._stop_generation += 1
         if self.delay_diagnostic.active:
             self.delay_diagnostic.stop()
             return
+        if self.active_disconnect_task is not None:
+            return
+        self._stop_disconnect_pending = True
+        self._stop_disconnect_timer.start()
+        self._after_live_stopped = None
         if self._configuration_display_preserved:
             self._configuration_display_preserved = False
             self._set_go_button_style(active=False)
@@ -956,6 +1442,9 @@ class CameraMainWindow(QMainWindow):
         self._resume_live_after_exposure = False
         self._resume_live_after_mode = False
         self._resume_live_after_trigger = False
+        self._roi_change_pending = False
+        self._exposure_change_pending = False
+        self._mode_change_pending = False
         if self._trigger_change_pending:
             self._trigger_change_pending = False
             self._after_live_stopped = None
@@ -967,7 +1456,7 @@ class CameraMainWindow(QMainWindow):
             self._resume_live_after_scan = False
             self._after_live_stopped = None
         self._after_connect = None
-        if self._is_live_active:
+        if self._is_live_active or self.active_live_task is not None:
             self._stop_live()
 
         if self.active_scan_task is not None and self.active_scan_task.isRunning():
@@ -976,6 +1465,29 @@ class CameraMainWindow(QMainWindow):
             self.btn_take_measurement.setText("Stopping...")
             self.btn_take_measurement.setEnabled(False)
             self.active_scan_task.request_abort()
+
+        self._finish_stop_disconnect()
+
+    def _finish_stop_disconnect(self) -> None:
+        """Wait without blocking Qt, preserving scan cleanup before fault disconnect."""
+        if self._closing or not self._stop_disconnect_pending:
+            self._stop_disconnect_pending = False
+            self._stop_disconnect_timer.stop()
+            return
+        # Wait for finished handlers too: they release references and may discover
+        # a failed stop. Never close an SDK handle under an active read or writer.
+        if any(task is not None for task in (
+            self.active_live_task, self.active_scan_task, self.active_preview_task,
+            self.active_connect_task, self.active_mode_task, self.active_trigger_task,
+            self.active_roi_task, self.active_exposure_task, self.active_disconnect_task,
+        )):
+            return
+        self._stop_disconnect_pending = False
+        self._stop_disconnect_timer.stop()
+        if self._hardware_state_unknown or getattr(self.camera, "state_unknown", False):
+            self._hardware_state_unknown = True
+            self._append_log("[STOP] Disconnecting camera after unknown-state error.")
+            self._begin_camera_disconnect()
 
     def _connect_camera(self, after_connect: Optional[Callable[[], None]] = None) -> None:
         """Connect the explicitly selected camera source in a worker thread."""
@@ -1018,6 +1530,8 @@ class CameraMainWindow(QMainWindow):
             self._append_log(f"[CONNECT] Connected to physical {model_name} on USB 3.0 in {connection_time:.2f} s.")
             self.lbl_system_status.setText(f"Status: Connected ({model_name} USB 3.0)")
         self.lbl_system_status.setStyleSheet("font-weight: bold; font-size: 13px; color: #198754; padding-left: 8px;")
+        # The TC motor connects together with the camera, from the same source.
+        self._connect_motor(self._connected_source)
         actual_mode = self.camera._readout_mode
         desired_mode = self.cmb_readout_mode.currentData()
         requested = self._mode_requested_before_connect
@@ -1139,6 +1653,7 @@ class CameraMainWindow(QMainWindow):
             "Pixel Intensity Metrics | Minimum: -- ADU | Maximum: -- ADU | Mean: -- ADU"
         )
         self.canvas.draw_idle()
+        self._disconnect_motor()
         self._append_log("[CAMERA] Previous source disconnected. Press GO to connect the selected source.")
         self.lbl_system_status.setText("Status: Source selected / Ready")
 
@@ -1613,8 +2128,7 @@ class CameraMainWindow(QMainWindow):
                 self._sync_roi_patch_from_spinboxes()
             self._current_displayed_roi = (x0, y0, x1, y1)
             self.axis.set_aspect("auto")
-            self.axis.set_xlim(x0, x1)
-            self.axis.set_ylim(y1, y0)
+            self._set_view_limits()
             self._image_artist.set_clim(self._clim_low, self._clim_high)
             full_draw_needed = True
         else:
@@ -1623,8 +2137,7 @@ class CameraMainWindow(QMainWindow):
                 self._current_displayed_roi = (x0, y0, x1, y1)
                 self._image_artist.set_extent([x0, x1, y1, y0])
                 self.axis.set_aspect("auto")
-                self.axis.set_xlim(x0, x1)
-                self.axis.set_ylim(y1, y0)
+                self._set_view_limits()
                 full_draw_needed = True
 
         # The SDK may omit sensor time; label the source instead of implying it.
@@ -1850,7 +2363,7 @@ class CameraMainWindow(QMainWindow):
 
         self._append_log(
             f"[ROI SELECTED] X:[{x0}, {x1}], Y:[{y0}, {y1}] ({x1-x0}x{y1-y0} px).\n"
-            f"               Click 'Apply Hardware ROI' to apply to camera sensor."
+            f"               Measurement uses these bounds automatically; Apply ROI zooms the view."
         )
 
     def _deactivate_draw_roi(self) -> None:
@@ -1867,38 +2380,36 @@ class CameraMainWindow(QMainWindow):
         self.btn_draw_roi.setChecked(False)
         self.btn_draw_roi.blockSignals(was_blocked)
 
+    def _entered_roi(self) -> tuple[int, int, int, int]:
+        """Read absolute, upper-exclusive sensor coordinates, committing typed text."""
+        controls = (self.spn_roi_x0, self.spn_roi_y0, self.spn_roi_x1, self.spn_roi_y1)
+        for control in controls:
+            control.interpretText()
+        return tuple(control.value() for control in controls)
+
+    def _set_view_limits(self) -> None:
+        """Apply independent view bounds without changing sensor or acquisition ROI."""
+        bounds = self._view_roi or self._current_displayed_roi
+        if bounds is not None:
+            x0, y0, x1, y1 = bounds
+            self.axis.set_xlim(x0, x1)
+            self.axis.set_ylim(y1, y0)
+
     def _apply_roi(self) -> None:
-        """Queue a valid sensor-pixel ROI change after live acquisition stops."""
-        # Snap to valid hardware constraints
-        x0 = (self.spn_roi_x0.value() // 4) * 4
-        x1 = ((self.spn_roi_x1.value() + 3) // 4) * 4
-        x0 = max(0, min(2496, x0))
-        x1 = max(x0 + 64, min(2560, x1))
-
-        height, step_y, min_height, symmetric_y = self._roi_vertical_limits()
-        if symmetric_y:
-            y0 = self.spn_roi_y0.value()
-            y1 = height - y0
-        else:
-            y0, y1 = self._snap_roi_span(
-                self.spn_roi_y0.value(), self.spn_roi_y1.value(), height,
-                step_y, min_height,
-            )
-
-        self._is_updating_roi = True
-        try:
-            self.spn_roi_x0.setValue(x0)
-            self.spn_roi_x1.setValue(x1)
-            self.spn_roi_y0.setValue(y0)
-            self.spn_roi_y1.setValue(y1)
-        finally:
-            self._is_updating_roi = False
-
-        self._request_roi_change((x0, y0, x1, y1), full_sensor=False)
+        """Zoom the image to the entered absolute coordinates; issue no camera commands."""
+        self._view_roi = self._entered_roi()
+        self._deactivate_draw_roi()
+        self._set_view_limits()
+        self._plot_background = None
+        self.canvas.draw_idle()
 
     def _reset_full_sensor(self) -> None:
-        """Queue full-sensor readout while preserving the configured ROI controls."""
-        self._request_roi_change((0, 0, 2560, 2160), full_sensor=True)
+        """Show full sensor coordinates while preserving acquisition X/Y values."""
+        sensor = self.camera.get_sensor_info()
+        self._view_roi = (0, 0, int(sensor["width"]), int(sensor["height"]))
+        self._set_view_limits()
+        self._plot_background = None
+        self.canvas.draw_idle()
 
     def _request_roi_change(self, roi: tuple[int, int, int, int], *, full_sensor: bool) -> None:
         """Serialize ROI changes with live acquisition and reject duplicate clicks."""
@@ -2057,6 +2568,7 @@ class CameraMainWindow(QMainWindow):
             self._scan_segment_started_at = None
             self.btn_cut_measurement.setVisible(False)
             self.btn_take_measurement.setText("Take Measurement")
+            self._measurement_dir = None
             if reason:
                 self._append_log(f"[SCAN RESET] {reason}. Next scan starts from Step 1.")
 
@@ -2235,27 +2747,7 @@ class CameraMainWindow(QMainWindow):
             self._stop_live(after_stop=self._toggle_measurement_scan)
             return
 
-        selected_roi = (
-            self.spn_roi_x0.value(), self.spn_roi_y0.value(),
-            self.spn_roi_x1.value(), self.spn_roi_y1.value(),
-        )
-        try:
-            active_roi = self._cached_roi()
-        except Exception as exc:
-            message = f"Cannot verify the camera's active ROI: {exc}"
-            self._append_log(f"[SCAN BLOCKED] {message}")
-            QMessageBox.warning(self, "ROI Readback Failed", message)
-            self._resume_live_if_scan_not_started()
-            return
-        if selected_roi != active_roi:
-            message = (
-                f"ROI controls show {selected_roi}, but the camera is using {active_roi}. "
-                "Click Apply ROI before measuring, or set the controls to the active full sensor."
-            )
-            self._append_log(f"[SCAN BLOCKED] {message}")
-            QMessageBox.warning(self, "ROI Not Applied", message)
-            self._resume_live_if_scan_not_started()
-            return
+        selected_roi = self._entered_roi()
 
         requested_trigger = (
             TriggerMode.EXTERNAL_EXPOSURE_START
@@ -2289,8 +2781,47 @@ class CameraMainWindow(QMainWindow):
             self._run_fingerprint = fingerprint
         else:
             self._current_run_id = self._paused_run_id
-        target_dir = self.txt_storage_dir.text().strip()
+
+        target_dir = Path(self.txt_storage_dir.text().strip()).expanduser().resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        remaining_steps = self.spn_num_steps.value() - start_step
+        raw_bytes = (
+            (selected_roi[2] - selected_roi[0]) * (selected_roi[3] - selected_roi[1])
+            * 2 * self.spn_frames.value() * remaining_steps
+        )
+        required_bytes = int(raw_bytes * 1.1) + 100_000_000
+        try:
+            free_bytes = shutil.disk_usage(target_dir).free
+        except OSError as exc:
+            message = f"Cannot check free space in {target_dir}: {exc}"
+            self._append_log(f"[SCAN BLOCKED] {message}")
+            QMessageBox.warning(self, "Storage Check Failed", message)
+            self._resume_live_if_scan_not_started()
+            return
+        if required_bytes > free_bytes:
+            message = (
+                f"This measurement needs about {required_bytes / 1024**3:.1f} GiB "
+                f"for {remaining_steps} remaining steps; only {free_bytes / 1024**3:.1f} GiB "
+                "is free. Reduce ROI, frames, or steps, or choose a drive with more space."
+            )
+            self._append_log(f"[SCAN BLOCKED] {message}")
+            QMessageBox.warning(self, "Insufficient Storage", message)
+            self._resume_live_if_scan_not_started()
+            return
+        motor_plan = self._prepare_motor_plan(start_step)
+        if motor_plan is False:
+            self._resume_live_if_scan_not_started()
+            return
+
+        # Every measurement gets its own folder named after its header; a
+        # continued (paused) measurement keeps writing into the same folder.
+        if start_step == 0 or self._measurement_dir is None:
+            self._measurement_dir = new_measurement_folder(
+                target_dir, self.txt_file_header.text().strip() or "HHG_Scan")
+        self.scan_manager.set_storage_dir(self._measurement_dir)
         self._configure_writer_memory()
+        if start_step == 0:
+            self._append_log(f"[SCAN] Saving this measurement in {self._measurement_dir}")
 
         self._scan_completed_successfully = False
         self._scan_preflight_failed = False
@@ -2334,8 +2865,12 @@ class CameraMainWindow(QMainWindow):
             num_frames=num_frames,
             start_step=start_step,
             run_id=self._current_run_id,
-            expected_roi=active_roi, expected_trigger=requested_trigger, target_dir=target_dir,
+            expected_roi=selected_roi, expected_trigger=requested_trigger,
+            motor=self.motor if motor_plan is not None else None,
+            motor_plan=motor_plan,
+            motor_source=self._motor_source or "unknown",
         )
+        self.active_scan_task.motor_step_recorded.connect(self._on_motor_step_recorded)
         self.active_scan_task.step_started.connect(self._on_scan_step_started)
         self.active_scan_task.step_completed.connect(self._on_scan_step_completed)
         self.active_scan_task.scan_finished.connect(self._on_scan_finished)
@@ -2343,7 +2878,64 @@ class CameraMainWindow(QMainWindow):
         self.active_scan_task.error_occurred.connect(self._on_scan_error)
         self.active_scan_task.finished.connect(self._on_scan_task_finished)
         self._scan_segment_started_at = perf_counter()
+        self._scan_requested_roi = selected_roi
+        self._scan_final_frame = None
+        self._scan_preview_timer.start(100)
         self.active_scan_task.start()
+
+    def _prepare_motor_plan(self, start_step: int):
+        """Return a MotorScanPlan, None for a label-only scan, or False if blocked.
+
+        A physical motor scan always asks for confirmation with the exact
+        range; all limit checks are repeated in the worker before any motion.
+        """
+        if not self._motor_axis_selected():
+            return None
+        from hhg_control.scan.motor_scan import MotorScanPlan
+
+        def block(title: str, message: str):
+            self._append_log(f"[SCAN BLOCKED] {message}")
+            QMessageBox.warning(self, title, message)
+            return False
+
+        if self.motor is None:
+            return block("TC Motor Not Connected",
+                         "Scan axis is 'TC motor', but no motor is connected. Connect the motor "
+                         "or choose 'Label only'.")
+        if self.active_motor_task is not None:
+            return block("TC Motor Busy", "Wait for the current motor command to finish.")
+        try:
+            plan = MotorScanPlan(
+                start_mm=self.spn_start_val.value(), step_mm=self.spn_step_size.value(),
+                num_steps=self.spn_num_steps.value(), frames_per_step=self.spn_frames.value(),
+                move_timeout_s=MOTOR_MOVE_TIMEOUT_S,
+                drift_tolerance_mm=MOTOR_DRIFT_TOLERANCE_MM, approach_mm=MOTOR_APPROACH_MM,
+            )
+        except ValueError as exc:
+            return block("Invalid Motor Scan", str(exc))
+        limits = self.motor.limits
+        first, last = plan.setpoint(start_step), plan.setpoint(plan.num_steps - 1)
+        approach = plan.approach_point(start_step)
+        for value in (first, last) + ((approach,) if approach is not None else ()):
+            if not limits.min_position_mm <= value <= limits.max_position_mm:
+                return block("Motor Scan Outside Limits",
+                             f"{value:g} mm is outside the motor limits "
+                             f"{limits.min_position_mm:g}–{limits.max_position_mm:g} mm.")
+        if self._motor_source == "physical":
+            here = f"{self._motor_position_mm:.4f} mm" if self._motor_position_mm is not None else "its position"
+            answer = QMessageBox.question(
+                self, "Move the TC motor?",
+                f"The TC motor will move from {here} to {first:.4f} mm "
+                + (f"(approached from {approach:.4f} mm) " if approach is not None else "")
+                + f"and step to {last:.4f} mm: {plan.num_steps - start_step} steps of "
+                f"{plan.step_mm * 1000:g} µm, settling {plan.settle_s:g} s at each.\n\nContinue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._append_log("[SCAN] Motor scan cancelled before any motion.")
+                return False
+        return plan
 
     def _resume_live_if_scan_not_started(self) -> None:
         """Restore an interrupted live view when scan preflight blocks acquisition."""
@@ -2376,10 +2968,12 @@ class CameraMainWindow(QMainWindow):
             self.spn_end_val.setEnabled(False)
             self.spn_step_size.setEnabled(False)
             self.spn_num_steps.setEnabled(False)
-            self.btn_apply_roi.setEnabled(False)
-            self.btn_full_sensor.setEnabled(False)
-            self.btn_draw_roi.setEnabled(False)
+            self.btn_apply_roi.setEnabled(True)
+            self.btn_full_sensor.setEnabled(True)
+            self.btn_draw_roi.setEnabled(True)
             self.cmb_camera_source.setEnabled(False)
+            for control in (self.btn_motor_connect, self.cmb_scan_axis):
+                control.setEnabled(False)
         else:
             self.btn_go.setEnabled(True)
             self.spn_exposure.setEnabled(True)
@@ -2396,6 +2990,7 @@ class CameraMainWindow(QMainWindow):
                 not self._roi_change_pending and not self._is_live_active
                 and self.active_mode_task is None and not self._source_switch_pending
             )
+            self._refresh_motor_controls()
 
     def _on_scan_step_started(
         self,
@@ -2426,7 +3021,8 @@ class CameraMainWindow(QMainWindow):
             f"[SAVED][{self._scan_source_label()}] Step {step_idx + 1}/{total_steps} -> "
             f"{h5_path.name} ({file_size_mb:.2f} MB, {param_name}={param_val:.4f})"
         )
-        self._update_display(latest_frame)
+        # File progress must not force a repaint per file during acquisition.
+        self._scan_final_frame = latest_frame
         self.lbl_scan_progress.setText(
             f"Scan Progress: Step {step_idx + 1} of {total_steps} (Saved) | {param_name}: {param_val:.4f}"
         )
@@ -2479,6 +3075,7 @@ class CameraMainWindow(QMainWindow):
 
     def _cut_measurement(self) -> None:
         stopped = self._paused_step
+        self._measurement_dir = None
         self._paused_step = None
         self._paused_run_id = None
         self._current_run_id = None
@@ -2511,9 +3108,38 @@ class CameraMainWindow(QMainWindow):
         self.lbl_system_status.setStyleSheet("font-weight: bold; font-size: 13px; color: #dc3545; padding-left: 8px;")
         QMessageBox.warning(self, "Scan Execution Error", f"Scan error occurred:\n\n{err_msg}")
 
+    def _poll_measurement_preview(self) -> None:
+        """Render opportunistically, budgeting roughly 10% GUI time for preview.
+
+        The reader never waits for this timer. Pixel copies and painting happen
+        here, on separate display arrays, with no extra SDK reads or HDF5 reads.
+        """
+        if self.active_scan_task is None or self._is_dragging_roi:
+            return
+        if perf_counter() < self._preview_edit_until:
+            return
+        started = perf_counter()
+        try:
+            pending = self.active_scan_task.preview.take()
+            if pending is None:
+                return
+            self._update_display(pending[0], meta=pending[1])
+            # Reduce refresh frequency when canvas work is expensive.
+            self._scan_preview_timer.setInterval(max(100, int((perf_counter() - started) * 10000)))
+        except Exception as exc:
+            self._scan_preview_timer.stop()
+            self._append_log(f"[DISPLAY] Measurement preview stopped: {exc}")
+
     def _on_scan_task_finished(self) -> None:
         # A cancelled reader can discover a failed stop during final cleanup.
         self._hardware_state_unknown = self._hardware_state_unknown or getattr(self.camera, "state_unknown", False)
+        self._scan_preview_timer.stop()
+        if self._scan_final_frame is not None and not self._closing:
+            try:
+                self._update_display(self._scan_final_frame, meta={"roi": self._scan_requested_roi})
+            except Exception as exc:
+                self._append_log(f"[DISPLAY] Final measurement preview failed: {exc}")
+        self._scan_final_frame = None
         if self.active_scan_task is not None:
             self.active_scan_task.deleteLater()
             self.active_scan_task = None
@@ -2537,6 +3163,11 @@ class CameraMainWindow(QMainWindow):
         self._set_ui_scanning_state(is_scanning=False)
         if self._hardware_state_unknown:
             self._configuration_controls(False)
+        self.scan_manager.set_storage_dir(Path(self.txt_storage_dir.text().strip()).expanduser())
+        if self._phase_dialog is not None:
+            self._phase_dialog.measurement_finished()
+        if self.motor is not None and not self._closing:
+            self._read_motor_position()
 
         # If user closed window while scan was aborting, finish close now
         if self._closing:
@@ -2618,6 +3249,25 @@ class CameraMainWindow(QMainWindow):
             self._closing = True
             event.ignore()
             return
+        if self.active_motor_task is not None:
+            self._closing = True
+            event.ignore()
+            return
+        if self.motor is not None:
+            if self._motor_source == "simulated":
+                self._disconnect_motor()
+            else:
+                # Release the physical motor (confirmed standstill) in a worker, then close.
+                self._closing = True
+                self._disconnect_motor()
+                event.ignore()
+                return
+        if self._phase_dialog is not None:
+            if self._phase_dialog.is_busy():
+                self._closing = True  # The dialog closes the window when Phase 1 ends.
+                event.ignore()
+                return
+            self._phase_dialog.close()
         if not self._close_disconnect_done and (self.camera.is_connected or self._hardware_state_unknown):
             self._closing = True
             self._begin_camera_disconnect()

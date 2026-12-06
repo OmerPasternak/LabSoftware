@@ -1,12 +1,13 @@
 # ShowScanGUI analysis
 
-Double-click run_hhg_analysis.vbs at the repository root or in this feature
-folder, or press Fundamental Analysis in the camera GUI. These open the SAME
-ShowScanGUI-based analyzer directly. There is no Python analysis window and
-no TCS/statistics launcher panel. MATLAB runs as a dedicated COM server with Visible=0. Analysis figures use
-standalone windows; neither the MATLAB command window nor a docked figure
-container opens on startup. The VBS helper uses the existing MATLAB COM
-registration and never attaches to or hides another MATLAB session.
+Double-click `run_hhg_analysis.vbs` at the repository root or in this feature
+folder, or press **Fundamental Analysis** in the camera GUI. Both open
+ShowScanGUI directly. MATLAB runs as a dedicated Windows COM server with
+`Visible=0`, and analysis figures use standalone windows. The VBS helper uses
+the existing MATLAB COM registration for the dedicated session.
+
+For Python saved-data tools, see the
+[offline analysis overview](../../../docs/analysis.md).
 
 Use the original Load Scan ..., Load Image ..., Load Two Color Scan ...,
 and Export data to workspace controls. Current HDF5 input is adapted internally.
@@ -43,7 +44,7 @@ INACTIVE_FEATURES.txt; making scripts active does not invent those helpers.
 | Zoom and data cursor | Original controls |
 | Figure PNG | Original PNG button; current MATLAB `exportapp` replaces unsupported legacy `print` |
 | Workspace / disk exports | Full original data/delay/filename/ROI contract in workspace; separate batched MAT export also available; original legacy workspace exporter retained |
-| Use / discard background | Original controls and legacy semantics; frozen TC reference is a separate explicitly selected reference |
+| Use / discard background | Original controls for legacy inputs. Current HDF5 correction is an explicit derived-read toggle using a captured matching reference. TC coherent-only subtraction uses its own frozen reference. |
 | Harmonic masks, yields, delay traces | Original `.msk` controls and CSV export; mask `[H,x,y,width,height]`, bottom-origin, one-based |
 | Harmonic pixel arrays / prefixes / stored masks | Original exports; fractional harmonic variable names are made valid consistently |
 | Full-image, user ROI, fixed relevant ROI, harmonic-mask per-pixel Fourier | Recreated per-pixel views from original exported data; explicit method below |
@@ -106,7 +107,7 @@ Repeated or zero eigenvalues can have different equally valid basis vectors.
 No frames are omitted to make PCA succeed.
 
 The recreated per-pixel Fourier view explicitly computes
-`abs(fft(double(data),[],3))` and displays bins `0:floor(N/2)`, at `k/(N*dt)`.
+`abs(fft(double(data),[],3))` and displays bins `0:floor(N/2)`, at `k/(N*abs(dt))`.
 It applies no window, DC removal, padding, normalization, amplitude doubling,
 resampling or integration. It shows a chosen pixel's trace and transform, plus
 the image at a chosen Fourier bin. These are documented replacements for a
@@ -124,17 +125,17 @@ reinterpret this as signed floating-point subtraction.
 
 ## Safety, stability and performance
 
-Original supplied files are unchanged in `matlab/reference/`; active copies
-and small adapters live in `matlab/active/` and `matlab/`. Only this active
-directory enters the MATLAB path. Migration placeholders and the conflicted
-copy never shadow the selected general implementation.
+The supplied originals live in `matlab/reference/` with a SHA-256 manifest.
+Startup adds `matlab/` and `matlab/active/` to the MATLAB path. The latter
+contains the selected scripts and active GUIDE analyzer.
 
 Legacy loaders deliberately retain the source analysis behavior: big-endian
 uint32 reading into uint16, first-pixel replacement in scans, a fixed crop for
 1392×1040 data, and optional `0.95*bg` subtraction with uint16 saturation. These
-are **derived legacy analysis operations**, not changes to acquisition. Their
-presence is printed at startup. HDF5 import performs none of them and never
-reads the global workspace background.
+are **derived legacy analysis operations**. Startup prints that behavior.
+The default HDF5 import reads raw values. The separate opt-in HDF5 background
+toggle uses a captured reference and the 0.95 scale. Check the recorded
+processing settings when comparing corrected exports across sample modes.
 
 Current HDF5 inputs remain on disk. The viewer reads one selected frame, and
 trace calculation is explicit so opening a large recording does not scan its
@@ -172,20 +173,8 @@ contains a complete FWHM/direct-fit variant, so that behavior is retained as
 its own preset. The old unsmoothed and newer smoothed calibration scripts
 remain distinct presets instead of being discarded as filename duplicates.
 
-## Suggested next improvements
+## Validation and development
 
-1. Validate one small scan/reference/mask set in the lab before using results
-   for interpretation. Save the expected plots and numerical results as fixtures.
-2. Decide the inactive Fourier aggregation and normalization using a real
-   phase-varying ROI; this determines which physical observable is displayed.
-3. Extend current named background/reference checks to every legacy format;
-   current HDF5 background correction is explicit, separate from raw pixels,
-   and checks geometry, exposure, camera identity and mode.
-4. Add cancellable progress reporting and disk-backed PCA scores for reduced
-   observations that exceed the current memory budget.
-5. Migrate the remaining manual `.msk` workflow to a visual mask editor with
-   explicit bottom-origin versus array-row coordinates and calibration previews.
-
-No representative lab data were available for this integration. Offline
-synthetic checks establish software behavior, not physical/scientific acceptance.
-See [the validation report](validation_report.md) for suite results and limits.
+See the [historical validation report](validation_report.md) for the synthetic
+checks and the [agent handoff](../../../docs/analysis_agent_handoff.md) for the
+current baseline, measurement fixtures and open work.

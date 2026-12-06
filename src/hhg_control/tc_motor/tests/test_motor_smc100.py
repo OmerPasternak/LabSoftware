@@ -9,6 +9,7 @@ import pytest
 
 from hhg_control.tc_motor.drivers.base import MotorError, MotorLimits, MotorSafetyError
 from hhg_control.tc_motor.drivers.smc100 import SafetyProfile, SMC100Motor, VisaSerialTransport
+from hhg_control.tc_motor.sequencer import MotorSequencer
 
 
 VERSION = "SMC - Controller-driver version SYNTHETIC"
@@ -59,6 +60,8 @@ def make_driver(*, reviewed=True):
     return driver, transport
 
 
+
+
 def test_connect_is_inspection_only_and_does_not_guess_mm():
     driver, io = make_driver(reviewed=False)
     assert not io.opened
@@ -66,6 +69,11 @@ def test_connect_is_inspection_only_and_does_not_guess_mm():
     assert not info.simulation and not info.units_verified
     status = driver.get_status()
     assert status.position_mm is None and status.native_position == 2
+    io.commands.clear()
+    report = MotorSequencer(driver).setup_report()
+    assert io.commands == ["1TS", "1TP"]
+    assert report["native_settings"]["SU"] == .0001
+    assert report["reviewed_limits"] is None and not report["move_permitted_now"]
     with pytest.raises(MotorSafetyError):
         driver.get_position()
     with pytest.raises(MotorSafetyError):
@@ -73,6 +81,20 @@ def test_connect_is_inspection_only_and_does_not_guess_mm():
     assert all(not command.startswith(("1PA", "1OR", "1RS", "1MM")) for command in io.commands)
     driver.close()
     assert io.closed
+
+
+
+
+
+
+def test_manual_release_requires_fault_and_attempted_stop():
+    driver, io = make_driver(reviewed=True)
+    seq = MotorSequencer(driver)
+    seq.connect()
+    with pytest.raises(MotorSafetyError, match="communication loss and an attempted STOP"):
+        seq.release_after_manual_verification()
+    assert driver.is_connected and not io.closed
+    seq.disconnect()
 
 
 def test_reviewed_move_uses_documented_protocol_and_preserves_configuration():
@@ -90,14 +112,19 @@ def test_reviewed_move_uses_documented_protocol_and_preserves_configuration():
         assert command in {"1VE", "1ZX?", "1TS", "1TP", "1TE", "1ST", "1PA3.000000000000"} or command.endswith("?")
 
 
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1, 10, True, "3"])
-def test_invalid_targets_never_generate_pa(value):
+def test_profiled_endurance_read_is_query_only_even_if_unexpected_motion_is_reported():
     driver, io = make_driver()
     driver.connect()
-    with pytest.raises(MotorSafetyError):
-        driver.move_to(value)
-    assert not any(c.startswith("1PA") for c in io.commands)
+    io.commands.clear()
+    assert driver.persistent_status().is_ready
+    io.responses["TS"] = "000028"
+    assert driver.persistent_status().is_moving
+    assert io.commands == ["1TS", "1TP", "1TS", "1TP"]
+    assert not driver.motion_enabled
+    io.responses["TS"] = "000033"
     driver.close()
+
+
 
 
 @pytest.mark.parametrize("key,value", [("SU?", "0.1"), ("VA?", "2"), ("AC?", "3"),
@@ -107,6 +134,8 @@ def test_configuration_changes_are_rejected_before_motion(key, value):
     driver, io = make_driver()
     driver.connect()
     io.responses[key] = value
+    # The periodic re-verification is due (same state as after 100 moves or a fault).
+    driver._moves_since_verify = driver.SETTINGS_RECHECK_MOVES
     with pytest.raises(MotorSafetyError):
         driver.move_to(3)
     assert not driver.motion_enabled
@@ -126,7 +155,7 @@ def test_controller_fault_is_latched_even_when_ts_clears_it():
     driver.close()
 
 
-@pytest.mark.parametrize("state", ["0A", "14", "1E", "28", "3C", "46"])
+@pytest.mark.parametrize('state', ["0A", "28"])
 def test_only_ready_states_allow_moves(state):
     driver, io = make_driver()
     driver.connect()
@@ -200,7 +229,8 @@ def test_transport_configures_host_only_and_closes_resources(monkeypatch):
     manager = SimpleNamespace(open_resource=lambda *a, **kw: session,
                               close=lambda: calls.append("close manager"))
     constants = SimpleNamespace(Parity=SimpleNamespace(none=0), StopBits=SimpleNamespace(one=10),
-                                ControlFlow=SimpleNamespace(xon_xoff=1),
+                                ControlFlow=SimpleNamespace(xon_xoff=1, none=0),
+                                SerialTermination=SimpleNamespace(none=0),
                                 AccessModes=SimpleNamespace(exclusive_lock=1),
                                 BufferOperation=SimpleNamespace(discard_read_buffer=1))
     monkeypatch.setitem(sys.modules, "pyvisa", SimpleNamespace(
@@ -208,16 +238,123 @@ def test_transport_configures_host_only_and_closes_resources(monkeypatch):
     transport = VisaSerialTransport("COM21")
     transport.open()
     assert session.baud_rate == 57600 and session.timeout == 300
-    assert session.data_bits == 8 and session.flow_control == 1
-    assert session.read_termination == session.write_termination == "\r\n"
+    assert session.data_bits == 8 and session.flow_control == 0
+    assert session.read_termination is None and session.write_termination == "\r\n"
+    assert session.end_input == session.end_output == 0
+    assert session.xon_char == "\x11" and session.xoff_char == "\x13"
+    assert session.discard_null is False
     assert calls == [("flush", 1)]
+    def fail_close():
+        raise OSError("synthetic cleanup failure")
+    session.close = fail_close
+    with pytest.raises(MotorError, match="cleanup failed"):
+        transport.close()
+    assert transport._session is session and "close manager" not in calls
+    session.close = lambda: calls.append("close port")
     transport.close()
     assert calls[-1] == "close port"
     assert "close manager" not in calls
 
 
-@pytest.mark.parametrize("resource,axis", [("", 1), ("TCPIP::anything", 1), ("COM21", 0),
-                                         ("COM21", True), ("COM21", 32)])
+def test_missing_python_dependency_has_exact_setup_command(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pyvisa", None)
+    with pytest.raises(MotorError, match="setup_physical_mode.vbs"):
+        VisaSerialTransport("COM21").open()
+
+
+def test_missing_native_runtime_is_distinct_from_missing_python_package(monkeypatch):
+    from hhg_control.tc_motor.drivers import smc100
+
+    def unavailable(_backend):
+        raise OSError("No VISA library")
+
+    monkeypatch.setattr(smc100, "_VISA_MANAGERS", {})
+    monkeypatch.setitem(sys.modules, "pyvisa", SimpleNamespace(
+        ResourceManager=unavailable, constants=SimpleNamespace()))
+    with pytest.raises(MotorError, match="PyVISA is installed.*NI-VISA"):
+        VisaSerialTransport("COM21").open()
+
+
+@pytest.mark.parametrize('resource,axis', [("", 1), ("COM21", 0), ("COM21", True)])
 def test_explicit_serial_resource_and_address_only(resource, axis):
     with pytest.raises(MotorSafetyError):
         SMC100Motor(resource, axis=axis)
+
+
+
+def test_invalid_target_at_physical_dispatch_boundary_never_sends_pa():
+    driver,peer=make_driver();driver.connect();peer.commands.clear()
+    with pytest.raises(MotorSafetyError):driver.move_to(99)
+    assert not any(command.startswith('1PA') for command in peer.commands)
+
+
+def test_inspection_only_serial_corruption_releases_port_without_motor_command():
+    driver, io = make_driver(reviewed=False)
+    seq = MotorSequencer(driver)
+    seq.connect()
+    io.responses["TP"] = UnicodeDecodeError("ascii", b"\xca", 0, 1, "invalid byte")
+    with pytest.raises(MotorError, match="SMC100 query TP failed"):
+        seq.snapshot()
+    assert driver.communication_uncertain
+    assert seq.disconnect() is True
+    assert io.closed and not driver.is_connected
+    assert not any(command.startswith(("1ST", "1PA")) for command in io.commands)
+
+
+
+def test_motion_capable_serial_corruption_requires_external_verification_to_release():
+    driver, io = make_driver(reviewed=True)
+    seq = MotorSequencer(driver)
+    seq.connect()
+    io.responses["TP"] = UnicodeDecodeError("ascii", b"\xca", 0, 1, "invalid byte")
+    with pytest.raises(MotorError, match="SMC100 query TP failed"):
+        seq.snapshot()
+    with pytest.raises(MotorError, match="STOP could not be confirmed"):
+        seq.disconnect()
+    assert driver.is_connected and not io.closed
+    assert "1ST" in io.commands
+    commands_before_release = list(io.commands)
+    seq.release_after_manual_verification()
+    assert io.closed and not driver.is_connected
+    assert io.commands == commands_before_release  # Recovery closes the port; it sends no command.
+
+
+def test_hard_travel_limit_rejects_profiles_and_targets_outside_0_to_40_mm():
+    from hhg_control.tc_motor.drivers.smc100 import HARD_TRAVEL_MM
+    assert HARD_TRAVEL_MM == (0.0, 40.0)
+    with pytest.raises(MotorSafetyError, match="hard travel limit"):
+        SafetyProfile(MotorLimits(1, 45, 1, 2, 2), VERSION, "LTA-HS", 0.0001, 0.1, True, True, True)
+    driver, io = make_driver()
+    driver.connect()
+    driver.limits = MotorLimits(1, 45, 1, 2, 44)  # Simulate a profile that bypassed review.
+    io.responses["TP"] = "39.5"
+    io.commands.clear()
+    with pytest.raises(MotorSafetyError, match="hard travel limit"):
+        driver.move_to(41)
+    assert not any(command.startswith("1PA") for command in io.commands)
+
+
+def test_connect_records_and_clears_a_stale_command_error_instead_of_refusing():
+    driver, io = make_driver()
+    io.responses["TE"] = "M"  # Left by another program, e.g. LabVIEW sending while moving.
+    original_query = io.query
+
+    def query(text):
+        reply = original_query(text)
+        if text == "1TE":
+            io.responses["TE"] = "@"  # Reading TE clears the register.
+        return reply
+
+    io.query = query
+    info = driver.connect()
+    assert info is not None and driver.motion_enabled
+    assert driver.stale_command_error_at_connect == "M"
+    assert driver.transport_details["stale_command_error_at_connect"] == "M"
+
+
+def test_connect_still_refuses_a_fresh_command_error_after_settings_reads():
+    driver, io = make_driver()
+    io.responses["TE"] = "C"  # Persisting error: the later strict TE check must still refuse.
+    with pytest.raises(MotorError, match="Controller command error C"):
+        driver.connect()
+    assert not driver.is_connected

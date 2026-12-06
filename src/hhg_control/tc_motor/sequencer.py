@@ -2,11 +2,13 @@
 
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import threading
 import time
 from typing import Generic, TypeVar
 
+from . import lab_settings
 from .drivers.base import BaseMotor, MotorError, MotorInfo, MotorLimits, MotorSafetyError, MotorStatus, finite
 
 T = TypeVar("T")
@@ -56,6 +58,7 @@ class MotorSequencer:
         self._stop_generation = 0
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
+        self._inspection_status: MotorStatus | None = None
 
     @staticmethod
     def _positive(value: float, name: str) -> float:
@@ -81,6 +84,16 @@ class MotorSequencer:
         return self.driver.motion_enabled
 
     @property
+    def communication_uncertain(self) -> bool:
+        """Return the driver's latched serial fault without performing I/O."""
+        return self.driver.communication_uncertain
+
+    @property
+    def query_only(self) -> bool:
+        """Whether this driver deliberately has no STOP or motion commands."""
+        return self.driver.query_only
+
+    @property
     def stop_requested(self) -> bool:
         """Return whether STOP is latched and requires explicit acknowledgement."""
         return self._stop_event.is_set()
@@ -103,12 +116,72 @@ class MotorSequencer:
     def connect(self) -> MotorInfo:
         """Connect without clearing STOP, homing, zeroing, or changing settings."""
         with self._operation():
+            if not self.is_connected:
+                self._inspection_status = None
             return self.driver.connect()
 
     def snapshot(self) -> MotorStatus:
         """Read one status on the I/O owner; do not poll concurrently with moves."""
         with self._operation():
-            return self.driver.get_status()
+            status = self.driver.get_status()
+            if self.query_only:
+                self._inspection_status = status
+            return status
+
+    def setup_report(self) -> dict:
+        """Inspect current state without motion; keep native units explicitly unverified.
+
+        Settings come from connection/preflight readbacks. Query-only sessions
+        use their cached snapshot so a report can be saved after a serial fault.
+        """
+        with self._operation():
+            info = self.driver.info
+            if info is None or not self.is_connected:
+                raise MotorError("Connect before collecting a setup report.")
+            uncertain = self.communication_uncertain
+            if self.query_only:
+                status = None if uncertain else self._inspection_status
+            else:
+                status = self.driver.get_status()
+            if status is None:
+                reference_check = "Current READY status is unconfirmed. Do not infer reference from position alone."
+            elif status.is_ready:
+                reference_check = "Controller reports READY; physical reference/zero still needs review."
+            else:
+                reference_check = "Controller does not report READY. Do not infer reference from position alone."
+            return {
+                "schema_version": 1,
+                "report_type": "tc_motor_setup_inspection",
+                "created_utc": datetime.now(timezone.utc).isoformat(),
+                "identity": asdict(info),
+                "status": asdict(status) if status is not None else None,
+                "status_source": "Last completed inspection snapshot" if self.query_only else "Fresh readback",
+                "last_successful_status": asdict(self._inspection_status) if self._inspection_status is not None else None,
+                "communication_uncertain": uncertain,
+                "native_settings": self.inspection_settings,
+                "transport": dict(getattr(self.driver, "transport_details", {})),
+                "settings_source": "Last connection/preflight readbacks; not re-queried for export.",
+                "units_note": (
+                    "Mock values are synthetic mechanical mm."
+                    if info.simulation else
+                    "Native settings/position are controller units. SU readback alone does not prove mm; "
+                    "position_mm is populated only after the reviewed profile matches."
+                ),
+                "reviewed_limits": asdict(self.limits) if self.limits is not None else None,
+                "motion_profile_enabled": self.motion_enabled,
+                "stop_latched": self.stop_requested,
+                "move_permitted_now": bool(status is not None and self.motion_enabled and status.is_ready
+                                           and not status.is_moving and not self.stop_requested),
+                "reference_check": reference_check,
+                "homing_supported": False,
+                "homing_note": "Home type/speed/timeout are not collected. Homing needs a separate reviewed procedure.",
+                "not_proven_by_report": [
+                    "Physical controller label and installed actuator/serial pairing.",
+                    "Stage-specific encoder calibration and actual mm displacement/direction.",
+                    "Mounted safe travel, per-move limit, cable clearance, and stopping distance.",
+                    "Supervised physical motion, STOP/holding, and disconnect acceptance.",
+                ],
+            }
 
     def request_stop(self) -> None:
         """Set sequencer/driver cancellation events from any thread, without I/O."""
@@ -166,20 +239,46 @@ class MotorSequencer:
         with self._operation():
             return self._stop_and_verify()
 
-    def disconnect(self) -> None:
-        """Stop/verify before closing; propagate uncertainty and retain open ownership."""
+    def disconnect(self) -> bool:
+        """Close the driver; return True if a faulted inspection release is unverified.
+
+        Motion-capable sessions still require confirmed standstill. A read-only
+        inspection session that has lost communication may release its port
+        without pretending that STOP or a fresh position was verified.
+        """
         self.request_stop()
         with self._operation():
             if not self.driver.is_connected:
-                return
+                return False
+            if self.query_only:
+                uncertain = self.driver.communication_uncertain
+                self.driver.close()
+                return uncertain
+            if self.driver.can_release_inspection_session:
+                self.driver.close()
+                return True
             try:
                 status = self.driver.get_status()
             except Exception:
+                if self.driver.can_release_inspection_session:
+                    self.driver.close()
+                    return True
                 self._stop_and_verify()
             else:
                 if status.is_moving or self.driver.motion_enabled:
                     self._stop_and_verify()
             self.driver.close()
+            return self.driver.communication_uncertain
+
+    def release_after_manual_verification(self) -> None:
+        """Release a failed physical connection after an external standstill check.
+
+        The driver enforces communication-loss and attempted-STOP prerequisites.
+        No further serial query or motion command is issued here.
+        """
+        self.request_stop()
+        with self._operation():
+            self.driver.release_after_manual_verification()
 
     def _checked_status(self, *, require_ready: bool = False) -> MotorStatus:
         """Reject faults, unknown mm coordinates, or travel outside the reviewed range."""
@@ -197,9 +296,14 @@ class MotorSequencer:
             raise MotorSafetyError(f"Motor is not READY (state {status.state_code}: {status.state}).")
         return status
 
-    def _timing(self, timeout_s: float, settle_s: float) -> tuple[float, float]:
-        """Validate per-position total timeout and requested stable settling time in s."""
+    def _timing(self, timeout_s: float, settle_s: float | None) -> tuple[float, float]:
+        """Validate per-position total timeout and stable settling time in s.
+
+        ``None`` means the lab-wide ``lab_settings.MOTOR_SETTLE_S``, read now.
+        """
         timeout = self._positive(timeout_s, "Motion timeout (s)")
+        if settle_s is None:
+            settle_s = lab_settings.MOTOR_SETTLE_S
         settle = finite(settle_s, "Settling time (s)")
         if settle < 0:
             raise MotorSafetyError("Settling time must not be negative.")
@@ -226,17 +330,22 @@ class MotorSequencer:
         settle_s: float,
         cancel_event: threading.Event | None,
         on_status: Callable[[MotorStatus], None] | None,
+        *, deadline: float | None = None, initial: MotorStatus | None = None,
     ) -> MotorStatus:
-        """Run one already-validated target while owning the operation lock."""
-        deadline = time.monotonic() + timeout_s
+        """Run one target and confirm arrival with two agreeing READY readbacks in mm."""
+        if deadline is None:
+            deadline = time.monotonic() + timeout_s
         self._check_motion_deadline(deadline, cancel_event)
-        initial = self._checked_status(require_ready=True)
+        if initial is None:
+            initial = self._checked_status(require_ready=True)
         assert self.limits is not None and initial.position_mm is not None
         self.limits.validate_move(initial.position_mm, target_mm)
         # Check once more immediately before dispatch so queued STOP is not lost.
         self._check_motion_deadline(deadline, cancel_event)
         with self.driver.motion_guard(lambda: self._check_motion_deadline(deadline, cancel_event)):
             self.driver.move_to(target_mm)
+        arrival_positions: list[float] = []
+        confirmed_position: float | None = None
         settled_since: float | None = None
         while True:
             self._check_cancel(cancel_event)
@@ -244,21 +353,39 @@ class MotorSequencer:
             now = time.monotonic()
             if now >= deadline:
                 raise MotionTimeout("Motion/settling timed out.")
-            if on_status is not None:
-                on_status(status)
-            self._check_cancel(cancel_event)
-            if not status.is_moving:
+            if status.is_moving:
+                if arrival_positions:
+                    raise MotorError("Motor resumed motion after reporting READY.")
+            else:
                 if not status.is_ready:
                     raise MotorError(f"Motor stopped without READY (state {status.state_code}: {status.state}).")
                 assert status.position_mm is not None
-                if abs(status.position_mm - target_mm) > self.position_tolerance_mm:
-                    raise MotorError(f"Motor stopped at {status.position_mm:g} mm before reaching {target_mm:g} mm.")
+                position = status.position_mm
+                tolerance = self.position_tolerance_mm
+                at_target = abs(position - target_mm) <= tolerance
                 if settled_since is None:
+                    agrees = at_target and any(
+                        abs(previous - target_mm) <= tolerance and abs(previous - position) <= tolerance
+                        for previous in arrival_positions
+                    )
+                    arrival_positions.append(position)
+                    if not agrees:
+                        if len(arrival_positions) == 3:
+                            raise MotorError(f"Arrival at {target_mm:g} mm could not be confirmed by two agreeing "
+                                             f"READY readings. Readbacks (mm): {arrival_positions}.")
+                        self._wait(deadline, cancel_event)
+                        continue
+                    confirmed_position = position
                     settled_since = now
-                if now - settled_since >= settle_s:
-                    return status
-            elif settled_since is not None:
-                raise MotorError("Motor resumed motion while settling.")
+                else:
+                    assert confirmed_position is not None
+                    if not at_target or abs(position - confirmed_position) > tolerance:
+                        raise MotorError(f"Position changed while settling at {target_mm:g} mm: {position:g} mm.")
+            if on_status is not None:
+                on_status(status)
+            self._check_motion_deadline(deadline, cancel_event)
+            if settled_since is not None and now - settled_since >= settle_s:
+                return status
             self._wait(deadline, cancel_event)
 
     def move_to(
@@ -266,7 +393,7 @@ class MotorSequencer:
         target_mm: float,
         *,
         timeout_s: float = 30.0,
-        settle_s: float = 0.0,
+        settle_s: float | None = None,
         cancel_event: threading.Event | None = None,
         on_status: Callable[[MotorStatus], None] | None = None,
     ) -> MotorStatus:
@@ -290,7 +417,7 @@ class MotorSequencer:
         delta_mm: float,
         *,
         timeout_s: float = 30.0,
-        settle_s: float = 0.0,
+        settle_s: float | None = None,
         cancel_event: threading.Event | None = None,
         on_status: Callable[[MotorStatus], None] | None = None,
     ) -> MotorStatus:
@@ -301,11 +428,12 @@ class MotorSequencer:
             if not self.motion_enabled or self.limits is None:
                 raise MotorSafetyError("Motion is locked; a reviewed safety profile is required.")
             try:
-                self._check_cancel(cancel_event)
+                deadline = time.monotonic() + timeout
+                self._check_motion_deadline(deadline, cancel_event)
                 current = self._checked_status(require_ready=True)
                 assert current.position_mm is not None
                 target = self.driver.validate_position(current.position_mm + delta)
-                return self._move(target, timeout, settle, cancel_event, on_status)
+                return self._move(target, timeout, settle, cancel_event, on_status, deadline=deadline, initial=current)
             except BaseException as error:
                 self._cleanup_after_error(error)
                 raise
@@ -316,7 +444,7 @@ class MotorSequencer:
         measure: Callable[[MotorStatus], T],
         *,
         timeout_s: float = 30.0,
-        settle_s: float = 0.0,
+        settle_s: float | None = None,
         cancel_event: threading.Event | None = None,
         on_status: Callable[[MotorStatus], None] | None = None,
     ) -> list[ScanPoint[T]]:
@@ -345,11 +473,17 @@ class MotorSequencer:
                 for target in targets:
                     self.limits.validate_move(current, target)
                     current = target
+                previous = initial
                 for target in targets:
-                    status = self._move(target, timeout, settle, cancel_event, on_status)
-                    self._check_cancel(cancel_event)
+                    deadline = time.monotonic() + timeout
+                    # The previous arrival (or the scan's initial READY check) is the
+                    # starting point; the driver still reads a fresh TS/TP before PA.
+                    status = self._move(target, timeout, settle, cancel_event, on_status,
+                                        deadline=deadline, initial=previous)
+                    self._check_motion_deadline(deadline, cancel_event)
                     measurement = measure(status)
                     results.append(ScanPoint(status, measurement))
+                    previous = status
                     self._check_cancel(cancel_event)
                 return results
             except BaseException as error:

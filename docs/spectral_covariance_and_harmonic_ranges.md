@@ -3,6 +3,9 @@
 These are explicitly requested derived analyses. Source images are immutable:
 open measurements read-only and save results separately. No analysis correction
 may enter acquisition. See [the raw-data policy](raw_data_integrity_policy.md).
+For PowerShell setup, ShowScanGUI and other estimators, see the
+[offline analysis overview](analysis.md). Run the examples below with that
+checkout's Python interpreter and source path.
 
 The camera HDF5 schema stores images as `/images[frame, y, x]`. In this setup,
 the detector x axis is the frequency-dispersed axis (the calibration may be in
@@ -10,10 +13,10 @@ wavelength; these tools use detector pixel coordinates only).
 
 ## X-pixel Pearson correlation
 
-The GUI **X Pearson** button reads one completed HDF5 step and opens a Pearson
-correlation heatmap automatically. Its range is -1 to +1, with diagonal 1 for
-nonconstant x pixels. Constant pixels have undefined correlation (NaN, shown in
-gray), including their diagonal. This is not g2 or a covariance matrix in ADU².
+The Python CLI opens a detector-x Pearson heatmap after reading the selected
+data. Pearson r is dimensionless and ranges from -1 to +1, with diagonal 1 for
+nonconstant x pixels. Constant pixels have undefined correlation (NaN, shown
+in gray), including their diagonal.
 
 For each frame, sum the selected y rows into an x spectrum, then calculate
 `r_ij = Cov(S_i,S_j) / sqrt(Var(S_i)*Var(S_j))` across frames. No smoothing,
@@ -26,13 +29,13 @@ The compatible CLI filename is still
 accepts repeat files from the same step with matching dimensions, settings,
 step index and setpoint; mixed steps are rejected. `--y-range START STOP` selects
 a zero-based half-open y interval; the default uses all rows. `--no-plot` is
-available for automation; the GUI always opens the plot.
+available for automation and saves only the HDF5 result.
 
 New result files are named `*_spectral_pearson_*.h5` and contain
 `/frequency_pixel_pearson_r` (dimensionless `[x_i,x_j]`), x coordinates,
 `mean_spectrum_adu`, source metadata, constant-pixel count and computation timing.
-A PNG heatmap is also saved. Existing covariance files are not overwritten or
-relabeled. The old numerical covariance API remains available for compatibility.
+A PNG heatmap is saved when plotting is enabled. The numerical covariance API
+remains available separately.
 
 The optimized path sums into float64 directly instead of making a float64 copy
 of the entire raw batch. It combines reduced spectra in bounded matrix blocks
@@ -44,11 +47,10 @@ in `timing_s_json`; output-file compression and plot rendering are additional.
 
 ## Automatic harmonic windows and persistent reference
 
-**Mark Harmonics** selects a saved HDF5 reference step. It averages the saved
-frames, integrates that image along y, and proposes harmonic x windows. It never
-connects to the camera or changes acquisition settings. One saved integrated
-frame is also a valid marking input. The reference should include all harmonics
-of interest (normally BSV ON); a coherent-only image cannot reveal absent peaks.
+Run `python scripts/mark_harmonic_limits.py ON.h5` to review windows from a
+saved HDF5 reference step. The script averages saved frames and proposes
+harmonic x windows. One saved frame also works. Select a reference that
+contains all harmonics of interest, normally BSV ON.
 
 The review graph colors the line itself: dark blue inside selected windows, light gray outside. There are no background strips.
 Only for positively identified saved mock-camera data, when the image has a clear vertical spectral trace, detection uses a zero-sum spatial projection to reject column-dependent background common to all rows. Cropped/flat traces fall back to a y sum. This affects detection only: the graph still displays the raw y-integrated spectrum, and saved pixels are unchanged. The detector then uses a rolling lower-quantile baseline, robust noise estimation,
@@ -81,13 +83,11 @@ reviewing it again. Shape/ROI validation cannot detect optical drift.
 
 ## SI-corrected per-harmonic light statistics
 
-The GUI **Harmonic g²** uses the persistent map without a map picker. Select three
-saved files in order: **BSV ON**, **BSV OFF** (coherent-only), **BACKGROUND**
-(no XUV). These must be matched in settings, alignment, gain, timing and delay
-where relevant. Reference and signal frame counts may differ. A mean image is
-sufficient for marking but not for statistical analysis: each statistics input
-needs a stack of individual shots (at least three; realistically many more).
-Each ON file/scan delay is analyzed separately; do not concatenate different delays.
+The CLI uses the persistent map by default. Supply **BSV ON**, **BSV OFF**
+(coherent-only) and **BACKGROUND** (no XUV), matched in settings, alignment,
+gain, timing and delay where relevant. Reference and signal frame counts may
+differ. Each statistics input needs at least three individual shots, with
+many more for a practical measurement. Analyze each ON file or delay separately.
 
 Command line:
 
@@ -96,7 +96,7 @@ python scripts/analyze_harmonic_g2.py ON.h5 --bsv-off OFF.h5 --background BG.h5
 ```
 
 A positional map path remains available as an explicit CLI override. The analysis
-runs offline in a child process and streams all three datasets in bounded batches.
+runs offline and streams all three datasets in bounded batches.
 New and legacy files with `/images[frame,y,x]` are supported. Incomplete files are
 rejected; absent legacy metadata produces warnings. Different dataset names,
 MATLAB `[x,y,frame]` arrays, TIFF and other formats require an explicit converter;
@@ -161,27 +161,19 @@ mixing depends on the actual phosphor and trigger/exposure timings, and must be
 measured separately. Spatial detector response and optical modes can also vary.
 Separate reference runs cannot reveal the ON signal/background covariance.
 
-The previous raw-ADU estimator is still available only through an explicit
-`--raw-intensity` CLI flag, and retains its original meaning
-`mean(S^2)/mean(S)^2`. It is not used by the GUI's corrected analysis.
+Use the explicit `--raw-intensity` CLI flag for the integrated raw-ADU ratio
+`mean(S^2)/mean(S)^2`, where `S` is a harmonic window's total ADU per shot.
 
 ## Plot windows and simulated spectrum
 
-The GUI analysis buttons open ordinary Python Matplotlib/Qt result windows
-automatically when calculation finishes. X Pearson opens its heatmap; harmonic
-g2 opens a compact summary and the calibration plots. Results are also saved.
-Close plot windows to finish the analysis child process; the camera GUI stays
-responsive. CLI automation can pass `--no-show` to harmonic g2, or `--no-plot`
-to Pearson. GUI buttons show plots by default.
-
-The harmonic marker has a native Save button; significance is hidden and one odd-reference calibration is requested on save. Dark and pale line segments mark the proposed windows; drag to edit and
-right-click to remove a window. The single odd reference fixes the remaining half-omega orders for SI reference selection.
+The Python CLIs show plots by default. Pass `--no-show` to harmonic g² to
+save its plots without opening a window, or `--no-plot` to Pearson to
+skip the heatmap.
 
 Simulated acquisition now produces eleven separated spectral lines with unequal
 widths and spacings, a strength ratio exceeding 160:1, shot/read noise and a
 structured sloping background. This stresses weak-peak detection and covariance
-viewing. It is synthetic test data, not a calibrated BSV/MCP statistics model.
-The bounded simulation buffer and all physical-camera settings are unchanged.
+viewing. The simulation targets peak detection and display.
 
 The former full-height detector could mistake coherent background ripples for
 additional peaks: they grow with the number of summed rows while independent
@@ -198,8 +190,4 @@ an exact false-discovery probability.
 Physical and unknown/legacy data always use the original y-summed detection
 path, with no spatial background rejection. The newer background projection is
 restricted to files recording both the known mock serial `MOCK-EDGE-5501` and an
-`EMULATOR` model. The current GUI source selection and filename are never used
-to decide this: a real saved file analyzed while the GUI is in simulation still
-uses physical-data processing. Display, hidden significance and single-odd-line
-half-omega calibration apply to both sources. Acquisition and g2 pixel statistics
-are unchanged.
+`EMULATOR` model. Both paths use the same peak review and odd-order anchor.
