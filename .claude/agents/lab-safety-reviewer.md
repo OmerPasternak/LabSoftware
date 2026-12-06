@@ -36,7 +36,10 @@ Check, in this order:
    offline tests do not need `pco`, pyvisa, hardware, the C: drive or strict sleep
    timings.
 7. **Safety config.** Changes to `.claude/settings.json`, `.claude/hooks/` or this
-   file do not weaken the push block, the hardware-script prompts or this gate.
+   file do not weaken the hardware-script and launcher prompts, the prompts
+   guarding `mark` and edits to the gate, or this gate's detection and fail-closed
+   blocking. (Since 2026-12-06 pushes and routine git commands are deliberately
+   allowed without asking: AGENTS.md rule 5 keeps pushes to when the student asks.)
 
 Report, in at most 30 lines:
 - `VERDICT: PASS` or `VERDICT: BLOCK`.
