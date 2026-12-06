@@ -117,7 +117,9 @@ class ScanPhaseTestsDialog(QDialog):
         self.chk_free = QCheckBox("Free-running")
         self.chk_free.setChecked(True)
         self.chk_triggered = QCheckBox("Triggered (external trigger must be running)")
-        self.chk_triggered.setChecked(True)
+        # Free-running only by default: the external trigger source is not always on.
+        self.chk_triggered.setChecked(False)
+        self.chk_triggered.setToolTip("Tick only when the laser system's trigger output is running.")
         b.addWidget(self.chk_free, 3, 0)
         b.addWidget(self.chk_triggered, 3, 1, 1, 3)
         self.lbl_estimate = QLabel()

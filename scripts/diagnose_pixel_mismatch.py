@@ -21,8 +21,11 @@ What it does for every step:
      something wrote another camera frame into that memory, a software race);
    * whole rows equal the same rows of exactly one neighbouring frame
      (TORN_ROWS: a partial overwrite, also a software/buffer race);
-   * isolated pixels are far off their neighbours' median and one flipped
-     bit would bring them back (BIT_FLIP candidates). If flipping those bits
+   * isolated pixels lie outside the whole range the same pixel shows in the
+     neighbouring frames, and one flipped bit would bring them back inside
+     (BIT_FLIP candidates). Using the neighbours' range rather than their
+     average keeps free-running data, where frames with and without a laser
+     pulse alternate, from raising false alarms. If flipping those bits
      back reproduces the original fingerprint, the cause is proven
      (BIT_FLIPS_CONFIRMED: a RAM or storage hardware fault).
 4. Gives one verdict per step and the next action.
@@ -111,14 +114,23 @@ def _frame_hashes(images, chunk: int) -> list[str]:
     return hashes
 
 
-def _bit_flip_fix(value: int, reference: float, tolerance: float) -> int | None:
-    """Return the bit whose flip brings ``value`` within ``tolerance`` of ``reference``, if exactly one does."""
-    hits = [bit for bit in range(16) if abs(float(value ^ (1 << bit)) - reference) <= tolerance]
+def _bit_flip_fix(value: int, low: float, high: float) -> int | None:
+    """Return the bit whose flip brings ``value`` inside [low, high], if exactly one does."""
+    hits = [bit for bit in range(16) if low <= float(value ^ (1 << bit)) <= high]
     return hits[0] if len(hits) == 1 else None
 
 
 def analyze_frame(index: int, frame: np.ndarray, neighbours: dict[int, np.ndarray]) -> dict[str, Any]:
-    """Compare one suspect frame with nearby good frames: torn rows and bit-flip candidates."""
+    """Compare one suspect frame with nearby good frames: torn rows and bit-flip candidates.
+
+    The reference for each pixel is the range (min to max) of the same pixel in
+    the neighbouring frames, not their median. In free-running mode the frames
+    are not synchronised to the laser: with a short exposure some frames hold a
+    pulse and some do not, so a pixel legitimately jumps between a dark and a
+    bright level. Only values outside the whole neighbour range, by more than
+    the margin below, are suspects; a candidate needs exactly one flipped bit
+    (bit 8 or higher, >= 256 ADU) that puts it back inside that range.
+    """
     result: dict[str, Any] = {"frame": index, "torn_rows": [], "bit_flip_candidates": []}
     if not neighbours:
         return result
@@ -126,16 +138,22 @@ def analyze_frame(index: int, frame: np.ndarray, neighbours: dict[int, np.ndarra
         matches = [j for j, other in neighbours.items() if np.array_equal(frame[row], other[row])]
         if len(matches) == 1:  # equal to exactly one other frame: copied, not a constant row
             result["torn_rows"].append({"row": row, "copied_from_frame": matches[0]})
-    reference = np.median(np.stack(list(neighbours.values())).astype(np.float64), axis=0)
-    diff = frame.astype(np.float64) - reference
-    sigma = 1.4826 * float(np.median(np.abs(diff - np.median(diff)))) or 1.0
-    threshold = max(10 * sigma, 256.0)
-    for y, x in zip(*np.nonzero(np.abs(diff) > threshold)):
-        bit = _bit_flip_fix(int(frame[y, x]), float(reference[y, x]), 4 * sigma + 2)
+    stack = np.stack(list(neighbours.values())).astype(np.float64)
+    low, high = stack.min(axis=0), stack.max(axis=0)
+    spread = high - low
+    # Dark-noise scale from the quietest half of the pixels (robust to bright, flickering signal).
+    noise = max(1.0, float(np.median(spread[spread <= np.median(spread)])) / 4)
+    margin = np.maximum(256.0, 8 * noise + 0.25 * spread)
+    value = frame.astype(np.float64)
+    suspects = np.nonzero((value > high + margin) | (value < low - margin))
+    for y, x in zip(*suspects):
+        tolerance = 4 * noise + 0.1 * spread[y, x]
+        bit = _bit_flip_fix(int(frame[y, x]), low[y, x] - tolerance, high[y, x] + tolerance)
         if bit is not None and bit >= 8:
-            result["bit_flip_candidates"].append({"y": int(y), "x": int(x), "saved": int(frame[y, x]),
-                                                  "expected_about": round(float(reference[y, x]), 1), "bit": bit})
-    result["outlier_threshold_adu"] = threshold
+            result["bit_flip_candidates"].append({
+                "y": int(y), "x": int(x), "saved": int(frame[y, x]), "bit": bit,
+                "neighbour_range": [int(low[y, x]), int(high[y, x])]})
+    result["suspect_pixels"] = int(len(suspects[0]))
     return result
 
 
@@ -261,6 +279,9 @@ def diagnose_step(step: Path) -> dict[str, Any]:
 
 def _print(report: dict[str, Any]) -> None:
     print(f"\n{report['file']}")
+    mode = report.get("attributes", {}).get("trigger_mode")
+    if mode:
+        print(f"  Recorded with trigger mode: {'free-running' if mode == 'auto sequence' else mode}")
     print(f"  Verdict: {report['verdict']}")
     for block in report["mismatched_blocks"]:
         print(f"  Frames {block['frames'][0]}-{block['frames'][1] - 1}: stable reads {block['stable_reads']}, "

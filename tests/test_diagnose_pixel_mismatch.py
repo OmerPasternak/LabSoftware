@@ -112,3 +112,40 @@ def test_folder_search_finds_failed_steps_and_writes_a_report(step_file, tmp_pat
     saved = json.loads((tmp_path / "out" / "diagnosis.json").read_text(encoding="utf-8"))
     assert saved[0]["verdict"] == "DUPLICATE_FRAMES"
     assert "DUPLICATE_FRAMES" in capsys.readouterr().out
+
+
+def _free_running_step(folder, name="free"):
+    """Synthetic free-running step: frames alternate between dark and a bright laser pulse (+3000 ADU)."""
+    import hashlib
+
+    rng = np.random.default_rng(7)
+    images = rng.normal(100, 6, size=(24, 16, 64)).clip(0, 65535).astype("<u2")
+    images[1::2, 4:12, 10:50] += 3000  # pulse captured in every other frame only
+    path = folder / f"{name}.h5"
+    with h5py.File(path, "w") as h5:
+        h5["images"] = images
+        h5.create_dataset("frame_metadata/json", data=[json.dumps({"frame_id": i}) for i in range(24)],
+                          dtype=h5py.string_dtype(encoding="utf-8"))
+        h5.attrs.update({"complete": True, "frames_written": 24, "trigger_mode": "auto sequence"})
+    lines = [json.dumps({"version": 1, "algorithm": "sha256", "dtype": "<u2", "shape": [24, 16, 64]})]
+    for start in range(0, 24, 4):
+        digest = hashlib.sha256(images[start:start + 4].tobytes()).hexdigest()
+        lines.append(json.dumps({"start": start, "frames": 4, "sha256": digest,
+                                 "first_id": start, "last_id": start + 3}))
+    path.with_suffix(".pixels.sha256.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_free_running_pulse_flicker_raises_no_false_bit_flips(tmp_path, capsys):
+    path = _free_running_step(tmp_path)
+    assert diagnose.diagnose_step(path)["verdict"] == "MATCHES_SOURCE"
+    # A real bit flip in a pulse frame, inside the bright region, is still found and proven...
+    _edit(path, lambda images: images.__setitem__((5, 6, 20), images[5, 6, 20] ^ (1 << 14)))
+    report = diagnose.diagnose_step(path)
+    assert report["verdict"] == "BIT_FLIPS_CONFIRMED", report
+    checks = report["mismatched_blocks"][0]["frame_checks"]
+    # ...and the dark/bright alternation itself produces no other candidates.
+    assert sum(c["bit_flip_candidate_count"] for c in checks) == 1
+    assert report["mismatched_blocks"][0]["proven_flips"] == [{"frame": 5, "y": 6, "x": 20, "bit": 14}]
+    diagnose._print(report)
+    assert "free-running" in capsys.readouterr().out
