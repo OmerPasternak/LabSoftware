@@ -183,9 +183,11 @@ def test_software_comparison_bat_invokes_native_script_without_python(tmp_path, 
         " | ConvertTo-Json -Compress\n",
         encoding="ascii",
     )
+    # 60 s only guards against a hang. A cold PowerShell start on a fresh CI
+    # runner took over 15 s (Python 3.10 job, 2026-12-06); warm starts are fast.
     result = subprocess.run(
         ["cmd.exe", "/d", "/c", "call", str(launcher), f"check-link-{mode}", "21"],
-        cwd=tmp_path, capture_output=True, input="\n", text=True, timeout=15,
+        cwd=tmp_path, capture_output=True, input="\n", text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout.splitlines()[0]) == {
