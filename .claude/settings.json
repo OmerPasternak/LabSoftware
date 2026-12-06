@@ -98,13 +98,38 @@
       "PowerShell(*tc_motor/setup_physical_mode*)",
       "PowerShell(*tc_motor\\setup_physical_mode*)",
       "PowerShell(*tc_motor/run_TC_motor*)",
-      "PowerShell(*tc_motor\\run_TC_motor*)"
+      "PowerShell(*tc_motor\\run_TC_motor*)",
+      "Bash(*safety_review_gate.py mark*)",
+      "PowerShell(*safety_review_gate.py mark*)",
+      "Edit(.claude/hooks/**)",
+      "Edit(.claude/settings.json)",
+      "Edit(.claude/agents/lab-safety-reviewer.md)",
+      "mcp__plugin_github_github__push_files",
+      "mcp__plugin_github_github__create_or_update_file",
+      "mcp__plugin_github_github__delete_file"
     ],
     "deny": [
       "Bash(git push)",
       "Bash(git push *)",
       "PowerShell(git push)",
       "PowerShell(git push *)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/safety_review_gate.py\" hook",
+            "shell": "bash",
+            "timeout": 30,
+            "statusMessage": "Checking whether this commit needs a safety review",
+            "onFailure": "block"
+          }
+        ]
+      }
     ]
   }
 }
