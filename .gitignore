@@ -14,3 +14,7 @@ venv/
 *.egg-info/
 build/
 dist/
+# Claude Code: per-PC junction to .agents/skills (recreate on each PC) and personal settings.
+.claude/skills
+.claude/settings.local.json
+CLAUDE.local.md
