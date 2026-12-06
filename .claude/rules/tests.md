@@ -1,7 +1,7 @@
 ---
 paths:
-  - "tests/**"
-  - "src/hhg_control/tc_motor/tests/**"
+  - "**/tests/**"
+  - "**/src/hhg_control/tc_motor/tests/**"
 ---
 
 # Offline tests (must pass on a clean Windows CI runner)

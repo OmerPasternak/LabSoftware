@@ -8,7 +8,11 @@
       "PowerShell(.\\.venv\\Scripts\\python.exe -m pytest)",
       "PowerShell(.\\.venv\\Scripts\\python.exe -m pytest *)",
       "PowerShell(.venv\\Scripts\\python.exe -m pytest)",
-      "PowerShell(.venv\\Scripts\\python.exe -m pytest *)"
+      "PowerShell(.venv\\Scripts\\python.exe -m pytest *)",
+      "Bash(LabSoftware/.venv/Scripts/python.exe -m pytest)",
+      "Bash(LabSoftware/.venv/Scripts/python.exe -m pytest *)",
+      "PowerShell(LabSoftware\\.venv\\Scripts\\python.exe -m pytest)",
+      "PowerShell(LabSoftware\\.venv\\Scripts\\python.exe -m pytest *)"
     ],
     "ask": [
       "Bash(*check_camera_settings*)",

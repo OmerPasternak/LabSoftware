@@ -1,8 +1,8 @@
 ---
 paths:
-  - "src/hhg_control/camera/drivers/**"
-  - "src/hhg_control/camera/sequencer/**"
-  - "src/hhg_control/scan/**"
+  - "**/src/hhg_control/camera/drivers/**"
+  - "**/src/hhg_control/camera/sequencer/**"
+  - "**/src/hhg_control/scan/**"
 ---
 
 # Camera acquisition and saving

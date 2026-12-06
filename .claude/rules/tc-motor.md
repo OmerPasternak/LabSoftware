@@ -1,7 +1,7 @@
 ---
 paths:
-  - "src/hhg_control/tc_motor/**"
-  - "src/hhg_control/scan/**"
+  - "**/src/hhg_control/tc_motor/**"
+  - "**/src/hhg_control/scan/**"
 ---
 
 # TC motor (LTA-HS on SMC100CC, COM21)

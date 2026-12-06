@@ -132,4 +132,5 @@ MATLAB-backed tests need a refreshed `PATH` first; see
 | Before a push, a CI failure, or a dependency/packaging/pytest-config change | [CI lessons](docs/ci_lessons.md) |
 | Motor driver or serial work | `src/hhg_control/tc_motor/docs/` (`motor_smc100.md`, `motor_serial_evidence.md`, `motor_development_handoff.md`) |
 | Analysis work | [analysis overview](docs/analysis.md), [analysis handoff](docs/analysis_agent_handoff.md) |
+| A task prompt the student names | `docs/agent_tasks/` (load only the one named) |
 | Domain topics | `.agents/skills/` (HDF5 schema, PyQt streaming, PyVISA/serial, safety interlocks, HHG optics, g2 correlations, timing) |
