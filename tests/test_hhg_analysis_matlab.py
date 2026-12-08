@@ -4,7 +4,6 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
-import subprocess
 
 import h5py
 import numpy as np
@@ -28,7 +27,7 @@ def write_current_file(path, frames, *, complete=True, count=None, step=0, value
 
 
 @pytest.mark.skipif(shutil.which("matlab") is None, reason="MATLAB is not installed")
-def test_current_hdf5_matlab_analysis_preserves_sources(tmp_path):
+def test_current_hdf5_matlab_analysis_preserves_sources(tmp_path, run_killing_tree):
     root = Path(__file__).resolve().parents[1]
     # Cross both raw-read and 256-spectrum matrix-update boundaries.
     frames = np.random.default_rng(186).integers(90, 200, size=(263, 6, 10), dtype=np.uint16)
@@ -51,8 +50,7 @@ def test_current_hdf5_matlab_analysis_preserves_sources(tmp_path):
     literal = lambda path: str(path).replace("'", "''")
     command = (f"addpath('{literal(root / 'tests/matlab')}'); "
                f"test_hhg_analysis('{literal(root)}','{literal(tmp_path)}')")
-    result = subprocess.run([shutil.which("matlab"), "-batch", command], capture_output=True,
-                            text=True, timeout=180)
+    result = run_killing_tree([shutil.which("matlab"), "-batch", command], timeout=180)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "HHG_ANALYSIS_SYNTHETIC_CHECKS_PASSED" in result.stdout
     assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in hashes.items())

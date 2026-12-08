@@ -2,7 +2,6 @@
 
 from pathlib import Path
 import shutil
-import subprocess
 
 import h5py
 import numpy as np
@@ -22,7 +21,7 @@ def _write_mock_step(path, frames, step_index=2):
         h5.attrs["exposure_time_s"] = 0.01
 
 
-def test_matlab_folder_pixel_g2_and_x_correlation(tmp_path):
+def test_matlab_folder_pixel_g2_and_x_correlation(tmp_path, run_killing_tree):
     matlab = shutil.which("matlab")
     if matlab is None:
         pytest.skip("MATLAB is not installed")
@@ -103,13 +102,7 @@ def test_matlab_folder_pixel_g2_and_x_correlation(tmp_path):
             "assert(totalFrames==3 && numel(filesAnalyzed)==2)",
         ]
     )
-    result = subprocess.run(
-        [matlab, "-batch", ";".join(commands)],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
+    result = run_killing_tree([matlab, "-batch", ";".join(commands)], timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
 
     pixel_mean = frames.mean(axis=0, dtype=float)
@@ -148,7 +141,7 @@ def test_matlab_folder_pixel_g2_and_x_correlation(tmp_path):
 
 
 
-def test_matlab_bright_weak_fluctuations_are_stable_across_batches(tmp_path):
+def test_matlab_bright_weak_fluctuations_are_stable_across_batches(tmp_path, run_killing_tree):
     matlab=shutil.which("matlab")
     if matlab is None: pytest.skip("MATLAB is not installed")
     data=np.full((4,2048,2),65000,dtype=np.uint16)
@@ -159,5 +152,5 @@ def test_matlab_bright_weak_fluctuations_are_stable_across_batches(tmp_path):
     literal=lambda p:str(p).replace("'","''")
     command=f"addpath('{literal(root/'src/HHG analysis/matlab')}'); "
     command+=f"for batch=[1 2 3 4]; r=hhg_analysis_axis_g2('{literal(tmp_path)}',[],1,0,batch,false); assert(abs(r.pearsonMatrix(1,2)+1)<1e-12); end"
-    result=subprocess.run([matlab,"-batch",command],capture_output=True,text=True,timeout=120)
+    result=run_killing_tree([matlab,"-batch",command],timeout=120)
     assert result.returncode==0,result.stdout+result.stderr
