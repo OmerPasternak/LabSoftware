@@ -237,7 +237,7 @@ class ScanPhaseTestsDialog(QDialog):
         self.spn_settle_tol_um.setDecimals(2)
         self.spn_settle_tol_um.setValue(0.10)
         self.spn_settle_tol_um.setToolTip("Default 0.1 µm: the stage's minimum incremental motion "
-                                          "(about 0.7 fs of delay for a double pass).")
+                                          "(actuator position, not delay).")
         st.addWidget(self.spn_settle_tol_um, 1, 3)
         st.addWidget(QLabel("Repeats per size:"), 2, 0)
         self.spn_settle_repeats = QSpinBox()

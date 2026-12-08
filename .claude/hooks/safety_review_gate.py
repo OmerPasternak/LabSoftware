@@ -173,7 +173,9 @@ def cmd_mark(note: str) -> int:
 
 def cmd_hook() -> int:
     try:
-        command = json.load(sys.stdin).get("tool_input", {}).get("command", "")
+        # utf-8-sig: tolerate a byte-order mark (PowerShell 5.1 adds one when piping).
+        raw = sys.stdin.buffer.read().decode("utf-8-sig")
+        command = json.loads(raw).get("tool_input", {}).get("command", "")
         # Over-matching (e.g. "git commit" inside quotes) is the safe direction.
         if not re.search(r"\bgit(?:\.exe)?\b[^;&|\n]*?\bcommit\b", command):
             return 0

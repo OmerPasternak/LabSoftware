@@ -170,7 +170,7 @@
             "type": "command",
             "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/safety_review_gate.py\" hook",
             "shell": "bash",
-            "timeout": 30,
+            "timeout": 120,
             "statusMessage": "Checking whether this commit needs a safety review",
             "onFailure": "block"
           }
