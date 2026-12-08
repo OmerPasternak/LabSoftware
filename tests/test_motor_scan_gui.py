@@ -40,6 +40,88 @@ def test_motor_connects_with_camera_from_the_same_source(qtbot, tmp_path):
     assert window.motor is None
 
 
+def _wait_motor_idle(qtbot, window):
+    qtbot.waitUntil(lambda: window.active_motor_task is None, timeout=15000)
+
+
+def test_motor_group_moves_and_steps_with_position_readback(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    assert window.btn_motor_move.isEnabled() and window.btn_motor_plus.isEnabled()
+    window.spn_motor_target.setValue(5.5)
+    window.btn_motor_move.click()
+    assert not window.btn_motor_move.isEnabled()  # one motor command at a time
+    _wait_motor_idle(qtbot, window)
+    assert "5.5000 mm" in window.lbl_motor_status.text()
+    window.spn_motor_step.setValue(0.01)
+    window.btn_motor_plus.click()
+    _wait_motor_idle(qtbot, window)
+    assert "5.5100 mm" in window.lbl_motor_status.text()
+    window.btn_motor_minus.click()
+    window.btn_motor_minus.click()  # ignored: the first step is still running
+    _wait_motor_idle(qtbot, window)
+    assert "5.5000 mm" in window.lbl_motor_status.text()
+    assert window.motor.snapshot().position_mm == pytest.approx(5.5, abs=1e-6)
+    assert window.btn_motor_move.isEnabled()
+
+
+def test_motor_target_box_is_limited_to_the_motor_limits(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    limits = window.motor.limits
+    assert window.spn_motor_target.minimum() == limits.min_position_mm
+    assert window.spn_motor_target.maximum() == limits.max_position_mm
+    window.spn_motor_target.setValue(45.0)
+    assert window.spn_motor_target.value() == limits.max_position_mm
+
+
+def test_motor_move_controls_need_a_connected_idle_motor(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    window._disconnect_motor()
+    assert window.motor is None
+    for control in window._motor_move_controls:
+        assert not control.isEnabled()
+    assert window.lbl_motor_state.text().startswith("Not connected")
+
+
+def test_manual_move_clears_a_stop_latched_by_an_earlier_failure(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    window.motor.request_stop()
+    assert window.motor.stop_requested
+    window._move_motor(target_mm=5.2)
+    _wait_motor_idle(qtbot, window)
+    assert not window.motor.stop_requested
+    assert "5.2000 mm" in window.lbl_motor_status.text()
+    assert "latched STOP was acknowledged" in window.txt_activity_log.toPlainText()
+
+
+def test_paused_scan_blocks_manual_moves(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    window._paused_step = 2  # as after 'Stop Measurement' mid-scan
+    window._refresh_motor_controls()
+    assert not window.btn_motor_move.isEnabled()
+    window._move_motor(target_mm=6.0)
+    assert window.active_motor_task is None
+    window._clear_paused_scan()
+    assert window.btn_motor_move.isEnabled()
+
+
+def test_failed_manual_move_is_reported_without_moving(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    window._move_motor(target_mm=45.0)  # outside the 0.1–40 mm limits; the box cannot even hold it
+    _wait_motor_idle(qtbot, window)
+    assert "move failed" in window.lbl_motor_state.text()
+    assert "[MOTOR ERROR] Move motor" in window.txt_activity_log.toPlainText()
+    assert window.motor.snapshot().position_mm == pytest.approx(5.0, abs=1e-6)
+
+
+def test_disconnect_waits_for_a_running_manual_move(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    window._move_motor(target_mm=7.0)
+    assert window.active_motor_task is not None
+    window._on_camera_disconnected()
+    qtbot.waitUntil(lambda: window.motor is None and window.active_motor_task is None, timeout=15000)
+    assert "Disconnect waits" in window.txt_activity_log.toPlainText()
+
+
 def test_motor_scan_saves_readbacks_in_a_folder_named_after_the_measurement(qtbot, tmp_path):
     window = _connected_window(qtbot, tmp_path)
     window.cmb_scan_axis.setCurrentIndex(window.cmb_scan_axis.findData("tc_motor"))
