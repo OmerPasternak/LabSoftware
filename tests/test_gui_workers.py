@@ -968,6 +968,31 @@ def test_first_shutter_frame_refreshes_metrics_without_changing_display_scale(qt
         window.close()
 
 
+def test_mode_applied_logs_hwio_status_output_changes_without_crashing(qtbot):
+    """Lab 2026-12-08: this slot raised TypeError and PyQt closed the GUI.
+
+    The changes list has the exact shape PcoEdgeCamera._verify_reboot_settings
+    returns: an int "line" plus (before, after) pairs for each changed field.
+    """
+    from hhg_control.drivers.base_camera import ReadoutMode
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    try:
+        window.camera.last_mode_switch_output_changes = [
+            {"line": 3, "selected": (0, 1), "parameter": ([0, 0, 0, 0], [2, 0, 0, 0])},
+            {"line": 4, "polarity": ("high level", "low level")},
+        ]
+        window._on_mode_applied(ReadoutMode.GLOBAL_SHUTTER)
+        log = window.txt_activity_log.toPlainText()
+        assert "configured to GLOBAL_SHUTTER" in log
+        assert ("HWIO 3 status output uses the camera's GLOBAL_SHUTTER setting: "
+                "selected 0 -> 1; parameter [0, 0, 0, 0] -> [2, 0, 0, 0].") in log
+        assert "HWIO 4 status output uses the camera's GLOBAL_SHUTTER setting: polarity high level -> low level." in log
+    finally:
+        window.camera.last_mode_switch_output_changes = []
+        window.close()
+
+
 def test_round_trip_shutter_preserves_all_editable_gui_settings(qtbot, tmp_path):
     from PyQt6.QtWidgets import QAbstractSpinBox, QLineEdit
     from hhg_control.drivers.base_camera import ReadoutMode

@@ -1757,8 +1757,9 @@ class CameraMainWindow(QMainWindow):
         self._append_log(f"[READOUT MODE] Camera successfully configured to {mode.name}.")
         # Status outputs (HWIO 3/4) keep the new mode's camera setting; record it.
         for change in getattr(self.camera, "last_mode_switch_output_changes", []):
-            fields = "; ".join(f"{key} {before} -> {after}"
-                               for key, (before, after) in change.items() if key != "line")
+            # Filter "line" before unpacking: its value is an int, not a pair.
+            fields = "; ".join(f"{key} {value[0]} -> {value[1]}"
+                               for key, value in change.items() if key != "line")
             self._append_log(f"[READOUT MODE] HWIO {change['line']} status output uses the "
                              f"camera's {mode.name} setting: {fields}.")
 
