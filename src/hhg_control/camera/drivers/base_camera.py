@@ -59,10 +59,13 @@ class BaseCamera(ABC):
     MAX_EXPOSURE_S: float = 2.0     # pco.edge 5.5 USB rolling/global-reset limit
     # Largest accepted difference, in seconds, between the requested exposure
     # and the camera's readback after arming. The pco.edge rounds exposure
-    # onto its sensor timing grid when armed, and the grid differs between
-    # shutter modes (lab check 2026-12-08: 500 us read back as 488.186 us in
-    # Rolling Shutter). The safe limits above apply to the requested value.
-    EXPOSURE_READBACK_TOLERANCE_S: float = 25e-6
+    # onto its sensor line-time grid when armed (lab check 2026-12-08: 500 us
+    # read back as 488.186 us in Rolling Shutter, i.e. more than one 9.17 us
+    # fast-scan line). The manual lists line times up to 27.52 us (slow scan),
+    # so the tolerance covers two slowest lines (55.04 us, rounded up). It still
+    # catches gross errors (wrong timebase, factor 10). The safe limits above
+    # apply to the request; saved files record the actual readback.
+    EXPOSURE_READBACK_TOLERANCE_S: float = 56e-6
 
     def __init__(self) -> None:
         self._is_connected: bool = False
@@ -70,6 +73,8 @@ class BaseCamera(ABC):
         self._readout_mode: ReadoutMode = ReadoutMode.ROLLING_SHUTTER
         self._trigger_mode: TriggerMode = TriggerMode.AUTO_SEQUENCE
         self._pending_payloads = PayloadLedger()
+        # HWIO status-output differences from the last shutter switch, for the log.
+        self.last_mode_switch_output_changes: list[dict] = []
 
     @property
     def pending_acquisition_payloads(self):

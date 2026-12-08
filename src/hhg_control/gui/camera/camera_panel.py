@@ -1755,6 +1755,12 @@ class CameraMainWindow(QMainWindow):
         self._plot_background = None
         self.lbl_system_status.setText("Status: Shutter configured; waiting for first new frame...")
         self._append_log(f"[READOUT MODE] Camera successfully configured to {mode.name}.")
+        # Status outputs (HWIO 3/4) keep the new mode's camera setting; record it.
+        for change in getattr(self.camera, "last_mode_switch_output_changes", []):
+            fields = "; ".join(f"{key} {before} -> {after}"
+                               for key, (before, after) in change.items() if key != "line")
+            self._append_log(f"[READOUT MODE] HWIO {change['line']} status output uses the "
+                             f"camera's {mode.name} setting: {fields}.")
 
     def _set_exposure_mode_limit(self, mode: ReadoutMode) -> None:
         """Show the active readout mode's allowed exposure range in milliseconds."""

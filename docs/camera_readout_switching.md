@@ -6,11 +6,18 @@ reboot/restoration and waiting for the first new frame. Settings and the display
 color interval are preserved; the first new frame refreshes intensity metrics
 immediately. No startup frames are hidden, discarded or altered.
 
-The driver snapshots exposure, ROI, trigger mode, programmable camera delay,
-available hardware I/O lines (enable, electrical type, polarity, filter, selection
-and parameters), and compatible SDK configuration (timestamp, acquisition mode,
+The driver snapshots the requested exposure, ROI, trigger mode, programmable
+camera delay, the hardware I/O inputs HWIO 1 (exposure trigger) and HWIO 2
+(acquire enable) — enable, electrical type, polarity, filter, selection and
+parameters — and compatible SDK configuration (timestamp, acquisition mode,
 metadata, binning, noise-filter setting, and auto-exposure configuration and state). It restores and verifies these after
 reconnect. This preserves existing settings; it does not enable new corrections.
+Exposure is restored as requested; each mode rounds it onto its own line-time
+grid when armed, and the readback may differ by up to 56 µs (files record the
+readback). HWIO 3 (Status Busy) and HWIO 4 (Status Expos) are status outputs
+whose options depend on the shutter mode (e.g. exposure-signal timing exists only
+in Rolling Shutter). Like a fresh connection, a switch keeps the new mode's
+camera setting for them; any difference from before is listed in Storage & Log.
 A failed restoration locks acquisition instead of silently using camera defaults.
 Pixel clock/rate is mode-specific. The first visit to a mode uses its firmware
 clock; returning to a previously used mode restores that mode's recorded clock,

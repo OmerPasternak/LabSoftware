@@ -588,9 +588,19 @@ def test_shutter_reboot_restores_settings_and_raw_image(monkeypatch, fault, auto
     Arming rounds exposure down onto a mode-specific grid, as the pco.edge does
     (lab: 500 us -> 488.186 us); the switch must restore the request, not the
     rounded readback, even when that readback is below the 0.5 ms minimum.
+
+    HWIO 3 is a status output whose setting the camera decides per shutter mode
+    (lab: "HWIO 3 changed after shutter reboot" in Global Shutter). Inputs
+    HWIO 1-2 must be restored exactly; the output keeps the new mode's setting.
     """
     import copy
     created = []
+
+    def output_default(setup):
+        """Fake camera's own HWIO 3 status-output setting in each shutter mode."""
+        return dict(enabled="off", type="TTL", polarity="rising edge", filter="off",
+                    selected=1 if setup == 2 else 0,
+                    parameter=[2, 0, 0, 0] if setup == 2 else [0, 0, 0, 0])
     class ResetCamera(FakePcoCamera):
         def auto_exposure_on(self):
             self._auto_exp_state = True
@@ -619,13 +629,17 @@ def test_shutter_reboot_restores_settings_and_raw_image(monkeypatch, fault, auto
             fake.timing.update(exposure=exposure, **{"exposure timebase": exposure_unit})
             fake.exposure_time = exposure * {"ns": 1e-9, "us": 1e-6, "ms": 1e-3}[exposure_unit]
         fake.sdk.set_delay_exposure_time = timing
-        fake.signals = [fake.signal, copy.deepcopy(fake.signal), copy.deepcopy(fake.signal)]
+        fake.signals = [fake.signal, copy.deepcopy(fake.signal), output_default(fake.sdk.setup)]
+        fake.written = []
         fake._auto_exp_state = False
         fake.configuration = {"pixel rate": 86_000_000 if not created else
                               (160_000_000 if fake.sdk.setup == 2 else 43_000_000)}
         fake.sdk.get_hwio_signal_count = lambda: {"hwio signal count": len(fake.signals)}
         fake.sdk.get_hwio_signal = lambda i: copy.deepcopy(fake.signals[i])
         def signal(index, enabled, kind, polarity, filter_value, selected, parameters):
+            fake.written.append(index)
+            if index >= 2 and fake.sdk.setup == 2:
+                return  # Global Shutter keeps its own status-output setting.
             if not (fault == "signal" and len(created) > 1):
                 fake.signals[index].update(enabled=enabled, type=kind, polarity=polarity,
                                    filter=filter_value, selected=selected, parameter=list(parameters))
@@ -660,20 +674,32 @@ def test_shutter_reboot_restores_settings_and_raw_image(monkeypatch, fault, auto
     expected_signal = copy.deepcopy(camera._cam.signal)
     expected_roi = camera.get_roi()
     if fault:
-        with pytest.raises(RuntimeError, match="not verified"):
+        with pytest.raises(RuntimeError, match="not verified") as failure:
             camera.set_readout_mode(pco_edge.ReadoutMode.GLOBAL_SHUTTER)
         assert camera.state_unknown
+        if fault == "signal":  # Inputs are still restored and verified exactly.
+            assert "HWIO 1 input" in str(failure.value)
+        if fault == "final_arm":
+            assert "HWIO 2 input polarity changed during final" in str(failure.value)
         return
     camera.set_exposure_time(requested)
     assert camera.get_exposure_time() < requested  # Rounded down on arm.
     image = np.arange(1024, dtype=np.uint16).reshape(16, 64)
     image[0, 0] = 65535
+    previous_output = expected_signals[2]
     for mode in (pco_edge.ReadoutMode.GLOBAL_SHUTTER, pco_edge.ReadoutMode.ROLLING_SHUTTER):
         camera.set_readout_mode(mode)
         expected_ns = round(requested * 1e9)
         expected_ns -= expected_ns % ARM_GRID_NS[mode.value]
         assert camera._cam.signal == expected_signal
-        assert camera._cam.signals == expected_signals
+        assert camera._cam.signals[:2] == expected_signals[:2]  # Inputs: exact.
+        assert camera._cam.signals[2] == output_default(mode.value)  # Output: mode's own.
+        assert camera._cam.written and not set(camera._cam.written) & set(pco_edge.HWIO_OUTPUT_LINES)
+        changes = camera.last_mode_switch_output_changes
+        assert [change["line"] for change in changes] == [3]
+        assert changes[0]["selected"] == (previous_output["selected"],
+                                          output_default(mode.value)["selected"])
+        previous_output = camera._cam.signals[2]
         assert camera._cam._auto_exp_state == auto_enabled
         actual_config = camera._cam.configuration
         assert all(actual_config[k] == v for k, v in expected_config.items() if k != "pixel rate")

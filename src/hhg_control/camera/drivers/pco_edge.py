@@ -17,6 +17,25 @@ from ...safe_io import check_stack_memory
 from ..payload import CameraPayload
 
 
+# pco.edge 5.5 hardware I/O lines, by zero-based SDK index. HWIO 1 (exposure
+# trigger) and HWIO 2 (acquire enable) are inputs that decide which frames are
+# acquired; a shutter switch restores and verifies them exactly. HWIO 3 (Status
+# Busy) and HWIO 4 (Status Expos) are camera status outputs whose options depend
+# on the shutter mode (e.g. exposure-signal timing exists only in Rolling
+# Shutter). Every reconnect resets them to the camera's defaults, and this
+# software never configures them, so a switch keeps the new mode's own output
+# setting (as a fresh connect() would) and reports any difference instead.
+# Fail closed: only these named outputs are exempt; any other line is
+# restored and verified exactly, like the inputs.
+HWIO_INPUT_LINES = (0, 1)
+HWIO_OUTPUT_LINES = (2, 3)
+HWIO_SIGNAL_KEYS = ("enabled", "type", "polarity", "filter", "selected", "parameter")
+
+
+def _fields(signal: Dict[str, Any], keys) -> Dict[str, Any]:
+    """Return only the named HWIO fields, for readable error messages."""
+    return {key: signal.get(key) for key in keys}
+
 PCO_FIFO_BUFFER_BYTES = 256 * 2**20
 PCO_FIFO_MAX_FRAMES = 1024
 
@@ -491,12 +510,17 @@ class PcoEdgeCamera(BaseCamera):
             actual_exposure = actual["exposure"] * units[actual["exposure timebase"]]
             if not math.isclose(actual_exposure, expected_exposure, rel_tol=0, abs_tol=1e-12):
                 raise RuntimeError("Exposure changed while restoring camera delay.")
-        keys = ("enabled", "type", "polarity", "filter", "selected", "parameter")
         for index, expected in enumerate(saved["signals"]):
-            sdk.set_hwio_signal(index, *(expected[key] for key in keys))
+            if index in HWIO_OUTPUT_LINES:
+                continue  # Status output: keep the new mode's camera setting.
+            sdk.set_hwio_signal(index, *(expected[key] for key in HWIO_SIGNAL_KEYS))
             actual = sdk.get_hwio_signal(index)
-            if any(actual.get(key) != expected[key] for key in keys):
-                raise RuntimeError(f"HWIO {index + 1} changed after shutter reboot.")
+            changed = [key for key in HWIO_SIGNAL_KEYS if actual.get(key) != expected[key]]
+            if changed:
+                raise RuntimeError(
+                    f"HWIO {index + 1} input {', '.join(changed)} changed after shutter reboot: "
+                    f"expected {_fields(expected, changed)}, camera reports {_fields(actual, changed)}."
+                )
         if saved["signals"] or timing is not None:
             sdk.arm_camera()
 
@@ -507,6 +531,9 @@ class PcoEdgeCamera(BaseCamera):
         All requested settings use exact comparison except seconds tolerances;
         ``exposure`` is the requested value, so the armed readback may differ
         by the camera's timing-grid rounding (``EXPOSURE_READBACK_TOLERANCE_S``).
+        HWIO inputs must match exactly. HWIO status outputs keep the new mode's
+        camera setting; their differences from before the switch are returned
+        as a list of ``{"line": n, field: (before, after), ...}`` for the log.
         """
         if self.get_roi() != roi or self.get_trigger_mode() != trigger:
             raise RuntimeError("ROI/trigger changed during final shutter verification.")
@@ -528,11 +555,21 @@ class PcoEdgeCamera(BaseCamera):
             if not math.isclose(timing["delay"] * units[timing["delay timebase"]],
                                 old["delay"] * units[old["delay timebase"]], rel_tol=0, abs_tol=1e-12):
                 raise RuntimeError("Delay changed during final shutter verification.")
-        keys = ("enabled", "type", "polarity", "filter", "selected", "parameter")
+        output_changes = []
         for index, expected in enumerate(saved["signals"]):
             actual = self._cam.sdk.get_hwio_signal(index)
-            if any(actual.get(key) != expected[key] for key in keys):
-                raise RuntimeError(f"HWIO {index + 1} changed during final shutter verification.")
+            changed = [key for key in HWIO_SIGNAL_KEYS if actual.get(key) != expected[key]]
+            if not changed:
+                continue
+            if index not in HWIO_OUTPUT_LINES:
+                raise RuntimeError(
+                    f"HWIO {index + 1} input {', '.join(changed)} changed during final shutter "
+                    f"verification: expected {_fields(expected, changed)}, "
+                    f"camera reports {_fields(actual, changed)}."
+                )
+            output_changes.append({"line": index + 1,
+                                   **{key: (expected[key], actual.get(key)) for key in changed}})
+        return output_changes
 
     def set_readout_mode(self, mode: ReadoutMode) -> None:
         """Switch the sensor readout mode via the PCO SDK.
@@ -545,6 +582,10 @@ class PcoEdgeCamera(BaseCamera):
           5. Calls ``connect()`` to reopen and reconfigure the camera.
 
         After this returns the camera is fully operational in the new mode.
+        The requested exposure, ROI, trigger, delay, SDK configuration and the
+        HWIO inputs (trigger, acquire enable) are restored and verified. HWIO
+        status outputs keep the new mode's camera setting; differences are in
+        ``last_mode_switch_output_changes``.
 
         Args:
             mode: ROLLING_SHUTTER (1), GLOBAL_SHUTTER (2), or GLOBAL_RESET (4).
@@ -567,6 +608,7 @@ class PcoEdgeCamera(BaseCamera):
 
         started = time.perf_counter()
         self.last_mode_switch_timing = {}
+        self.last_mode_switch_output_changes = []
         current = self.get_readout_mode()
         if current == mode:
             return   # Already in requested mode; skip reboot
@@ -640,7 +682,7 @@ class PcoEdgeCamera(BaseCamera):
                     self._cam.auto_exposure_off()
                 if self._cam._auto_exp_state != enabled:
                     raise RuntimeError("Auto exposure state changed after shutter reboot.")
-            self._verify_reboot_settings(saved, previous_roi, previous_trigger, exposure)
+            output_changes = self._verify_reboot_settings(saved, previous_roi, previous_trigger, exposure)
             actual_setup = self._cam.sdk.get_camera_setup()["setup"][0]
             if int(actual_setup) != mode.value:
                 raise RuntimeError(
@@ -653,6 +695,7 @@ class PcoEdgeCamera(BaseCamera):
             ) from exc
 
         self._readout_mode = mode
+        self.last_mode_switch_output_changes = output_changes
         self.last_mode_switch_timing["restore_and_verify_s"] = time.perf_counter() - phase
         self.last_mode_switch_timing["total_s"] = time.perf_counter() - started
 

@@ -38,7 +38,7 @@ frame's `exposure_s`) is the exposure the camera actually used: its SDK readback
 after arming. The pco.edge rounds the request onto its sensor timing grid when
 armed, so this can be slightly shorter than the value typed in the GUI, which is
 stored as `exposure_time_requested_s` (additive; older files lack it). The
-driver accepts a difference of at most 25 µs. Each frame's JSON record also
+driver accepts a difference of at most 56 µs (two slow-scan line times). Each frame's JSON record also
 contains its timestamp source: the camera SDK when available, or an explicitly
 marked host/simulated fallback. A scan parameter's unit is currently part of
 its display name, such as `Delay Stage (mm)`; a dedicated machine-readable
