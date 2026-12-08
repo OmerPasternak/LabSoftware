@@ -547,10 +547,48 @@ def test_restored_exposure_does_not_lose_sdk_ticks(monkeypatch, exposure):
     assert camera.state_unknown
 
 
+ARM_GRID_NS = {1: 9_000, 2: 13_000}  # Fake per-mode sensor timing grid (rolling, global).
+
+
+def _connected_fake(monkeypatch):
+    fake = FakePcoCamera("USB 3.0")
+    monkeypatch.setattr(pco_edge, "pco", SimpleNamespace(Camera=lambda **_: fake))
+    monkeypatch.setattr(pco_edge, "PCO_AVAILABLE", True)
+    camera = pco_edge.PcoEdgeCamera(serial="12345")
+    camera.connect()
+    return fake, camera
+
+
+def test_exposure_rounded_on_arm_within_tolerance_is_accepted(monkeypatch):
+    """Lab 2026-12-08: a 500 us request read back as 488.186 us after arming."""
+    fake, camera = _connected_fake(monkeypatch)
+    fake.sdk.arm_camera = lambda: setattr(fake, "exposure_time", 488_186e-9)
+    camera.set_exposure_time(0.0005)
+    assert camera.get_exposure_time() == 488_186e-9
+    assert camera.get_requested_exposure_time() == 0.0005
+    assert not camera.state_unknown
+
+
+def test_exposure_changed_on_arm_beyond_tolerance_is_an_error(monkeypatch):
+    fake, camera = _connected_fake(monkeypatch)
+    tolerance = pco_edge.PcoEdgeCamera.EXPOSURE_READBACK_TOLERANCE_S
+    fake.sdk.arm_camera = lambda: setattr(fake, "exposure_time", fake.exposure_time - 1.2 * tolerance)
+    with pytest.raises(RuntimeError, match="differs from request"):
+        camera.set_exposure_time(0.001)
+    assert camera.state_unknown
+    assert camera.get_requested_exposure_time() == 0.01  # Rejected request is not kept.
+
+
 @pytest.mark.parametrize("fault", [None, "delay", "signal", "metadata", "final_arm"])
 @pytest.mark.parametrize("auto_enabled", [False, True])
-def test_shutter_reboot_restores_settings_and_raw_image(monkeypatch, fault, auto_enabled):
-    """Model a real SDK reset on every reopen, including input polarity and delay."""
+@pytest.mark.parametrize("requested", [0.0005, 0.0006])
+def test_shutter_reboot_restores_settings_and_raw_image(monkeypatch, fault, auto_enabled, requested):
+    """Model a real SDK reset on every reopen, including input polarity and delay.
+
+    Arming rounds exposure down onto a mode-specific grid, as the pco.edge does
+    (lab: 500 us -> 488.186 us); the switch must restore the request, not the
+    rounded readback, even when that readback is below the 0.5 ms minimum.
+    """
     import copy
     created = []
     class ResetCamera(FakePcoCamera):
@@ -594,6 +632,11 @@ def test_shutter_reboot_restores_settings_and_raw_image(monkeypatch, fault, auto
         fake.sdk.set_hwio_signal = signal
         def arm():
             fake.sdk.armed = True
+            units = {"ns": 1, "us": 1_000, "ms": 1_000_000}
+            ns = fake.timing["exposure"] * units[fake.timing["exposure timebase"]]
+            ns -= ns % ARM_GRID_NS[fake.sdk.setup]
+            fake.timing.update(exposure=ns, **{"exposure timebase": "ns"})
+            fake.exposure_time = ns * 1e-9
             if fault == "final_arm" and len(created) > 1 and fake.sdk.trigger_mode != "auto sequence":
                 fake.signals[1]["polarity"] = "low level"
         fake.sdk.arm_camera = arm
@@ -621,11 +664,14 @@ def test_shutter_reboot_restores_settings_and_raw_image(monkeypatch, fault, auto
             camera.set_readout_mode(pco_edge.ReadoutMode.GLOBAL_SHUTTER)
         assert camera.state_unknown
         return
-    camera._exposure_time_s = .02  # SDK .01 s readback is authoritative, not this stale cache.
+    camera.set_exposure_time(requested)
+    assert camera.get_exposure_time() < requested  # Rounded down on arm.
     image = np.arange(1024, dtype=np.uint16).reshape(16, 64)
     image[0, 0] = 65535
     for mode in (pco_edge.ReadoutMode.GLOBAL_SHUTTER, pco_edge.ReadoutMode.ROLLING_SHUTTER):
         camera.set_readout_mode(mode)
+        expected_ns = round(requested * 1e9)
+        expected_ns -= expected_ns % ARM_GRID_NS[mode.value]
         assert camera._cam.signal == expected_signal
         assert camera._cam.signals == expected_signals
         assert camera._cam._auto_exp_state == auto_enabled
@@ -635,13 +681,15 @@ def test_shutter_reboot_restores_settings_and_raw_image(monkeypatch, fault, auto
         assert camera._cam.timing["delay"] == 1234
         assert camera.get_roi() == expected_roi
         assert camera.get_trigger_mode() == pco_edge.TriggerMode.EXTERNAL_EXPOSURE_START
-        assert camera.get_exposure_time() == pytest.approx(.01)
+        assert camera.get_requested_exposure_time() == requested
+        assert camera.get_exposure_time() == pytest.approx(expected_ns * 1e-9, rel=0, abs=1e-15)
         assert camera._cam.configuration["metadata"] == "on"
         camera._cam.image = lambda **_: (image.copy(), {"recorder image number": 8})
         camera.start_live()
-        frame, _ = camera.acquire_live_frame()
+        frame, metadata = camera.acquire_live_frame()
         camera.stop_live()
         np.testing.assert_array_equal(frame, image)
+        assert metadata["exposure_s"] == camera.get_exposure_time()  # Actual, not requested.
         assert set(camera.last_mode_switch_timing) >= {"reboot_wait_s", "reconnect_s", "restore_and_verify_s", "total_s"}
     assert len(created) == 3
     camera.close()

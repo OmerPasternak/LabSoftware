@@ -56,7 +56,7 @@ def find_root() -> Path:
 ROOT = find_root()
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
-from hhg_control.drivers.base_camera import ReadoutMode, TriggerMode
+from hhg_control.drivers.base_camera import BaseCamera, ReadoutMode, TriggerMode
 from hhg_control.drivers.camera_defaults import DEFAULT_CAMERA_SERIAL
 from hhg_control.drivers.mock_camera import MockPcoCamera
 from hhg_control.sequencer.scan_manager import AcquisitionAborted, CameraScanManager
@@ -101,9 +101,10 @@ class Settings:
 
 CONFIG = Settings()
 
-# Camera timing is quantized by the hardware/SDK. Accept readbacks within one
-# microsecond while still reporting and saving the exact applied value.
-EXPOSURE_READBACK_ABS_TOL_S = 1e-6
+# Camera timing is quantized by the hardware/SDK (arming rounds exposure onto
+# the sensor grid). Use the driver's single tolerance while still reporting and
+# saving the exact applied value.
+EXPOSURE_READBACK_ABS_TOL_S = BaseCamera.EXPOSURE_READBACK_TOLERANCE_S
 
 
 def require(condition: bool, message: str) -> None:

@@ -2628,12 +2628,13 @@ class CameraMainWindow(QMainWindow):
         self.active_exposure_task.start()
 
     def _on_exposure_applied(self, exposure_s: float) -> None:
-        """Display verified exposure seconds and retain a command record."""
+        """Show the requested exposure; log it with the camera's armed readback (s)."""
         self._exposure_change_succeeded = True
+        requested_s = self.camera.get_requested_exposure_time()
         self.spn_exposure.blockSignals(True)
-        self.spn_exposure.setValue(exposure_s * 1000)
+        self.spn_exposure.setValue(requested_s * 1000)
         self.spn_exposure.blockSignals(False)
-        self._append_log(f"[EXPOSURE] Camera confirmed {exposure_s:.6f} s.")
+        self._append_log(f"[EXPOSURE] Requested {requested_s:.6f} s; camera runs at {exposure_s:.6f} s.")
 
     def _on_exposure_error(self, error: str) -> None:
         """Report failed readback; do not automatically resume acquisition."""

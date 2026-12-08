@@ -57,6 +57,12 @@ class BaseCamera(ABC):
 
     MIN_EXPOSURE_S: float = 0.0005  # 500 microseconds
     MAX_EXPOSURE_S: float = 2.0     # pco.edge 5.5 USB rolling/global-reset limit
+    # Largest accepted difference, in seconds, between the requested exposure
+    # and the camera's readback after arming. The pco.edge rounds exposure
+    # onto its sensor timing grid when armed, and the grid differs between
+    # shutter modes (lab check 2026-12-08: 500 us read back as 488.186 us in
+    # Rolling Shutter). The safe limits above apply to the requested value.
+    EXPOSURE_READBACK_TOLERANCE_S: float = 25e-6
 
     def __init__(self) -> None:
         self._is_connected: bool = False
@@ -114,6 +120,31 @@ class BaseCamera(ABC):
                 f"Requested exposure time {exposure_s * 1e3:.2f} ms is outside "
                 f"safe limits [{minimum * 1e3:.2f} ms, "
                 f"{maximum * 1e3:.2f} ms]."
+            )
+
+    def get_requested_exposure_time(self) -> float:
+        """Return the last accepted exposure request in seconds.
+
+        This is the value checked against the safe limits and restored after a
+        reconnect or shutter-mode switch. ``get_exposure_time()`` returns what
+        the camera actually uses, which may differ by up to
+        ``EXPOSURE_READBACK_TOLERANCE_S``.
+        """
+        return self._exposure_time_s
+
+    def check_exposure_readback(self, actual_s: float, requested_s: float,
+                                when: str = "after arming") -> None:
+        """Raise if the camera's exposure readback is too far from the request.
+
+        Both values are seconds. Differences up to
+        ``EXPOSURE_READBACK_TOLERANCE_S`` are the camera's own timing-grid
+        rounding and are accepted; NaN or anything larger is an error.
+        """
+        tolerance = self.EXPOSURE_READBACK_TOLERANCE_S
+        if not abs(float(actual_s) - float(requested_s)) <= tolerance:
+            raise RuntimeError(
+                f"Exposure readback {float(actual_s):.9f} s {when} differs from request "
+                f"{float(requested_s):.9f} s by more than {tolerance * 1e6:g} us."
             )
 
     def get_exposure_limits(self) -> tuple[float, float]:

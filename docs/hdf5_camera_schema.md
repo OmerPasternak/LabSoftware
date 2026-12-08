@@ -33,7 +33,12 @@ fails the step and retains a `.partial` file rather than silently dropping frame
 Root attributes include `schema_version`, `complete`, `frames_written`,
 `experiment_name`, `run_id`, `scan_step_index`, `scan_parameter_name`,
 `scan_parameter_value`, `exposure_time_s`, `roi_bounds`, camera identity,
-readout mode, and an acquisition UTC timestamp. Each frame's JSON record also
+readout mode, and an acquisition UTC timestamp. `exposure_time_s` (and each
+frame's `exposure_s`) is the exposure the camera actually used: its SDK readback
+after arming. The pco.edge rounds the request onto its sensor timing grid when
+armed, so this can be slightly shorter than the value typed in the GUI, which is
+stored as `exposure_time_requested_s` (additive; older files lack it). The
+driver accepts a difference of at most 25 µs. Each frame's JSON record also
 contains its timestamp source: the camera SDK when available, or an explicitly
 marked host/simulated fallback. A scan parameter's unit is currently part of
 its display name, such as `Delay Stage (mm)`; a dedicated machine-readable

@@ -185,6 +185,7 @@ class CameraScanManager:
         """
         if context is None and hasattr(camera, "sensor"):
             context = {"camera": camera.sensor, "roi_bounds": camera.roi, "exposure_time_s": camera.exposure,
+                       "exposure_time_requested_s": camera.requested_exposure,
                        "readout_mode": camera.readout.name, "trigger_mode": camera.trigger.value}
         journal = RecoveryJournal(origin, reason, context)
         for payload in local:
@@ -265,12 +266,15 @@ class CameraScanManager:
                 raise RuntimeError("Shutter readback differs from request.")
 
     def set_exposure_time(self, exposure_s: float) -> float:
-        """Configure exposure seconds while idle, returning verified readback."""
+        """Configure exposure seconds while idle, returning the camera's armed readback.
+
+        The readback may differ from the request by the camera's timing-grid
+        rounding, up to the driver's ``EXPOSURE_READBACK_TOLERANCE_S``.
+        """
         with self._operation("CONFIGURING"), self._camera_lock:
             self.camera.set_exposure_time(exposure_s)
             actual = self.camera.get_exposure_time()
-            if not math.isclose(actual, exposure_s, rel_tol=1e-5, abs_tol=1e-9):
-                raise RuntimeError("Exposure readback differs from request.")
+            self.camera.check_exposure_readback(actual, exposure_s)
             return actual
 
     def disconnect(self) -> None:
@@ -460,6 +464,7 @@ class CameraScanManager:
                 "scan_parameter_setpoint_value": float(param_value),
                 "exposure_time_s": float(exposure_s),
                 "exposure_duration_seconds": float(exposure_s),
+                "exposure_time_requested_s": float(self.camera.get_requested_exposure_time()),
                 "num_frames": int(num_frames),
                 "frame_accumulation_count": int(num_frames),
                 "frames_written": 0,

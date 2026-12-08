@@ -48,6 +48,7 @@ def test_scan_step_hdf5_output(tmp_path):
         assert h5f.attrs["scan_parameter_display_name"] == "delay_ps"
         assert pytest.approx(h5f.attrs["scan_parameter_setpoint_value"], 1e-4) == 1.525
         assert pytest.approx(h5f.attrs["exposure_duration_seconds"], 1e-4) == 0.005
+        assert h5f.attrs["exposure_time_requested_s"] == cam.get_requested_exposure_time()
         assert h5f.attrs["frame_accumulation_count"] == 4
         assert "pco.edge" in h5f.attrs["camera_manufacturer_and_model"]
 

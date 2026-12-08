@@ -74,6 +74,9 @@ class PcoEdgeCamera(BaseCamera):
         self._info: Dict[str, Any] = {}
         self._description: Dict[str, Any] = {}
         self._mode_pixel_rates = {}
+        # Armed exposure readback (s), read once when each recording starts and
+        # copied into every frame's metadata; avoids an SDK query per frame.
+        self._recording_exposure_s = self._exposure_time_s
 
     @property
     def yields_owned_batches(self) -> bool:
@@ -136,6 +139,7 @@ class PcoEdgeCamera(BaseCamera):
                 if getattr(self._cam, "is_recording", False):
                     raise RuntimeError("Camera still reports recording after stop.")
                 stopped = True
+                self._live_active = False  # Verified stopped; allow disconnect defaults.
             except Exception as exc:
                 errors.append(f"stop: {exc}")
             if stopped and self._is_connected:
@@ -146,11 +150,10 @@ class PcoEdgeCamera(BaseCamera):
                     self.set_exposure_time(DISCONNECT_EXPOSURE_S)
                     if self.get_readout_mode() != ReadoutMode.ROLLING_SHUTTER:
                         raise RuntimeError("Rolling Shutter readback did not match.")
-                    if not math.isclose(
+                    self.check_exposure_readback(
                         self.get_exposure_time(), DISCONNECT_EXPOSURE_S,
-                        rel_tol=1e-5, abs_tol=1e-9,
-                    ):
-                        raise RuntimeError("100 ms exposure readback did not match.")
+                        when="for the 100 ms disconnect default",
+                    )
                 except Exception as exc:
                     errors.append(f"disconnect defaults: {exc}")
             try:
@@ -176,12 +179,21 @@ class PcoEdgeCamera(BaseCamera):
         return minimum, maximum
 
     def set_exposure_time(self, exposure_s: float) -> None:
-        """Set and verify seconds within model/mode/SDK limits while idle."""
+        """Set exposure seconds while idle, arm the camera and verify the readback.
+
+        The safe limits apply to the requested value. Arming lets the camera
+        round the exposure onto its sensor timing grid (e.g. 500 us became
+        488.186 us in Rolling Shutter), so the armed readback may differ from
+        the request by at most ``EXPOSURE_READBACK_TOLERANCE_S``. The request
+        is remembered and is what ``connect()`` and a shutter-mode switch
+        restore; ``get_exposure_time()`` returns the armed value that saved
+        files record.
+        """
         if self._readout_mode == ReadoutMode.GLOBAL_SHUTTER and exposure_s > 0.1:
             raise CameraSafetyError("Global Shutter exposure must be at most 0.1 s (100 ms).")
         self.validate_exposure_time(exposure_s)
         if self._cam is not None:
-            if getattr(self._cam, "is_recording", False):
+            if getattr(self._cam, "is_recording", False) or getattr(self, "_live_active", False):
                 raise RuntimeError("Stop recording before changing exposure.")
             try:
                 # PCO 2.2.1 truncates seconds to integer ns/us/ms. A value
@@ -201,17 +213,24 @@ class PcoEdgeCamera(BaseCamera):
                     sdk.set_delay_exposure_time(timing["delay"], timing["delay timebase"], count, unit)
                 else:
                     self._cam.exposure_time = float(exposure_s)
-                actual = float(self._cam.exposure_time)
-                if not math.isclose(actual, exposure_s, rel_tol=1e-5, abs_tol=1e-9):
-                    raise RuntimeError(f"Exposure readback {actual} s differs from request {exposure_s} s.")
+                # Before arming, the SDK reports exactly what was written.
+                written = float(self._cam.exposure_time)
+                if not math.isclose(written, exposure_s, rel_tol=1e-5, abs_tol=1e-9):
+                    raise RuntimeError(f"Exposure readback {written} s differs from request {exposure_s} s.")
+                if callable(getattr(sdk, "arm_camera", None)):
+                    sdk.arm_camera()
+                self.check_exposure_readback(float(self._cam.exposure_time), exposure_s)
             except Exception:
                 self.state_unknown = True
                 raise
-            self._exposure_time_s = actual
-        else:
-            self._exposure_time_s = float(exposure_s)
+        self._exposure_time_s = float(exposure_s)
 
     def get_exposure_time(self) -> float:
+        """Return the exposure seconds the camera actually uses (SDK readback).
+
+        After arming this can differ slightly from the request; see
+        ``get_requested_exposure_time()``.
+        """
         if self._cam is not None:
             return float(self._cam.exposure_time)
         return self._exposure_time_s
@@ -466,7 +485,11 @@ class PcoEdgeCamera(BaseCamera):
             actual_delay = actual["delay"] * units[actual["delay timebase"]]
             if not math.isclose(actual_delay, expected_delay, rel_tol=0, abs_tol=1e-12):
                 raise RuntimeError("Camera delay changed after shutter reboot.")
-            if not math.isclose(self.get_exposure_time(), self._exposure_time_s, rel_tol=0, abs_tol=1e-9):
+            # The delay write re-sends the current exposure ticks, so those must
+            # not change. Closeness to the request is checked after the final arm.
+            expected_exposure = current["exposure"] * units[current["exposure timebase"]]
+            actual_exposure = actual["exposure"] * units[actual["exposure timebase"]]
+            if not math.isclose(actual_exposure, expected_exposure, rel_tol=0, abs_tol=1e-12):
                 raise RuntimeError("Exposure changed while restoring camera delay.")
         keys = ("enabled", "type", "polarity", "filter", "selected", "parameter")
         for index, expected in enumerate(saved["signals"]):
@@ -481,12 +504,14 @@ class PcoEdgeCamera(BaseCamera):
         """Check the complete restored configuration after the final SDK arm.
 
         Later setters/arm calls must not invalidate earlier successful readbacks.
-        All requested settings use exact comparison except seconds tolerances.
+        All requested settings use exact comparison except seconds tolerances;
+        ``exposure`` is the requested value, so the armed readback may differ
+        by the camera's timing-grid rounding (``EXPOSURE_READBACK_TOLERANCE_S``).
         """
         if self.get_roi() != roi or self.get_trigger_mode() != trigger:
             raise RuntimeError("ROI/trigger changed during final shutter verification.")
-        if not math.isclose(self.get_exposure_time(), exposure, rel_tol=0, abs_tol=1e-9):
-            raise RuntimeError("Exposure changed during final shutter verification.")
+        self.check_exposure_readback(self.get_exposure_time(), exposure,
+                                     when="during final shutter verification")
         actual = self._cam.configuration
         if saved.get("expected_pixel_rate") is not None and actual.get("pixel rate") != saved["expected_pixel_rate"]:
             raise RuntimeError("Pixel rate changed during final shutter verification.")
@@ -533,10 +558,12 @@ class PcoEdgeCamera(BaseCamera):
             raise ValueError("mode must be a ReadoutMode value.")
         if self._cam is None:
             raise RuntimeError("Camera is not connected — cannot change readout mode.")
-        exposure = self.get_exposure_time()
-        if mode == ReadoutMode.GLOBAL_SHUTTER and exposure > 0.1:
+        # Restore the user's request, not the armed readback: each shutter mode
+        # rounds exposure onto its own timing grid, so re-applying a rounded
+        # value could drift or fall below the safe minimum.
+        exposure = self.get_requested_exposure_time()
+        if mode == ReadoutMode.GLOBAL_SHUTTER and max(exposure, self.get_exposure_time()) > 0.1:
             raise CameraSafetyError("Reduce exposure to at most 0.1 s before Global Shutter.")
-        self._exposure_time_s = exposure
 
         started = time.perf_counter()
         self.last_mode_switch_timing = {}
@@ -647,6 +674,7 @@ class PcoEdgeCamera(BaseCamera):
         roi = self.get_roi()
         check_stack_memory(num_frames, roi[3] - roi[1], roi[2] - roi[0])
         try:
+            self._recording_exposure_s = self.get_exposure_time()
             self._cam.record(number_of_images=num_frames, mode="sequence")
             raw_images, metadata_list = self._cam.images()
             if len(raw_images) != num_frames or len(metadata_list) != num_frames:
@@ -712,7 +740,7 @@ class PcoEdgeCamera(BaseCamera):
         return frame, {
             "frame_id": frame_id, "camera_timestamp": cam_time, "camera_time_str": time_text,
             "timestamp_source": timestamp_source, "host_frame_read_monotonic_ns": time.perf_counter_ns(),
-            "raw_meta": str(raw_meta), "exposure_s": self._exposure_time_s, "roi": roi,
+            "raw_meta": str(raw_meta), "exposure_s": self._recording_exposure_s, "roi": roi,
         }
 
     def _stop_recording(self):
@@ -766,6 +794,7 @@ class PcoEdgeCamera(BaseCamera):
             fifo_size = _fifo_buffer_frames(num_frames, height, width)
             self.last_fifo_capacity_frames = fifo_size
             self.last_fifo_capacity_bytes = fifo_size * height * width * 2
+            self._recording_exposure_s = self.get_exposure_time()
             self._cam.record(number_of_images=fifo_size, mode="fifo")
             # pco.Camera.configuration queries several SDK settings. Read the
             # ROI once for the sequence rather than doing those calls per frame.
@@ -846,6 +875,7 @@ class PcoEdgeCamera(BaseCamera):
             raise ValueError("The PCO ring buffer requires at least 4 images.")
         if getattr(self, "_live_active", False):
             return
+        self._recording_exposure_s = self.get_exposure_time()
         self._cam.record(number_of_images=buffer_size, mode="ring buffer")
         self._live_active = True
 
@@ -864,7 +894,7 @@ class PcoEdgeCamera(BaseCamera):
             "camera_time_str": time_text,
             "timestamp_source": timestamp_source,
             "raw_meta": str(meta),
-            "exposure_s": self._exposure_time_s,
+            "exposure_s": self._recording_exposure_s,
             "roi": self.get_roi(),
         }
 

@@ -59,6 +59,7 @@ class BufferedCamera:
         self.sensor = camera.get_sensor_info()
         self.roi = camera.get_roi()
         self.exposure = camera.get_exposure_time()
+        self.requested_exposure = camera.get_requested_exposure_time()
         self.readout = camera.get_readout_mode()
         self.trigger = camera.get_trigger_mode()
         self.trigger_input = None
@@ -119,6 +120,10 @@ class BufferedCamera:
     def get_exposure_time(self):
         """Return cached exposure seconds without concurrent SDK access."""
         return self.exposure
+
+    def get_requested_exposure_time(self):
+        """Return the cached exposure request in seconds (may differ from readback)."""
+        return self.requested_exposure
 
     def get_readout_mode(self):
         """Preserve the actual shutter mode; never force a mode for speed."""
