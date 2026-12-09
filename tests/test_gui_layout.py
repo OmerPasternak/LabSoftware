@@ -94,7 +94,7 @@ def test_full_frame_and_color_scale_fit_when_window_resizes():
     window = CameraMainWindow()
     try:
         window.show()
-        assert (window.width(), window.height()) == (1254, 580)
+        assert (window.width(), window.height()) == (1254, 670)
         assert not window.grp_color_scale.isVisible()
         assert not window.spn_clim_high.isVisible()
         assert not window.spn_clim_low.isVisible()
@@ -102,7 +102,7 @@ def test_full_frame_and_color_scale_fit_when_window_resizes():
         window._update_display(frame, {"roi": (0, 0, 2560, 2160)})
         assert window.grp_color_scale.isVisible()
 
-        for width, height in ((1254, 580), (1400, 650), (1600, 750)):
+        for width, height in ((1254, 670), (1400, 720), (1600, 800)):
             window.resize(width, height)
             app.processEvents()
             assert window.width() == width

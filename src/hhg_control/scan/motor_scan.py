@@ -189,9 +189,12 @@ def run_motor_camera_scan(
     on_step_start: Optional[Callable[[int, float], None]] = None,
     motor_source: str = "unknown",
     clock_ns: Callable[[], int] = time.perf_counter_ns,
+    measurement_attrs: Optional[dict[str, Any]] = None,
 ) -> Iterator[tuple[int, float, Path, np.ndarray, dict[str, Any]]]:
     """Run a stop-and-go scan; yield ``(step, setpoint_mm, file, last_frame, motor_metadata)``.
 
+    ``measurement_attrs`` (the operator's scan metadata) are written unchanged
+    as root attributes in every step file, next to the motor attributes.
     ``scan_manager`` is a connected ``CameraScanManager``; ``motor`` is a
     connected ``MotorSequencer``. The camera's ROI, exposure and trigger mode
     are whatever is configured and verified before the call; they are not
@@ -317,6 +320,7 @@ def run_motor_camera_scan(
         on_step_start=move,
         abort_check=abort,
         run_id=run_id,
+        measurement_attrs=measurement_attrs,
         continuous=False,
         preview=preview,
         step_attrs=attrs_before,

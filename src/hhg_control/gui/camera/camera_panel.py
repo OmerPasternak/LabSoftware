@@ -17,13 +17,13 @@ from datetime import datetime
 import numpy as np
 
 from PyQt6 import sip
-from PyQt6.QtCore import Qt, QPointF, QEvent, QProcess, QProcessEnvironment, QTimer
+from PyQt6.QtCore import Qt, QPointF, QEvent, QProcess, QProcessEnvironment, QSettings, QTimer
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGroupBox, QLabel, QLineEdit, QDoubleSpinBox, QSpinBox,
     QAbstractSpinBox, QPushButton, QFileDialog, QTextEdit, QMessageBox,
-    QGridLayout, QFrame, QSizePolicy, QComboBox, QCheckBox
+    QGridLayout, QFrame, QSizePolicy, QComboBox, QCheckBox, QPlainTextEdit
 )
 
 import matplotlib
@@ -38,6 +38,12 @@ from hhg_control.camera.drivers.mock_camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager, new_measurement_folder
 from hhg_control.project_paths import project_root
 from hhg_control.safe_io import filesystem_path
+from hhg_control.scan.scan_metadata import (
+    SCAN_METADATA_FIELDS,
+    SIDECAR_NAME,
+    scan_metadata_attrs,
+    write_scan_metadata_sidecar,
+)
 from .workers import (
     CameraConnectTask,
     CameraDisconnectTask,
@@ -159,10 +165,15 @@ class ColorScaleControls(QFrame):
 class CameraMainWindow(QMainWindow):
     """Primary Application Window for HHG Laboratory Camera Control."""
 
-    def __init__(self) -> None:
+    def __init__(self, metadata_settings: Optional[QSettings] = None) -> None:
+        """``metadata_settings`` remembers the Scan metadata fields between
+        sessions; only ``main()`` passes one, so tests never touch the lab's
+        remembered values."""
         super().__init__()
         self.setWindowTitle("HHG Attosecond Lab - pco.edge 5.5 Camera Controller & Sequencer")
-        self.resize(1254, 580)
+        # 670 px tall: room for the Scan metadata group under the image.
+        self.resize(1254, 670)
+        self._metadata_settings = metadata_settings
 
         # Instrumentation layer
         self.camera: BaseCamera = MockPcoCamera()
@@ -270,6 +281,7 @@ class CameraMainWindow(QMainWindow):
         self._scan_preview_timer.timeout.connect(self._poll_measurement_preview)
 
         self._build_ui()
+        self._restore_scan_metadata()
         # Block competing edits without greying out the entire settings area.
         inputs = (self.spn_exposure, self.cmb_readout_mode, self.chk_external_trigger,
                   self.cmb_camera_source, self.spn_roi_x0, self.spn_roi_x1,
@@ -480,6 +492,7 @@ class CameraMainWindow(QMainWindow):
         # Reserve both lines so changing numbers/warnings cannot relayout the window.
         self.lbl_intensity_metrics.setFixedHeight(max(36, 2 * self.lbl_intensity_metrics.fontMetrics().lineSpacing() + 8))
         left_pane.addWidget(self.lbl_intensity_metrics)
+        left_pane.addWidget(self._build_scan_metadata_group())
         left_pane.addStretch(1)
         root_layout.addLayout(left_pane, stretch=2)
 
@@ -812,6 +825,77 @@ class CameraMainWindow(QMainWindow):
 
         self._update_progress_display()
         self._on_scan_axis_changed()
+
+    def _build_scan_metadata_group(self) -> QGroupBox:
+        """Build the LabVIEW "Scan metadata" box: free text saved with every measurement.
+
+        Same field names and order as the LabVIEW front panel. When a
+        measurement starts, each value is written as a ``meta_*`` root
+        attribute in every step file and once in the folder's
+        ``scan_metadata.txt``. The fields are locked while a scan runs.
+        """
+        group = QGroupBox("Scan metadata")
+        group.setFixedWidth(636)
+        grid = QGridLayout(group)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(2)
+        grid.setContentsMargins(6, 8, 6, 6)
+
+        self.scan_metadata_inputs: dict[str, QLineEdit | QPlainTextEdit] = {}
+        single_line = [field for field in SCAN_METADATA_FIELDS if not field.multiline]
+        rows = (len(single_line) + 1) // 2
+        # Two label/field columns (LabVIEW order runs down the first, then the
+        # second); Comments fills the third column.
+        for index, field in enumerate(single_line):
+            row, column = index % rows, (index // rows) * 2
+            edit = QLineEdit()
+            edit.setToolTip(f"Saved as {field.attribute} in every step file and in {SIDECAR_NAME}.")
+            label = QLabel(field.label)
+            label.setBuddy(edit)
+            grid.addWidget(label, row, column)
+            grid.addWidget(edit, row, column + 1)
+            self.scan_metadata_inputs[field.key] = edit
+        for field in SCAN_METADATA_FIELDS:
+            if not field.multiline:
+                continue
+            box = QPlainTextEdit()
+            box.setTabChangesFocus(True)
+            # The grid rows set its height, not the editor's large default size.
+            box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+            box.setToolTip(f"Saved as {field.attribute} in every step file and in {SIDECAR_NAME}.")
+            grid.addWidget(QLabel(field.label), 0, 4)
+            grid.addWidget(box, 1, 4, rows - 1, 1)
+            self.scan_metadata_inputs[field.key] = box
+        grid.setColumnStretch(1, 3)
+        grid.setColumnStretch(3, 3)
+        grid.setColumnStretch(4, 4)
+        return group
+
+    def _scan_metadata_values(self) -> dict[str, str]:
+        """Current Scan metadata text, keyed like ``SCAN_METADATA_FIELDS``."""
+        return {
+            key: widget.toPlainText() if isinstance(widget, QPlainTextEdit) else widget.text()
+            for key, widget in self.scan_metadata_inputs.items()
+        }
+
+    def _restore_scan_metadata(self) -> None:
+        """Fill the Scan metadata fields with the values of the last measurement."""
+        if self._metadata_settings is None:
+            return
+        for key, widget in self.scan_metadata_inputs.items():
+            value = str(self._metadata_settings.value(f"scan_metadata/{key}", "") or "")
+            if isinstance(widget, QPlainTextEdit):
+                widget.setPlainText(value)
+            else:
+                widget.setText(value)
+
+    def _remember_scan_metadata(self, values: dict[str, str]) -> None:
+        """Remember the values a measurement started with, for the next session."""
+        if self._metadata_settings is None:
+            return
+        for key, value in values.items():
+            self._metadata_settings.setValue(f"scan_metadata/{key}", value)
+        self._metadata_settings.sync()
 
     def _show_diagnostics(self) -> None:
         """Show and raise the reusable diagnostics window without blocking live acquisition."""
@@ -2734,7 +2818,8 @@ class CameraMainWindow(QMainWindow):
                 self.camera._trigger_mode, self._cached_roi(), self.spn_frames.value(),
                 self.spn_start_val.value(), self.spn_step_size.value(), self.spn_num_steps.value(),
                 self.txt_scan_param.text(), self.txt_file_header.text(),
-                os.path.normcase(os.path.abspath(os.path.expanduser(self.txt_storage_dir.text().strip()))))
+                os.path.normcase(os.path.abspath(os.path.expanduser(self.txt_storage_dir.text().strip()))),
+                tuple(self._scan_metadata_values().items()))
 
     def _toggle_measurement_scan(self) -> None:
         """Start scan, stop in-progress scan, or continue paused scan."""
@@ -2828,12 +2913,26 @@ class CameraMainWindow(QMainWindow):
             self._resume_live_if_scan_not_started()
             return
 
-        # Every measurement gets its own folder named after its header; a
-        # continued (paused) measurement keeps writing into the same folder.
+        scan_metadata = self._scan_metadata_values()
         try:
-            if start_step == 0 or self._measurement_dir is None:
+            measurement_attrs = scan_metadata_attrs(scan_metadata)
+        except (TypeError, ValueError) as exc:
+            message = f"Scan metadata cannot be saved: {exc}"
+            self._append_log(f"[SCAN BLOCKED] {message}")
+            QMessageBox.warning(self, "Scan Metadata", message)
+            self._resume_live_if_scan_not_started()
+            return
+
+        # Every measurement gets its own folder named after its header, with
+        # its scan metadata as text; a continued (paused) measurement keeps
+        # writing into the same folder.
+        new_folder = start_step == 0 or self._measurement_dir is None
+        try:
+            if new_folder:
                 self._measurement_dir = new_measurement_folder(
                     target_dir, self.txt_file_header.text().strip() or "HHG_Scan")
+                write_scan_metadata_sidecar(self._measurement_dir, scan_metadata,
+                                            run_id=self._current_run_id or "")
             self.scan_manager.set_storage_dir(self._measurement_dir)
         except OSError as exc:
             message = f"Cannot create the measurement folder in {target_dir}: {exc}"
@@ -2842,8 +2941,10 @@ class CameraMainWindow(QMainWindow):
             self._resume_live_if_scan_not_started()
             return
         self._configure_writer_memory()
-        if start_step == 0:
-            self._append_log(f"[SCAN] Saving this measurement in {self._measurement_dir}")
+        if new_folder:
+            self._remember_scan_metadata(scan_metadata)
+            self._append_log(f"[SCAN] Saving this measurement in {self._measurement_dir} "
+                             f"(scan metadata: {SIDECAR_NAME} and every step file)")
 
         self._scan_completed_successfully = False
         self._scan_preflight_failed = False
@@ -2891,6 +2992,7 @@ class CameraMainWindow(QMainWindow):
             motor=self.motor if motor_plan is not None else None,
             motor_plan=motor_plan,
             motor_source=self._motor_source or "unknown",
+            measurement_attrs=measurement_attrs,
         )
         self.active_scan_task.motor_step_recorded.connect(self._on_motor_step_recorded)
         self.active_scan_task.step_started.connect(self._on_scan_step_started)
@@ -2976,6 +3078,8 @@ class CameraMainWindow(QMainWindow):
         self.txt_storage_dir.setEnabled(not is_scanning)
         self.txt_file_header.setEnabled(not is_scanning)
         self.txt_scan_param.setEnabled(not is_scanning)
+        for widget in self.scan_metadata_inputs.values():
+            widget.setEnabled(not is_scanning)
         if is_scanning:
             self.btn_take_measurement.setText("Stop Measurement")
             self.btn_take_measurement.setStyleSheet(
@@ -3312,7 +3416,7 @@ CameraPanel = CameraMainWindow
 
 def main() -> None:
     app = QApplication(sys.argv)
-    window = CameraMainWindow()
+    window = CameraMainWindow(metadata_settings=QSettings("HHGControl", "Camera"))
     window.show()
     sys.exit(app.exec())
 

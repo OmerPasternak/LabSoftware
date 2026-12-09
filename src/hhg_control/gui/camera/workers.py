@@ -303,12 +303,16 @@ class ScanSequenceTask(QThread):
         motor=None,
         motor_plan=None,
         motor_source: str = "unknown",
+        measurement_attrs: dict | None = None,
     ) -> None:
         """Without ``motor`` the setpoints are labels only (one recording spans
         all files). With a connected ``MotorSequencer`` and a ``MotorScanPlan``
-        the stage moves to every setpoint before that step is recorded."""
+        the stage moves to every setpoint before that step is recorded.
+        ``measurement_attrs`` (the operator's scan metadata) are written as
+        root attributes in every step file."""
         super().__init__()
         self.motor, self.motor_plan, self.motor_source = motor, motor_plan, motor_source
+        self.measurement_attrs = dict(measurement_attrs or {})
         self.scan_mgr = scan_mgr
         self.exp_name = exp_name
         self.param_name = param_name
@@ -365,6 +369,7 @@ class ScanSequenceTask(QThread):
                 # across files. Actuator scans must use the gated default.
                 continuous=True,
                 preview=self.preview,
+                measurement_attrs=self.measurement_attrs,
             ):
                 self._next_step = step + 1
                 self.step_completed.emit(
@@ -390,6 +395,7 @@ class ScanSequenceTask(QThread):
             start_step=self.start_step, run_id=self.run_id,
             abort_check=lambda: self._abort_requested, preview=self.preview,
             on_step_start=on_start, motor_source=self.motor_source,
+            measurement_attrs=self.measurement_attrs,
         ):
             self.motor_step_recorded.emit(step, dict(motor_meta))
             self.step_completed.emit(step, self.num_steps, value, self.param_name, latest_frame, filepath)

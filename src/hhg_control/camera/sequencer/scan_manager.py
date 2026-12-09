@@ -27,6 +27,9 @@ from ...safe_io import available_physical_memory_bytes, check_disk_space, filesy
 
 
 HDF5_SCHEMA_VERSION = "2.0"
+# File-integrity attributes the writer sets itself; step or measurement
+# metadata may never replace them.
+RESERVED_FILE_ATTRS = frozenset({"schema_version", "complete", "frames_written"})
 DEFAULT_WRITER_QUEUE_BYTES = 512 * 2**20
 DEFAULT_WRITER_MEMORY_RESERVE_BYTES = 16 * 2**30
 _WINDOWS_RESERVED_NAMES = {
@@ -506,7 +509,7 @@ class CameraScanManager:
         attrs["readout_mode"] = mode.name
         attrs["readout_mode_value"] = int(mode.value)
         if extra_attrs:
-            clashes = sorted(set(extra_attrs) & set(attrs))
+            clashes = sorted(set(extra_attrs) & (set(attrs) | RESERVED_FILE_ATTRS))
             if clashes:
                 raise ValueError(f"Step metadata may not replace camera attributes: {clashes}")
             attrs.update(extra_attrs)
@@ -850,6 +853,7 @@ class CameraScanManager:
         preview=None,
         step_attrs: Optional[Callable[[int, float], dict[str, Any]]] = None,
         after_frames: Optional[Callable[[int, float], dict[str, Any]]] = None,
+        measurement_attrs: Optional[dict[str, Any]] = None,
     ) -> Iterator[tuple[int, float, Path, np.ndarray]]:
         """Run steps with dedicated retrieval and overlapped durable pixel checks.
 
@@ -869,6 +873,10 @@ class CameraScanManager:
         value)`` runs after it and returns extra root attributes for the step
         file; ``after_frames(step, value)`` runs once that step's recording has
         stopped, before the file closes (see ``_acquire_and_save_step``).
+        ``measurement_attrs`` are the same extra root attributes for every
+        step file (the operator's scan metadata). Unlike ``step_attrs`` they
+        are allowed in continuous recording; they may not replace a camera or
+        per-step key.
         """
         if not self.camera.is_connected:
             raise RuntimeError("Cannot execute scan: Camera is disconnected.")
@@ -892,6 +900,14 @@ class CameraScanManager:
             raise ValueError("Scan coordinates must be finite numeric values without overflow.") from exc
         if continuous and (step_attrs is not None or after_frames is not None):
             raise ValueError("Per-step actuator metadata requires gated (non-continuous) recording.")
+        if measurement_attrs:
+            # Refuse bad keys before anything moves or records; camera keys are
+            # checked again when each file is created.
+            if not all(isinstance(key, str) and key for key in measurement_attrs):
+                raise ValueError("Measurement metadata keys must be non-empty strings.")
+            reserved = sorted(set(measurement_attrs) & RESERVED_FILE_ATTRS)
+            if reserved:
+                raise ValueError(f"Measurement metadata may not replace camera attributes: {reserved}")
         run_storage_dir = self.storage_dir
         run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
 
@@ -925,6 +941,11 @@ class CameraScanManager:
                         except AcquisitionAborted:
                             break
                     extra_attrs = step_attrs(step, value) if step_attrs is not None else None
+                    if measurement_attrs:
+                        clashes = sorted(set(measurement_attrs) & set(extra_attrs or {}))
+                        if clashes:
+                            raise ValueError(f"Measurement metadata may not replace step attributes: {clashes}")
+                        extra_attrs = {**measurement_attrs, **(extra_attrs or {})}
                     step_after_frames = (
                         (lambda step=step, value=value: after_frames(step, value))
                         if after_frames is not None else None

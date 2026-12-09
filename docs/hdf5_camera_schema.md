@@ -59,6 +59,31 @@ different order, so verify the resulting array shape against the stored axis
 attributes before indexing frames. The `frame_metadata/json` values are UTF-8
 JSON strings that can be decoded separately.
 
+## Scan metadata (additive, `scan_metadata_version` 1.0)
+
+The camera window's **Scan metadata** box holds the same free-text fields as
+the LabVIEW front panel. When a measurement starts, its values are written as
+root attributes in **every** step file (schema stays 2.0; older files lack
+them) and once as `scan_metadata.txt` in the measurement folder for a quick
+look. A continued measurement keeps the values it started with; editing a
+field while paused starts a new run, like editing the header.
+
+| Field (GUI) | Attribute |
+| --- | --- |
+| Cell 1 | `meta_cell_1` |
+| Cell 2 (nozzle) | `meta_cell_2_nozzle` |
+| Int Cell | `meta_int_cell` |
+| Laser power | `meta_laser_power` |
+| Laser Rep rate | `meta_laser_rep_rate` |
+| MCP voltage | `meta_mcp_voltage` |
+| slit | `meta_slit` |
+| Filter | `meta_filter` |
+| Comments | `meta_comments` (may contain line breaks) |
+
+All values are UTF-8 text as typed (outer whitespace trimmed; an empty field is
+`""`); no units are parsed. MATLAB: `h5readatt(file, '/', 'meta_cell_1')`.
+Field definitions live in `hhg_control/scan/scan_metadata.py`.
+
 ## TC motor scan step attributes (additive, `motor_step_metadata_version` 1.0)
 
 When the camera window's scan axis is **TC motor (mm)**, the stage moves to
