@@ -71,6 +71,18 @@ def test_move_arrival_then_stable_settle_and_relative_mm(rig):
     assert motor.moves == [2, 1.5]
 
 
+def test_last_move_timing_records_an_ordered_timeline_without_changing_the_move(rig):
+    clock, motor, seq = rig
+    status = seq.move_to(2, settle_s=0.15)
+    timing = seq.last_move_timing
+    assert status.position_mm == 2 and motor.moves == [2]
+    assert timing["target_mm"] == 2
+    order = ["started_ns", "dispatched_ns", "first_stopped_ns", "confirmed_ns", "settled_ns"]
+    assert [timing[key] for key in order] == sorted(timing[key] for key in order)
+    # Polls after PA: moving readings, then two agreeing READY readings, then the settle hold.
+    assert timing["status_polls"] >= 3
+
+
 @pytest.mark.parametrize('timeout, settle', [(0, 0), (1, -1)])
 def test_invalid_timing_rejected_before_movement(rig, timeout, settle):
     _, motor, seq = rig

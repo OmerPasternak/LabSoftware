@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import threading
 import time
+# Diagnostics clock, bound at import so tests that fake ``time`` keep working.
+from time import perf_counter_ns as _diagnostic_ns
 from typing import Generic, TypeVar
 
 from . import lab_settings
@@ -59,6 +61,8 @@ class MotorSequencer:
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._inspection_status: MotorStatus | None = None
+        # Timeline of the most recent single-target move (diagnostics only).
+        self.last_move_timing: dict = {}
 
     @staticmethod
     def _positive(value: float, name: str) -> float:
@@ -332,7 +336,15 @@ class MotorSequencer:
         on_status: Callable[[MotorStatus], None] | None,
         *, deadline: float | None = None, initial: MotorStatus | None = None,
     ) -> MotorStatus:
-        """Run one target and confirm arrival with two agreeing READY readbacks in mm."""
+        """Run one target and confirm arrival with two agreeing READY readbacks in mm.
+
+        ``last_move_timing`` records this move's timeline in ``perf_counter_ns``
+        (start, PA dispatched, first not-moving reading, arrival confirmed,
+        settled) and the number of status polls after dispatch. It only reads
+        the clock; it never changes how the move is commanded or confirmed.
+        """
+        timing: dict = {"target_mm": float(target_mm), "started_ns": _diagnostic_ns(), "status_polls": 0}
+        self.last_move_timing = timing
         if deadline is None:
             deadline = time.monotonic() + timeout_s
         self._check_motion_deadline(deadline, cancel_event)
@@ -344,15 +356,19 @@ class MotorSequencer:
         self._check_motion_deadline(deadline, cancel_event)
         with self.driver.motion_guard(lambda: self._check_motion_deadline(deadline, cancel_event)):
             self.driver.move_to(target_mm)
+        timing["dispatched_ns"] = _diagnostic_ns()
         arrival_positions: list[float] = []
         confirmed_position: float | None = None
         settled_since: float | None = None
         while True:
             self._check_cancel(cancel_event)
             status = self._checked_status()
+            timing["status_polls"] += 1
             now = time.monotonic()
             if now >= deadline:
                 raise MotionTimeout("Motion/settling timed out.")
+            if not status.is_moving and "first_stopped_ns" not in timing:
+                timing["first_stopped_ns"] = _diagnostic_ns()
             if status.is_moving:
                 if arrival_positions:
                     raise MotorError("Motor resumed motion after reporting READY.")
@@ -377,6 +393,7 @@ class MotorSequencer:
                         continue
                     confirmed_position = position
                     settled_since = now
+                    timing["confirmed_ns"] = _diagnostic_ns()
                 else:
                     assert confirmed_position is not None
                     if not at_target or abs(position - confirmed_position) > tolerance:
@@ -385,6 +402,7 @@ class MotorSequencer:
                 on_status(status)
             self._check_motion_deadline(deadline, cancel_event)
             if settled_since is not None and now - settled_since >= settle_s:
+                timing["settled_ns"] = _diagnostic_ns()
                 return status
             self._wait(deadline, cancel_event)
 

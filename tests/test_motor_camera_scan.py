@@ -1,5 +1,6 @@
 """Offline tests for stop-and-go TC motor + camera scans and their per-step metadata."""
 
+import json
 import math
 
 import h5py
@@ -147,7 +148,9 @@ def test_benchmark_runs_every_combination_and_restores_camera(tmp_path):
     finite = [r for r in result["rows"] if math.isfinite(r["efficiency_pct"])]
     best = best_row(result["rows"])
     assert best is (max(finite, key=lambda r: r["efficiency_pct"]) if finite else None)
-    assert (tmp_path / "bench" / "benchmark_results.csv").is_file()
+    # One report file per benchmark: no CSV or separate summary.
+    assert sorted(p.name for p in (tmp_path / "bench").iterdir() if p.is_file()) == ["benchmark_report.json"]
+    assert result["report"] == str(tmp_path / "bench" / "benchmark_report.json")
     assert len(list((tmp_path / "bench").rglob("*.h5"))) == 16
     assert camera.get_exposure_time() == pytest.approx(0.001)
     assert manager.get_trigger_mode() == TriggerMode.AUTO_SEQUENCE
@@ -179,6 +182,87 @@ def test_benchmark_stop_keeps_partial_results(tmp_path):
     result = run_benchmark(manager, motor, config, tmp_path / "bench", abort_check=lambda: stop["now"],
                            on_run_done=lambda i, row: stop.update(now=True))
     assert result["state"] == "stopped" and len(result["rows"]) == 1
-    assert (tmp_path / "bench" / "benchmark_results.csv").read_text(encoding="utf-8").count("\n") == 2
+    report = json.loads((tmp_path / "bench" / "benchmark_report.json").read_text(encoding="utf-8"))
+    assert report["state"] == "stopped" and len(report["runs"]) == 1 and len(report["steps"]) == 2
+    motor.disconnect()
+    camera.close()
+
+
+def test_benchmark_report_has_per_step_timing_breakdown_in_one_matlab_readable_json(tmp_path):
+    from hhg_control.camera.drivers.base_camera import TriggerMode
+    from hhg_control.scan.benchmark import STAT_KEYS, BenchmarkConfig, run_benchmark
+
+    camera, manager = _camera(tmp_path)
+    motor = _motor()
+    config = BenchmarkConfig(start_mm=5.0, step_sizes_mm=(0.01,), exposures_s=(0.001,), frames_per_step=(8,),
+                             steps_per_run=3, settle_s=0.0, trigger_modes=(TriggerMode.AUTO_SEQUENCE,))
+    result = run_benchmark(manager, motor, config, tmp_path / "bench")
+    text = (tmp_path / "bench" / "benchmark_report.json").read_text(encoding="utf-8")
+    assert "NaN" not in text and "Infinity" not in text  # MATLAB jsondecode: non-finite values are null
+    report = json.loads(text)
+    assert set(report) >= {"settings", "runs", "run_timing_stats", "steps", "definitions"}
+    steps = report["steps"]
+    assert [(s["run"], s["step"]) for s in steps] == [(1, 1), (1, 2), (1, 3)]
+    assert len({tuple(s) for s in steps}) == 1  # same fields in every row -> MATLAB struct array
+    for step in steps:
+        for key in ("motor_travel_s", "motor_confirm_s", "camera_setup_s", "hdf5_open_and_setup_s",
+                    "record_call_s", "first_frame_wait_s", "post_readback_s", "close_and_handoff_s",
+                    "step_total_s", "recording_s", "hdf5_write_MBps", "reader_queue_peak_pct"):
+            assert step[key] is not None and step[key] >= 0, key
+        assert step["motor_status_polls"] >= 2
+        assert step["frames_written"] == 8 and step["complete"]
+        # The parts never exceed the whole step.
+        assert step["move_confirm_settle_s"] + step["camera_setup_s"] <= step["step_total_s"]
+    assert steps[0]["gap_to_next_step_s"] >= 0 and steps[-1]["gap_to_next_step_s"] is None
+    run = report["runs"][0]
+    assert run["roi"] == [1024, 1072, 1536, 1088] and run["frame_bytes"] == 512 * 16 * 2
+    assert run["total_GB"] == pytest.approx(3 * 8 * 512 * 16 * 2 / 1e9)
+    stats = report["run_timing_stats"][0]
+    assert set(stats) == {"run", *STAT_KEYS}
+    assert set(stats["motor_travel_s"]) == {"n", "mean", "median", "p95", "max"}
+    assert stats["motor_travel_s"]["n"] == 3
+    # Nothing new in the raw data files: the timing lives only in the report.
+    with h5py.File(next((tmp_path / "bench").rglob("*.h5")), "r") as h5f:
+        assert not any("record_call" in key or "status_polls" in key for key in h5f.attrs)
+    assert result["preset"] == "benchmark"
+    motor.disconnect()
+    camera.close()
+
+
+def test_long_scan_preset_estimate_and_disk_check(tmp_path, monkeypatch):
+    from hhg_control.camera.drivers.base_camera import TriggerMode
+    import hhg_control.scan.benchmark as benchmark
+
+    config = benchmark.long_scan_config(5.0, 0.01, 0.002, approach_mm=0.05)
+    assert config.preset == "long_scan" and config.report_name == "long_scan_report.json"
+    assert config.steps_per_run == 40 and [r["frames"] for r in config.runs] == [5000]
+    assert config.trigger_modes == (TriggerMode.AUTO_SEQUENCE,)
+    assert config.extent_mm() == (pytest.approx(4.95), pytest.approx(5.39))
+    roi = (0, 0, 2560, 2160)
+    estimate = benchmark.estimate_benchmark(config, roi)
+    assert estimate["total_frames"] == 200_000
+    assert estimate["total_GB"] == pytest.approx(200_000 * 2560 * 2160 * 2 / 1e9)  # ~2.2 TB at full sensor
+    assert estimate["duration_is_lower_bound"]
+    assert estimate["duration_s"] == pytest.approx(200_000 * 0.002 + 40 * benchmark.ESTIMATE_OVERHEAD_PER_STEP_S)
+    measured = benchmark.estimate_benchmark(config, roi, recording_fps=100.0)
+    assert not measured["duration_is_lower_bound"] and measured["duration_s"] > estimate["duration_s"]
+    monkeypatch.setattr(benchmark.shutil, "disk_usage", lambda _p: type("U", (), {"free": 1200})())
+    assert benchmark.free_space_check(tmp_path, 1000) == (True, 1200)
+    assert benchmark.free_space_check(tmp_path, 1001) == (False, 1200)
+
+
+def test_long_scan_runs_one_run_and_writes_its_own_report(tmp_path, monkeypatch):
+    import hhg_control.scan.benchmark as benchmark
+
+    monkeypatch.setattr(benchmark, "LONG_SCAN_STEPS", 3)
+    monkeypatch.setattr(benchmark, "LONG_SCAN_FRAMES", 4)
+    camera, manager = _camera(tmp_path)
+    motor = _motor()
+    config = benchmark.long_scan_config(5.0, 0.01, 0.001, settle_s=0.0, approach_mm=0.02)
+    result = benchmark.run_benchmark(manager, motor, config, tmp_path / "long")
+    assert result["state"] == "complete" and len(result["steps"]) == 3
+    assert (tmp_path / "long" / "long_scan_report.json").is_file()
+    text = benchmark.format_long_scan(result)
+    assert "effective" in text and "travel" in text and "record()" in text
     motor.disconnect()
     camera.close()

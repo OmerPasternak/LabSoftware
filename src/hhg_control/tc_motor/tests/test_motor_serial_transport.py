@@ -329,6 +329,9 @@ def test_lab_corrupt_status_reply_is_reasked_once_and_recorded(serial_peer, comm
     assert entry["recovered"] and entry["command"] == command
     assert entry["rejected"][0]["wire"]["rx_hex"] == LAB_BAD[command].hex(" ")
     assert entry["register_may_be_cleared"] == (command == "TS")
+    # The time a recovery cost is kept per entry and summed for scan reports.
+    assert entry["seconds_lost"] >= 0
+    assert details["reply_recovery_s"] == pytest.approx(entry["seconds_lost"])
 
 
 def test_connect_survives_corrupt_identity_and_error_reads(serial_peer):

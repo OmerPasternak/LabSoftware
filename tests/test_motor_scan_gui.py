@@ -1,6 +1,6 @@
 """Camera-window TC motor scans with the simulated camera and simulated motor."""
 
-import csv
+import json
 
 import h5py
 import pytest
@@ -177,11 +177,13 @@ def test_benchmark_button_fills_table_and_saves_results(qtbot, tmp_path, monkeyp
                     and "Benchmark complete" in dialog.lbl_result.text(), timeout=60000)
     assert dialog.table.rowCount() == 2
     folder = tmp_path / "Bench"
-    with (folder / "benchmark_results.csv").open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
+    report = json.loads((folder / "benchmark_report.json").read_text(encoding="utf-8"))
+    rows = report["runs"]
     assert [row["status"] for row in rows] == ["ok", "ok"]
-    assert [row["step_um"] for row in rows] == ["0.0", "10.0"]
-    assert all(float(row["average_fps"]) > 0 for row in rows)
+    assert [row["step_um"] for row in rows] == [0.0, 10.0]
+    assert all(row["average_fps"] > 0 for row in rows)
+    assert len(report["steps"]) == 4
+    assert "benchmark_report.json" in dialog.lbl_result.text()
     assert len(list(folder.rglob("*.h5"))) == 4  # every step file is kept, one subfolder per scan
     assert window.camera.get_trigger_mode() == TriggerMode.AUTO_SEQUENCE
 
@@ -242,3 +244,46 @@ def test_saved_data_buttons_report_on_a_folder(qtbot, tmp_path):
     dialog._run_camera_settle_check()
     qtbot.waitUntil(lambda: dialog.analysis_task is None
                     and "no motor-scan steps" in dialog.txt_data_result.toPlainText(), timeout=10000)
+
+
+def test_long_scan_button_runs_the_preset_after_a_disk_check(qtbot, tmp_path, monkeypatch):
+    import hhg_control.scan.benchmark as benchmark
+
+    window = _connected_window(qtbot, tmp_path)
+    questions = []
+
+    def answer(*args, **kwargs):
+        questions.append(args[2])
+        return camera_panel.QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(camera_panel.QMessageBox, "question", answer)
+    monkeypatch.setattr(benchmark, "LONG_SCAN_STEPS", 2)
+    monkeypatch.setattr(benchmark, "LONG_SCAN_FRAMES", 3)
+    window.txt_file_header.setText("Long")
+    window._open_scan_phase_tests()
+    dialog = window._phase_dialog
+    assert [dialog.cmb_long_step.itemData(i) for i in range(dialog.cmb_long_step.count())] == [0, 10, 100]
+    dialog._run_long_scan()
+    assert not dialog.btn_long_scan.isEnabled() and not dialog.btn_benchmark.isEnabled()
+    qtbot.waitUntil(lambda: window.active_scan_task is None
+                    and "Long scan complete" in dialog.lbl_result.text(), timeout=60000)
+    assert "GB" in questions[0] and "Expected duration" in questions[0]
+    report = json.loads((tmp_path / "Long" / "long_scan_report.json").read_text(encoding="utf-8"))
+    assert report["preset"] == "long_scan" and len(report["steps"]) == 2
+    assert report["runs"][0]["trigger"] == "free"
+    assert dialog.btn_long_scan.isEnabled()
+
+
+def test_long_scan_refuses_without_enough_free_disk(qtbot, tmp_path, monkeypatch):
+    import hhg_control.scan.benchmark as benchmark
+
+    window = _connected_window(qtbot, tmp_path)
+    shown = []
+    monkeypatch.setattr(camera_panel.QMessageBox, "information", lambda *args, **kwargs: shown.append(args[2]))
+    monkeypatch.setattr(camera_panel.QMessageBox, "question",
+                        lambda *a, **k: pytest.fail("must refuse before asking to start"))
+    monkeypatch.setattr(benchmark.shutil, "disk_usage", lambda _p: type("U", (), {"free": 10**6})())
+    window._open_scan_phase_tests()
+    window._phase_dialog._run_long_scan()
+    assert shown and "free" in shown[0] and "1.2" in shown[0]
+    assert window.active_scan_task is None

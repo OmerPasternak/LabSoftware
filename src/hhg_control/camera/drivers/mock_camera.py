@@ -4,6 +4,8 @@ Simulates a challenging multi-line spectrum, read noise and structured backgroun
 """
 
 import time
+# Diagnostics clock, bound at import so tests that fake ``time`` keep working.
+from time import perf_counter_ns as _diagnostic_ns
 from datetime import datetime
 from typing import Tuple, List, Dict, Any
 import numpy as np
@@ -216,6 +218,20 @@ class MockPcoCamera(BaseCamera):
     # ------------------------------------------------------------------
     # Frame acquisition
     # ------------------------------------------------------------------
+
+    def iter_frames(self, num_frames: int, batch_size: int = 4, stop_check=None):
+        """Yield synthetic batches and stamp ``last_recording_timing`` like the PCO driver.
+
+        There is no SDK recorder: "record called/returned" mark the start of the
+        sequence and "first_frame_ns" the end of the first synthetic batch
+        (``perf_counter_ns``). Frames are not changed.
+        """
+        timing = {"record_called_ns": _diagnostic_ns()}
+        timing["record_returned_ns"] = _diagnostic_ns()
+        self.last_recording_timing = timing
+        for batch in super().iter_frames(num_frames, batch_size, stop_check):
+            timing.setdefault("first_frame_ns", _diagnostic_ns())
+            yield batch
 
     def acquire_frames(self, num_frames: int) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
         """Wait one configured exposure per frame, then synthesize ROI images.

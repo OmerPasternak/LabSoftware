@@ -838,7 +838,12 @@ class PcoEdgeCamera(BaseCamera):
             self.last_fifo_capacity_frames = fifo_size
             self.last_fifo_capacity_bytes = fifo_size * height * width * 2
             self._recording_exposure_s = self.get_exposure_time()
+            # Diagnostics only (perf_counter_ns, the frames' host clock): when
+            # record() was called and returned, and when the first frame was read.
+            recording_timing = {"record_called_ns": time.perf_counter_ns()}
+            self.last_recording_timing = recording_timing
             self._cam.record(number_of_images=fifo_size, mode="fifo")
+            recording_timing["record_returned_ns"] = time.perf_counter_ns()
             # pco.Camera.configuration queries several SDK settings. Read the
             # ROI once for the sequence rather than doing those calls per frame.
             for _ in range(num_frames):
@@ -858,6 +863,8 @@ class PcoEdgeCamera(BaseCamera):
                 unvalidated = (frame, raw_meta, returned)
                 returned += 1
                 host_frame_read_ns = time.perf_counter_ns()
+                if returned == 1:
+                    recording_timing["first_frame_ns"] = host_frame_read_ns
                 handling_started = time.perf_counter() if diagnostics is not None else 0.0
                 frame, meta = self._validate_frame(frame, raw_meta, roi, previous_id)
                 previous_id = meta["frame_id"]

@@ -139,6 +139,86 @@ def _recovery_count(motor) -> int:
     return int(count) if count is not None else -1
 
 
+def _recovery_seconds(motor) -> float:
+    """Total seconds lost to serial re-asks so far, or NaN when not counted."""
+    seconds = getattr(motor.driver, "reply_recovery_s", None)
+    return float(seconds) if seconds is not None else float("nan")
+
+
+def _interval_s(timeline: dict, later: str, earlier: str) -> float:
+    """Seconds between two ``perf_counter_ns`` entries, NaN if either is missing."""
+    a, b = timeline.get(later), timeline.get(earlier)
+    return (a - b) / 1e9 if a is not None and b is not None else float("nan")
+
+
+def step_timing(record: dict[str, Any], camera_timing: dict, writer_timing: dict, reader: dict) -> dict[str, Any]:
+    """Per-step timing breakdown in s (NaN = not measured), for benchmark reports only.
+
+    ``record`` is the scan's own per-step record (move, readback and hand-off
+    times), ``camera_timing`` the driver's ``last_recording_timing``,
+    ``writer_timing``/``reader`` the scan manager's ``last_step_timing`` and
+    reader summary. Nothing here is written to the HDF5 file. Intervals, in order:
+    approach (first step only) -> motor dispatch (READY check + PA) -> travel
+    (PA -> first not-moving reading) -> confirm (-> two agreeing READY) ->
+    settle -> camera setup (file open, writer/reader start, SDK reads) ->
+    record() -> first frame -> recording and stop -> post readback -> file
+    close and hand-off to the storage checks.
+    """
+    move = record.get("move_timing", {})
+    t = {
+        "move_started": record.get("move_started_ns"),
+        "target_move_started": move.get("started_ns"),
+        "dispatched": move.get("dispatched_ns"),
+        "first_stopped": move.get("first_stopped_ns"),
+        "confirmed": move.get("confirmed_ns"),
+        "settled": move.get("settled_ns"),
+        "ready": record.get("ready_ns"),
+        "record_called": camera_timing.get("record_called_ns"),
+        "record_returned": camera_timing.get("record_returned_ns"),
+        "first_frame": camera_timing.get("first_frame_ns"),
+        "finished": record.get("acquisition_finished_ns"),
+        "readback_started": record.get("readback_started_ns"),
+        "readback_done": record.get("readback_done_ns"),
+        "handed": record.get("handed_to_storage_ns"),
+    }
+    nan = float("nan")
+    camera_setup = _interval_s(t, "record_called", "ready")
+    hdf5_open = float(writer_timing.get("hdf5_open_and_setup_s", nan))
+    recoveries_before = record.get("recoveries_before", -1)
+    recoveries_after = record.get("recoveries_after", -1)
+    return {
+        "approach_s": _interval_s(t, "target_move_started", "move_started"),
+        "motor_dispatch_s": _interval_s(t, "dispatched", "target_move_started"),
+        "motor_travel_s": _interval_s(t, "first_stopped", "dispatched"),
+        "motor_confirm_s": _interval_s(t, "confirmed", "first_stopped"),
+        "motor_settle_s": _interval_s(t, "settled", "confirmed"),
+        "motor_status_polls": int(move.get("status_polls", -1)),
+        "motor_reply_recoveries": (recoveries_after - recoveries_before
+                                   if recoveries_after >= 0 and recoveries_before >= 0 else -1),
+        "motor_reply_recovery_s": record.get("recovery_s_after", nan) - record.get("recovery_s_before", nan),
+        "move_confirm_settle_s": _interval_s(t, "ready", "move_started"),
+        "camera_setup_s": camera_setup,
+        "hdf5_open_and_setup_s": hdf5_open,
+        "writer_reader_start_s": camera_setup - hdf5_open,
+        "record_call_s": _interval_s(t, "record_returned", "record_called"),
+        "first_frame_wait_s": _interval_s(t, "first_frame", "record_returned"),
+        "ready_to_first_frame_s": _interval_s(t, "first_frame", "ready"),
+        "first_frame_to_stopped_s": _interval_s(t, "finished", "first_frame"),
+        "post_readback_s": _interval_s(t, "readback_done", "readback_started"),
+        "close_and_handoff_s": _interval_s(t, "handed", "readback_done"),
+        "writer_drain_s": float(writer_timing.get("writer_drain_after_producer_s", nan)),
+        "hdf5_close_s": float(writer_timing.get("hdf5_close_s", nan)),
+        "hdf5_batch_write_s": float(writer_timing.get("hdf5_batch_write_s", nan)),
+        "frames_written": int(writer_timing.get("written_frames", -1)),
+        "reader_peak_pending_batches": int(reader.get("peak_pending_batches", -1)),
+        "reader_capacity_bytes": int(reader.get("capacity_bytes", -1)),
+        "reader_queue_full_events": int(reader.get("queue_full_events", -1)),
+        "step_total_s": _interval_s(t, "handed", "move_started"),
+        "move_started_ns": t["move_started"] if t["move_started"] is not None else -1,
+        "handed_to_storage_ns": t["handed"] if t["handed"] is not None else -1,
+    }
+
+
 def preflight_motor_scan(motor, plan: MotorScanPlan, start_step: int = 0) -> MotorStatus:
     """Check the motor and the whole path before any motion; return the readback.
 
@@ -220,6 +300,7 @@ def run_motor_camera_scan(
             "move_started_utc": datetime.now(timezone.utc).isoformat(),
             "move_started_ns": clock_ns(),
             "recoveries_before": _recovery_count(motor),
+            "recovery_s_before": _recovery_seconds(motor),
             "approach_position_mm": float("nan"),
         }
         try:
@@ -229,6 +310,7 @@ def run_motor_camera_scan(
                 record["approach_position_mm"] = approach
             ready = motor.move_to(target, timeout_s=plan.move_timeout_s, settle_s=plan.settle_s,
                                   cancel_event=cancel)
+            record["move_timing"] = dict(getattr(motor, "last_move_timing", {}) or {})
         except MotionAborted as exc:
             if not abort():
                 errors.append(exc)
@@ -270,8 +352,10 @@ def run_motor_camera_scan(
         finished = clock_ns()
         record["acquisition_finished_ns"] = finished
         attrs: dict[str, Any] = {"timing_acquisition_finished_perf_ns": int(finished)}
+        record["readback_started_ns"] = clock_ns()
         try:
             after = motor.snapshot()
+            record["readback_done_ns"] = clock_ns()
         except BaseException as exc:
             errors.append(exc)
             attrs.update({
@@ -282,6 +366,8 @@ def run_motor_camera_scan(
             record["after_attrs"] = attrs
             return attrs
         recoveries_after = _recovery_count(motor)
+        record["recoveries_after"] = recoveries_after
+        record["recovery_s_after"] = _recovery_seconds(motor)
         before_mm = _position(record["before"])
         after_mm = _position(after)
         drift = after_mm - before_mm
@@ -324,6 +410,13 @@ def run_motor_camera_scan(
     ):
         record = steps.pop(step, {})
         summary = {**attrs_before_summary(record), **record.get("after_attrs", {})}
+        if record:
+            # Diagnostics for benchmark reports only; not written to the step file.
+            record["handed_to_storage_ns"] = clock_ns()
+            writer_timing = dict(getattr(scan_manager, "last_step_timing", {}) or {})
+            summary["step_timing"] = step_timing(
+                record, dict(getattr(scan_manager.camera, "last_recording_timing", {}) or {}),
+                writer_timing, writer_timing.get("reader", {}) or {})
         yield step, plan.setpoint(step), path, frame, summary
     if errors:
         raise MotorScanError(f"Motor scan stopped: {errors[0]}") from errors[0]

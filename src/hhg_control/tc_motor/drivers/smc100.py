@@ -301,6 +301,9 @@ class SMC100Motor(BaseMotor):
         self._stop_attempted = False
         self.inspection_settings: dict[str, float] = {}
         self.reply_recovery_count = 0
+        # Seconds spent on rejected attempts and line drains before a re-ask
+        # succeeded (diagnostics only; summed over the session).
+        self.reply_recovery_s = 0.0
         self.reply_recoveries: list[dict] = []
         self.stale_command_error_at_connect: str | None = None
         self._settings_verified_at: float | None = None
@@ -317,6 +320,7 @@ class SMC100Motor(BaseMotor):
         details["settings_recheck"] = {"every_moves": self.SETTINGS_RECHECK_MOVES,
                                        "every_s": self.SETTINGS_RECHECK_S}
         details["reply_recovery_count"] = self.reply_recovery_count
+        details["reply_recovery_s"] = self.reply_recovery_s
         details["reply_recoveries"] = list(self.reply_recoveries)
         return details
 
@@ -403,6 +407,7 @@ class SMC100Motor(BaseMotor):
         drain = getattr(self._transport, "drain_to_quiet", None)
         attempts = self.QUERY_ATTEMPTS if drain is not None else 1
         rejected = []
+        first_started = time.monotonic()
         for attempt in range(1, attempts + 1):
             try:
                 if attempt > 1:
@@ -423,19 +428,22 @@ class SMC100Motor(BaseMotor):
                                  "wire": dict(getattr(self._transport, "last_exchange", {}))})
                 if attempt == attempts:
                     self.telemetry["unrecovered_queries"] += 1
-                    self._record_recovery(command, rejected, recovered=False)
+                    self._record_recovery(command, rejected, recovered=False,
+                                          seconds_lost=time.monotonic() - first_started)
                     self._fail(str(exc), stream=True)
                     raise MotorError(f"SMC100 query {command} failed: {exc}") from exc
                 try:
                     rejected[-1]["discarded_hex"] = drain().hex(" ")
                 except Exception as drain_error:
-                    self._record_recovery(command, rejected, recovered=False)
+                    self._record_recovery(command, rejected, recovered=False,
+                                          seconds_lost=time.monotonic() - first_started)
                     self._fail(f"{exc}; resynchronization failed: {drain_error}", stream=True)
                     raise MotorError(f"SMC100 query {command} failed: {exc}; "
                                      f"resynchronization failed: {drain_error}") from exc
                 continue
             if rejected:
-                self._record_recovery(command, rejected, recovered=True)
+                # Time before the successful attempt began: rejected attempts plus drains.
+                self._record_recovery(command, rejected, recovered=True, seconds_lost=started - first_started)
             return body
         raise AssertionError("unreachable")
 
@@ -462,10 +470,17 @@ class SMC100Motor(BaseMotor):
         self._settings_verified_at = time.monotonic()
         self._moves_since_verify = 0
 
-    def _record_recovery(self, command: str, rejected: list, *, recovered: bool) -> None:
-        """Keep a bounded log of bad replies; TS/TE re-reads may have cleared a register."""
+    def _record_recovery(self, command: str, rejected: list, *, recovered: bool,
+                         seconds_lost: float = 0.0) -> None:
+        """Keep a bounded log of bad replies; TS/TE re-reads may have cleared a register.
+
+        ``seconds_lost`` (s) is the time spent before the successful attempt,
+        or before giving up; recovered ones add to ``reply_recovery_s``.
+        """
         self.reply_recovery_count += recovered
-        entry = {"command": command, "recovered": recovered,
+        if recovered:
+            self.reply_recovery_s += seconds_lost
+        entry = {"command": command, "recovered": recovered, "seconds_lost": seconds_lost,
                  "time_utc": datetime.now(timezone.utc).isoformat(),
                  "rejected": rejected,
                  "register_may_be_cleared": command in ("TS", "TE")}

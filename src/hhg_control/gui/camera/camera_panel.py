@@ -1186,6 +1186,19 @@ class CameraMainWindow(QMainWindow):
         self._phase_dialog.show()
         self._phase_dialog.raise_()
 
+    def _benchmark_busy_reason(self) -> str | None:
+        """Why a camera + motor benchmark cannot start now, or None when it can."""
+        if self._scan_running() or self._paused_step is not None:
+            return "Finish or cut the current measurement first."
+        if not self.camera.is_connected:
+            return "Press GO first: the camera and the TC motor connect together."
+        if self.motor is None or self._motor_position_mm is None:
+            return "The TC motor is not connected. Use 'Reconnect motor' and try again."
+        if (self._configuration_busy() or self.active_preview_task is not None or self._hardware_state_unknown
+                or self._roi_change_pending or self.active_motor_task is not None):
+            return "Wait for the current camera or motor command to finish."
+        return None
+
     def start_benchmark(self, step_sizes_mm, exposures_s, frames_per_step, steps_per_run, trigger_modes) -> bool:
         """Validate, confirm and start the scan benchmark from the motor's current position."""
         from hhg_control.scan.benchmark import BenchmarkConfig
@@ -1195,15 +1208,9 @@ class CameraMainWindow(QMainWindow):
             QMessageBox.information(self, "Benchmark", message)
             return False
 
-        if self._scan_running() or self._paused_step is not None:
-            return refuse("Finish or cut the current measurement first.")
-        if not self.camera.is_connected:
-            return refuse("Press GO first: the camera and the TC motor connect together.")
-        if self.motor is None or self._motor_position_mm is None:
-            return refuse("The TC motor is not connected. Use 'Reconnect motor' and try again.")
-        if (self._configuration_busy() or self.active_preview_task is not None or self._hardware_state_unknown
-                or self._roi_change_pending or self.active_motor_task is not None):
-            return refuse("Wait for the current camera or motor command to finish.")
+        busy = self._benchmark_busy_reason()
+        if busy is not None:
+            return refuse(busy)
         try:
             config = BenchmarkConfig(
                 start_mm=round(self._motor_position_mm, 4), step_sizes_mm=tuple(step_sizes_mm),
@@ -1240,6 +1247,73 @@ class CameraMainWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             self._append_log("[BENCHMARK] Cancelled before any motion.")
+            return False
+        if self._is_live_active:
+            self._resume_live_after_scan = True
+            self._stop_live(after_stop=lambda: self._launch_benchmark(config, root))
+        else:
+            self._launch_benchmark(config, root)
+        return True
+
+    def start_long_scan(self, step_mm: float, recording_fps: float | None = None) -> bool:
+        """Validate, confirm and start the "Long scan" benchmark preset (40 steps x 5000 frames).
+
+        Free-running at the exposure in the camera panel (ms) and the entered
+        ROI, from the motor's current position in steps of ``step_mm`` (mm).
+        Setpoints must lie inside the connected motor's reviewed limits, and
+        the folder's drive needs at least 1.2 x the estimated data size free.
+        ``recording_fps`` (from an earlier benchmark) only refines the time estimate.
+        """
+        from hhg_control.scan.benchmark import (LONG_SCAN_DISK_FACTOR, estimate_benchmark, free_space_check,
+                                                long_scan_config)
+
+        def refuse(message: str) -> bool:
+            self._append_log(f"[LONG SCAN BLOCKED] {message}")
+            QMessageBox.information(self, "Long scan", message)
+            return False
+
+        busy = self._benchmark_busy_reason()
+        if busy is not None:
+            return refuse(busy)
+        try:
+            config = long_scan_config(
+                round(self._motor_position_mm, 4), float(step_mm), self.spn_exposure.value() / 1000.0,
+                approach_mm=MOTOR_APPROACH_MM, drift_tolerance_mm=MOTOR_DRIFT_TOLERANCE_MM,
+                move_timeout_s=MOTOR_MOVE_TIMEOUT_S,
+            )
+        except ValueError as exc:
+            return refuse(str(exc))
+        limits = self.motor.limits
+        low, high = config.extent_mm()
+        if low < limits.min_position_mm or high > limits.max_position_mm:
+            return refuse(f"The long scan would visit {low:.4f}–{high:.4f} mm, outside the motor limits "
+                          f"{limits.min_position_mm:g}–{limits.max_position_mm:g} mm. Move the stage or pick a "
+                          "smaller step.")
+        roi = self._entered_roi()
+        root = Path(self.txt_storage_dir.text().strip()).expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        estimate = estimate_benchmark(config, roi, recording_fps)
+        ok, free = free_space_check(root, estimate["total_bytes"], LONG_SCAN_DISK_FACTOR)
+        size = (f"{estimate['total_frames']:,} frames at {roi[2] - roi[0]} x {roi[3] - roi[1]} px = "
+                f"{estimate['total_GB']:.1f} GB")
+        if not ok:
+            return refuse(f"The long scan writes {size}. It needs {LONG_SCAN_DISK_FACTOR:g} x that "
+                          f"({LONG_SCAN_DISK_FACTOR * estimate['total_GB']:.1f} GB) free, but only "
+                          f"{free / 1e9:.1f} GB is free on {root.anchor or root}. Use a smaller ROI or another drive.")
+        minutes = estimate["duration_s"] / 60
+        duration = f"{'at least ' if estimate['duration_is_lower_bound'] else 'about '}{minutes:.1f} min"
+        answer = QMessageBox.question(
+            self, "Run the long scan?",
+            f"{config.steps_per_run} steps × {config.runs[0]['frames']:,} frames, free-running, "
+            f"{self.spn_exposure.value():g} ms exposure.\n\n{size} ({free / 1e9:.1f} GB free). "
+            f"Expected duration {duration}.\n\n"
+            f"The TC motor ({'physical' if self._motor_source == 'physical' else 'simulated'}) will move "
+            f"within {low:.4f}–{high:.4f} mm, starting from {config.start_mm:.4f} mm.\n\n"
+            "Every step file is kept. Stop at any time with STOP. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self._append_log("[LONG SCAN] Cancelled before any motion.")
             return False
         if self._is_live_active:
             self._resume_live_after_scan = True
