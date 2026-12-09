@@ -151,6 +151,40 @@ def _interval_s(timeline: dict, later: str, earlier: str) -> float:
     return (a - b) / 1e9 if a is not None and b is not None else float("nan")
 
 
+def _record_parts(calls, record_call_s: float) -> dict[str, Any]:
+    """Split the camera's record() call into the vendor's own timed SDK calls (s).
+
+    ``calls``: (layer, name, seconds) from the PCO driver. ``record_old_recorder_s``
+    is stopping and deleting the previous step's recorder, ``record_init_s``
+    allocating this step's FIFO buffers, ``record_unlogged_s`` the time no
+    vendor call reported (Python inside pco). NaN / "" when not measured (mock).
+    """
+    nan = float("nan")
+    if not calls:
+        return {"record_arm_s": nan, "record_old_recorder_s": nan, "record_create_s": nan,
+                "record_init_s": nan, "record_start_s": nan, "record_other_sdk_s": nan,
+                "record_unlogged_s": nan, "record_sdk_call_count": 0, "record_sdk_calls": ""}
+
+    def total(layer: str, *names: str) -> float:
+        return float(sum(s for lay, name, s in calls if lay == layer and name in names))
+
+    named = {
+        "record_arm_s": total("sdk", "arm_camera"),
+        "record_old_recorder_s": total("rec", "stop_record", "delete"),
+        "record_create_s": total("rec", "create"),
+        "record_init_s": total("rec", "init"),
+        "record_start_s": total("rec", "start_record"),
+    }
+    logged = float(sum(s for *_, s in calls))
+    return {
+        **named,
+        "record_other_sdk_s": logged - sum(named.values()),
+        "record_unlogged_s": record_call_s - logged,
+        "record_sdk_call_count": len(calls),
+        "record_sdk_calls": "; ".join(f"{lay}.{name} {s:.3f}" for lay, name, s in calls),
+    }
+
+
 def step_timing(record: dict[str, Any], camera_timing: dict, writer_timing: dict, reader: dict) -> dict[str, Any]:
     """Per-step timing breakdown in s (NaN = not measured), for benchmark reports only.
 
@@ -186,6 +220,7 @@ def step_timing(record: dict[str, Any], camera_timing: dict, writer_timing: dict
     hdf5_open = float(writer_timing.get("hdf5_open_and_setup_s", nan))
     recoveries_before = record.get("recoveries_before", -1)
     recoveries_after = record.get("recoveries_after", -1)
+    record_call = _interval_s(t, "record_returned", "record_called")
     return {
         "approach_s": _interval_s(t, "target_move_started", "move_started"),
         "motor_dispatch_s": _interval_s(t, "dispatched", "target_move_started"),
@@ -200,7 +235,9 @@ def step_timing(record: dict[str, Any], camera_timing: dict, writer_timing: dict
         "camera_setup_s": camera_setup,
         "hdf5_open_and_setup_s": hdf5_open,
         "writer_reader_start_s": camera_setup - hdf5_open,
-        "record_call_s": _interval_s(t, "record_returned", "record_called"),
+        "record_call_s": record_call,
+        **_record_parts(camera_timing.get("record_sdk_calls"), record_call),
+        "record_fifo_bytes": int(camera_timing.get("fifo_bytes", -1)),
         "first_frame_wait_s": _interval_s(t, "first_frame", "record_returned"),
         "ready_to_first_frame_s": _interval_s(t, "first_frame", "ready"),
         "first_frame_to_stopped_s": _interval_s(t, "finished", "first_frame"),

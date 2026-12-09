@@ -60,6 +60,8 @@ STAT_KEYS = (
     "step_total_s", "overhead_s", "move_confirm_settle_s", "motor_dispatch_s", "motor_travel_s",
     "motor_confirm_s", "motor_settle_s", "motor_status_polls", "motor_reply_recovery_s",
     "camera_setup_s", "hdf5_open_and_setup_s", "writer_reader_start_s", "record_call_s",
+    "record_arm_s", "record_old_recorder_s", "record_create_s", "record_init_s", "record_start_s",
+    "record_other_sdk_s", "record_unlogged_s",
     "first_frame_wait_s", "ready_to_first_frame_s", "recording_s", "stop_recording_s", "post_readback_s",
     "close_and_handoff_s", "gap_to_next_step_s", "reader_queue_peak_pct", "hdf5_write_MBps", "sync_s",
 )
@@ -318,6 +320,13 @@ def _write_report(folder: Path, config: BenchmarkConfig, state: str, settings: d
             "motor_travel_s": "PA sent -> first not-moving status reading",
             "motor_confirm_s": "first not-moving reading -> two agreeing READY readings",
             "camera_setup_s": "motor settled -> record() called (hdf5_open_and_setup_s + writer_reader_start_s)",
+            "record_arm_s": "inside record(): PCO arm_camera (camera checks and loads its settings)",
+            "record_old_recorder_s": "inside record(): stop + delete of the previous step's recorder",
+            "record_create_s": "inside record(): create this step's recorder",
+            "record_init_s": "inside record(): allocate its FIFO buffers (record_fifo_bytes)",
+            "record_start_s": "inside record(): start recording (frames can exist only after this)",
+            "record_other_sdk_s": "inside record(): every other timed SDK call (see record_sdk_calls)",
+            "record_unlogged_s": "record_call_s minus all timed SDK calls (Python inside pco)",
             "first_frame_wait_s": "record() returned -> first frame read by the host",
             "stop_recording_s": "last frame -> recording stopped (from the frames' host read times)",
             "reader_queue_peak_pct": "peak RAM reader queue fill, % of its byte budget",
@@ -468,6 +477,8 @@ def format_long_scan(result: dict[str, Any]) -> str:
             f"recording {num(row['recording_fps'], '.1f')} fps, efficiency {num(row['efficiency_pct'], '.0f')}%, "
             f"{num(row['total_GB'], '.1f')} GB.\nMedian per step (s): overhead {med('overhead_s')}, "
             f"travel {med('motor_travel_s')}, confirm {med('motor_confirm_s')}, settle {med('motor_settle_s')}, "
-            f"camera setup {med('camera_setup_s')}, record() {med('record_call_s')}, "
+            f"camera setup {med('camera_setup_s')}, record() {med('record_call_s')} "
+            f"(arm {med('record_arm_s')}, old recorder {med('record_old_recorder_s')}, "
+            f"FIFO alloc {med('record_init_s')}, start {med('record_start_s')}), "
             f"first frame {med('first_frame_wait_s')}, close {med('close_and_handoff_s')}. "
             f"Reply recoveries: {row['reply_recoveries']}.")

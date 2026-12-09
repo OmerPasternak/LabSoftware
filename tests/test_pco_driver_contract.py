@@ -354,6 +354,58 @@ def test_pco_saved_scan_uses_one_fifo_and_preserves_recorder_numbers(monkeypatch
     camera.close()
 
 
+def test_pco_record_parts_come_from_the_vendor_log_without_changing_the_recording(monkeypatch):
+    """Diagnostics only: the vendor's own timed log lines inside record() are kept, per call."""
+    import logging
+    import threading
+
+    fake = FakePcoCamera("USB 3.0")
+    numbers = iter(range(10, 13))
+    fake.rec = SimpleNamespace(get_status=lambda: {"bFIFOOverflow": False, "dwLastError": 0})
+    fake.image = lambda image_index=0: (
+        np.ones((16, 64), dtype=np.uint16), {"recorder image number": next(numbers)}
+    )
+    sdk_log, rec_log = logging.getLogger("pco.sdk"), logging.getLogger("pco.recorder")
+
+    def record(number_of_images=1, mode="sequence"):
+        # The same line format pco.sdk / pco.recorder write for every SDK call.
+        sdk_log.info("[0.181 s] [sdk] arm_camera: No error.")
+        rec_log.info("[0.002 s] [rec] stop_record: No error.")
+        rec_log.info("[0.010 s] [rec] delete: No error.")
+        sdk_log.info("[0.001 s] [sdk] get_roi: No error.")
+        rec_log.info("[0.004 s] [rec] create: No error.")
+        rec_log.info("[0.150 s] [rec] init: No error.")
+        logging.getLogger("pco.camera").info("[---.- s] [cam] record: number_of_images: 3")
+        other = threading.Thread(target=lambda: sdk_log.info("[9.000 s] [sdk] arm_camera: other thread"))
+        other.start()
+        other.join()
+        rec_log.info("[0.020 s] [rec] start_record: No error.")
+        fake.record_calls.append((number_of_images, mode))
+        fake.is_recording = True
+
+    fake.record = record
+    monkeypatch.setattr(pco_edge, "pco", SimpleNamespace(Camera=lambda interface, serial: fake))
+    monkeypatch.setattr(pco_edge, "PCO_AVAILABLE", True)
+    vendor_logger = logging.getLogger("pco")
+    level_before, handlers_before = vendor_logger.level, list(vendor_logger.handlers)
+    camera = pco_edge.PcoEdgeCamera(serial="12345")
+    camera.connect()
+    batches = list(camera.iter_frames(3, batch_size=2))
+    timing = camera.last_recording_timing
+    assert timing["record_sdk_calls"] == [
+        ("sdk", "arm_camera", 0.181), ("rec", "stop_record", 0.002), ("rec", "delete", 0.010),
+        ("sdk", "get_roi", 0.001), ("rec", "create", 0.004), ("rec", "init", 0.150),
+        ("rec", "start_record", 0.020),
+    ]  # the other thread's line and the untimed [cam] line are not counted
+    assert timing["fifo_bytes"] == camera.last_fifo_capacity_bytes
+    assert timing["record_called_ns"] <= timing["record_returned_ns"] <= timing["first_frame_ns"]
+    # The vendor logger is left as it was; the recording itself is unchanged.
+    assert vendor_logger.level == level_before and vendor_logger.handlers == handlers_before
+    assert fake.record_calls == [(4, "fifo")]  # the vendor FIFO needs at least 4 buffers
+    assert [meta["frame_id"] for _, metas in batches for meta in metas] == [10, 11, 12]
+    camera.close()
+
+
 def test_pco_saved_scan_reads_roi_only_once(monkeypatch):
     """Avoid repeated multi-call SDK configuration reads at high frame rates."""
     fake = FakePcoCamera("USB 3.0")

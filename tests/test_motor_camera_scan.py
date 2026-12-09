@@ -214,6 +214,8 @@ def test_benchmark_report_has_per_step_timing_breakdown_in_one_matlab_readable_j
         # The parts never exceed the whole step.
         assert step["move_confirm_settle_s"] + step["camera_setup_s"] <= step["step_total_s"]
     assert steps[0]["gap_to_next_step_s"] >= 0 and steps[-1]["gap_to_next_step_s"] is None
+    # The mock has no vendor recorder: record() parts are null, but present in every row.
+    assert all(s["record_arm_s"] is None and s["record_sdk_calls"] == "" for s in steps)
     run = report["runs"][0]
     assert run["roi"] == [1024, 1072, 1536, 1088] and run["frame_bytes"] == 512 * 16 * 2
     assert run["total_GB"] == pytest.approx(3 * 8 * 512 * 16 * 2 / 1e9)
@@ -227,6 +229,33 @@ def test_benchmark_report_has_per_step_timing_breakdown_in_one_matlab_readable_j
     assert result["preset"] == "benchmark"
     motor.disconnect()
     camera.close()
+
+
+def test_step_timing_splits_record_into_the_vendor_calls():
+    from hhg_control.scan.motor_scan import step_timing
+
+    calls = [("sdk", "arm_camera", 0.18), ("rec", "stop_record", 0.002), ("rec", "delete", 0.01),
+             ("sdk", "get_roi", 0.001), ("rec", "create", 0.004), ("rec", "init", 0.15),
+             ("rec", "start_record", 0.02)]
+    camera_timing = {"record_called_ns": 1_000_000_000, "record_returned_ns": 1_400_000_000,
+                     "first_frame_ns": 1_400_500_000, "record_sdk_calls": calls, "fifo_bytes": 268_435_456}
+    timing = step_timing({}, camera_timing, {}, {})
+    assert timing["record_call_s"] == pytest.approx(0.4)
+    assert timing["record_arm_s"] == pytest.approx(0.18)
+    assert timing["record_old_recorder_s"] == pytest.approx(0.012)
+    assert timing["record_create_s"] == pytest.approx(0.004)
+    assert timing["record_init_s"] == pytest.approx(0.15)
+    assert timing["record_start_s"] == pytest.approx(0.02)
+    assert timing["record_other_sdk_s"] == pytest.approx(0.001)
+    assert timing["record_unlogged_s"] == pytest.approx(0.4 - 0.367)
+    assert timing["record_sdk_call_count"] == 7
+    assert timing["record_sdk_calls"].startswith("sdk.arm_camera 0.180; rec.stop_record 0.002")
+    assert timing["record_fifo_bytes"] == 268_435_456
+    # Not measured (mock camera): same keys, NaN / empty.
+    empty = step_timing({}, {}, {}, {})
+    assert set(empty) == set(timing)
+    assert math.isnan(empty["record_arm_s"]) and empty["record_sdk_calls"] == ""
+    assert empty["record_fifo_bytes"] == -1
 
 
 def test_long_scan_preset_estimate_and_disk_check(tmp_path, monkeypatch):
