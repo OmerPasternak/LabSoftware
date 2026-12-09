@@ -18,6 +18,10 @@
    pixel verification (``hhg_control.camera.analysis.pixel_diagnosis``) and
    whether the first frames after a move differ (``hhg_control.scan.settle_check``).
 
+Plus the plan B tabs **Disk speed** and **Triggered ROI** (``saving_tests.py``;
+logic in ``hhg_control.scan.disk_speed`` and ``triggered_roi``). Remove them
+with this dialog: ``saving_tests.py``, ``disk_speed.py``, ``triggered_roi.py``.
+
 Remove once scans are validated: delete this file, ``hhg_control/scan/phase_tests.py``,
 ``benchmark.py``, ``settle_test.py``, ``roi_speed.py``, ``settle_check.py``, ``BenchmarkTask``
 and ``RoiSpeedTask`` in ``workers.py``, the "Tests" button and the TEMPORARY section of
@@ -138,6 +142,9 @@ class ScanPhaseTestsDialog(QDialog):
         self._build_benchmark_tab()
         self._build_settle_tab()
         self._build_saved_data_tab()
+        from .saving_tests import SavingTestTabs  # plan B: "Disk speed" and "Triggered ROI" tabs
+
+        self.saving_tests = SavingTestTabs(self)
         self.lbl_result = QLabel("Pick a tab and press its button. STOP in the main window stops camera tests.")
         self.lbl_result.setWordWrap(True)
         self.lbl_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -303,7 +310,8 @@ class ScanPhaseTestsDialog(QDialog):
 
     # ---- shared -------------------------------------------------------------
     def is_busy(self) -> bool:
-        return self.offline_task is not None or self.analysis_task is not None
+        return (self.offline_task is not None or self.analysis_task is not None
+                or self.saving_tests.is_busy())
 
     def _modes(self) -> list[TriggerMode]:
         modes = []

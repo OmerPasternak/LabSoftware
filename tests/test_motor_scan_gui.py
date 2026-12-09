@@ -212,7 +212,8 @@ def test_tests_dialog_has_one_tab_per_test(qtbot, tmp_path):
     window._open_scan_phase_tests()
     dialog = window._phase_dialog
     assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == [
-        "1. Offline check", "2. ROI speed", "3. Benchmark", "4. Motor settle", "5. Saved data"]
+        "1. Offline check", "2. ROI speed", "3. Benchmark", "4. Motor settle", "5. Saved data",
+        "Disk speed", "Triggered ROI"]
     assert dialog.chk_free.isChecked() and not dialog.chk_triggered.isChecked()
 
 
