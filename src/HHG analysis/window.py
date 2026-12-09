@@ -2,9 +2,9 @@
 from __future__ import annotations
 from pathlib import Path
 from datetime import datetime
-from PyQt6.QtCore import QProcess, QSettings, QStandardPaths
+from PyQt6.QtCore import QSettings, QStandardPaths
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
-from .matlab_bridge import matlab_candidates, hidden_matlab_launch
+from .matlab_bridge import matlab_candidates, hidden_matlab_launch, start_without_window
 
 
 def main(argv=None):
@@ -30,9 +30,10 @@ def main(argv=None):
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / f"analysis_{datetime.now():%Y%m%d_%H%M%S_%f}.log"
         program, arguments = hidden_matlab_launch(log_path)
-        started, _pid = QProcess.startDetached(program, arguments)
-        if not started:
-            raise OSError("Could not start the analysis interface.")
+        try:
+            start_without_window(program, arguments)
+        except OSError as exc:
+            raise OSError(f"Could not start the analysis interface.\n{exc}") from exc
     except OSError as exc:
         QMessageBox.critical(None, "Analysis startup", str(exc))
         return 1

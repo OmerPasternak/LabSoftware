@@ -3,8 +3,10 @@
 Double-click `run_hhg_analysis.vbs` at the repository root or in this feature
 folder, or press **Fundamental Analysis** in the camera GUI. Both open
 ShowScanGUI directly. MATLAB runs as a dedicated Windows COM server with
-`Visible=0`, and analysis figures use standalone windows. The VBS helper uses
-the existing MATLAB COM registration for the dedicated session.
+`Visible=0`, and analysis figures use standalone windows. The helper
+`launch_matlab_hidden.ps1` (Windows PowerShell, started without a window) uses
+the existing MATLAB COM registration for the dedicated session; it no longer
+needs VBScript, which Windows is removing.
 
 For Python saved-data tools, see the
 [offline analysis overview](../../../docs/analysis.md).

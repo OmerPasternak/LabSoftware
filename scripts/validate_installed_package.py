@@ -64,7 +64,7 @@ print(json.dumps({'resources_verified':len(RESOURCES),'entrypoints':sorted(entri
     for name in ('hhg-camera','hhg-tc-motor','hhg-analysis'):
         gui="""
 import importlib, importlib.metadata, pathlib, sys
-from PyQt6.QtCore import QTimer, QProcess
+from PyQt6.QtCore import QTimer
 entry=next(ep for ep in importlib.metadata.distribution('hhg-control').entry_points if ep.name==NAME)
 module=importlib.import_module(entry.value.split(':')[0])
 original=module.QApplication
@@ -84,7 +84,7 @@ if NAME == 'hhg-analysis':
     module.QSettings = EmptySettings
     module.matlab_candidates = lambda: [pathlib.Path(sys.executable)]
     launches = []
-    QProcess.startDetached = lambda *args: (launches.append(args) or (True, 123))
+    module.start_without_window = lambda *args: (launches.append(args) or 123)
     assert entry.load()() == 0
     assert len(launches) == 1
 else:

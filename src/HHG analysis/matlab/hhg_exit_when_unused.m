@@ -1,7 +1,7 @@
 function hhg_exit_when_unused(action,hostPid)
 %HHG_EXIT_WHEN_UNUSED Stop the hidden analysis server once its windows are gone.
 %   hhg_exit_when_unused('start',hostPid) is called only by
-%   launch_matlab_hidden.vbs, inside the dedicated invisible COM server that
+%   launch_matlab_hidden.ps1, inside the dedicated invisible COM server that
 %   script created. That script normally quits the server as soon as the last
 %   figure closes. If the script itself was killed (Task Manager, logoff, a test
 %   timeout), nothing would quit the server and an invisible MATLAB would stay

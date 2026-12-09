@@ -43,7 +43,7 @@ exclude = ["hhg_control.tc_motor.tests*"]
 
 [tool.setuptools.package-data]
 "hhg_control.tc_motor" = ["docs/*.md", "docs/*.json", "profiles/*.json", "run_TC_motor.bat", "*.vbs", "*.ps1"]
-"hhg_control.hhg_analysis" = ["*.bat", "*.vbs", "*.txt", "docs/*.md", "matlab/*.m", "matlab/*.json", "matlab/active/*", "matlab/reference/*", "matlab/colourmaps/*"]
+"hhg_control.hhg_analysis" = ["*.bat", "*.vbs", "*.ps1", "*.txt", "docs/*.md", "matlab/*.m", "matlab/*.json", "matlab/active/*", "matlab/reference/*", "matlab/colourmaps/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "src/hhg_control/tc_motor/tests"]

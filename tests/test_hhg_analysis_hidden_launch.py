@@ -1,5 +1,4 @@
 """Exercise the real invisible MATLAB server, not just command-line flags."""
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -40,10 +39,20 @@ def is_matlab(pid):
     return 'matlab.exe' in listing.lower()
 
 
+def launcher_command(root, command, log):
+    """The hidden launcher exactly as matlab_bridge.hidden_matlab_launch builds it, plus 'quiet'."""
+    from hhg_control.hhg_analysis.matlab_bridge import hidden_matlab_launch
+    program, arguments = hidden_matlab_launch(log)
+    script = Path(arguments[arguments.index('-File') + 1])
+    assert script == root / 'src/HHG analysis/launch_matlab_hidden.ps1'
+    # Same interpreter and options; this test's own MATLAB command; no message box.
+    return [program, *arguments[:-2], command, str(log), 'quiet']
+
+
 def stop_logged_server(log):
     """Stop the hidden server this test started, if it is still running.
 
-    A timeout kills only wscript.exe, which used to orphan the MATLAB server
+    A timeout kills only the launcher, which used to orphan the MATLAB server
     (dozens accumulated on the lab PC). Only the PIDs the launcher logged are
     touched, and only while they are still MATLAB.exe processes. The COM host
     goes first: with /T that also stops MATLAB under it.
@@ -72,11 +81,10 @@ def test_real_server_stays_hidden_and_only_analyzer_opens(tmp_path):
              "assert(numel(findall(groot,'Type','figure'))==1);"
              "t=timer('StartDelay',3,'TimerFcn',@(~,~)close('all','force'));start(t)")
     log=tmp_path/'hidden_backend.log'
-    host=Path(os.environ['SystemRoot'])/'System32/wscript.exe'
     try:
         # 300 s only guards against a hang: a normal run took 82 s on the lab PC
         # under heavy memory pressure (2026-12-08), close to the old 120 s.
-        result=subprocess.run([str(host),str(root/'src/HHG analysis/launch_matlab_hidden.vbs'),command,str(log),'quiet'],timeout=300)
+        result=subprocess.run(launcher_command(root, command, log),timeout=300)
         # Measured before the cleanup below, which would otherwise hide a leak.
         gone=all_gone(log, 30)
     finally:
@@ -106,15 +114,14 @@ def test_server_exits_after_its_window_closes_even_if_the_launcher_died(tmp_path
     command=(f"addpath('{folder}');f=hhg_analysis_app('','show_scan',false);"
              "t=timer('StartDelay',20,'TimerFcn',@(~,~)close('all','force'));start(t)")
     log=tmp_path/'hidden_backend.log'
-    host=Path(os.environ['SystemRoot'])/'System32/wscript.exe'
-    launcher=subprocess.Popen([str(host),str(root/'src/HHG analysis/launch_matlab_hidden.vbs'),command,str(log),'quiet'])
+    launcher=subprocess.Popen(launcher_command(root, command, log))
     try:
         deadline=time.monotonic()+300
         while 'AnalyzerReady' not in read_log(log):
             assert launcher.poll() is None, read_log(log)
             assert time.monotonic()<deadline, 'analyzer never became ready: '+read_log(log)
             time.sleep(0.5)
-        launcher.kill()  # wscript.exe only: exactly what orphaned the servers before
+        launcher.kill()  # the launcher only: exactly what orphaned the servers before
         launcher.wait(timeout=30)
         assert all(is_matlab(pid) for pid in logged_pids(log)), read_log(log)
         # 20 s until the window closes, about 30 s idle grace, then a wide margin.
