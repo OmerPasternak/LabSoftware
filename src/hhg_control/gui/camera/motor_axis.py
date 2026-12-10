@@ -59,17 +59,24 @@ def create_scan_motor(source: str):
 
 
 class MotorCallTask(QThread):
-    """Run one motor call off the GUI thread and report its result or error."""
+    """Run one motor call off the GUI thread and report its result or error.
+
+    With ``with_progress=True`` the call receives one argument, a thread-safe
+    callback that forwards intermediate results (for example each
+    ``MotorStatus`` during a move) to the GUI through ``progress``.
+    """
 
     succeeded = pyqtSignal(object)
     failed = pyqtSignal(str)
+    progress = pyqtSignal(object)
 
-    def __init__(self, call: Callable[[], Any], label: str) -> None:
+    def __init__(self, call: Callable[..., Any], label: str, *, with_progress: bool = False) -> None:
         super().__init__()
-        self.call, self.label = call, label
+        self.call, self.label, self.with_progress = call, label, with_progress
 
     def run(self) -> None:
         try:
-            self.succeeded.emit(self.call())
+            result = self.call(self.progress.emit) if self.with_progress else self.call()
+            self.succeeded.emit(result)
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")
