@@ -116,6 +116,14 @@ MATLAB-backed tests need a refreshed `PATH` first; see
 - Explain new Python or software-engineering concepts briefly, in place.
 - Every driver and sequencer function gets a docstring covering what it does,
   its units and safe ranges. Other lab members read them.
+- The student starts the camera GUI from a desktop shortcut to the per-PC
+  `Data acquisition.exe` (README, "Windows launchers"). Plain code changes need
+  nothing. If a change touches `pyproject.toml` dependencies or
+  `[project.gui-scripts]`, renames or moves the `hhg_control.app_launch`
+  functions, or changes where `.venv` or the `.exe` lives, tell the student
+  plainly in your final report, with the exact commands to re-run (`pip
+  install -e .`, `scripts\create_data_acquisition_exe.py`) and whether the
+  shortcut must be remade.
 
 ## Definition of done
 
