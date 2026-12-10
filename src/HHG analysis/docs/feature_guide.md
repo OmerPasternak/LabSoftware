@@ -8,6 +8,18 @@ ShowScanGUI directly. MATLAB runs as a dedicated Windows COM server with
 the existing MATLAB COM registration for the dedicated session; it no longer
 needs VBScript, which Windows is removing.
 
+**Known risk: PowerShell execution policy.** The helper is started with
+`-ExecutionPolicy Bypass`, which works while no policy is enforced by Group
+Policy (checked on the development PC, 2026-12-09). If IT ever enforces one
+(`MachinePolicy` or `UserPolicy`), Windows refuses to run the helper and
+ShowScanGUI simply does not open: no window, no message, no new MATLAB
+process, and no new log in `%LOCALAPPDATA%\pythonw\analysis_logs`
+(`%LOCALAPPDATA%\python\analysis_logs` when started from a `.bat`). To check
+a PC, run `Get-ExecutionPolicy -List` in PowerShell: both `MachinePolicy` and
+`UserPolicy` must be `Undefined`. If they are not, ask IT to allow
+`launch_matlab_hidden.ps1`; the old `.vbs` helper is in the git history
+(commit `9657797`) as a stopgap while VBScript still exists.
+
 For Python saved-data tools, see the
 [offline analysis overview](../../../docs/analysis.md).
 

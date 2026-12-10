@@ -14,6 +14,9 @@ venv/
 *.egg-info/
 build/
 dist/
+# Per-PC copy of .venv\Scripts\hhg-camera.exe (contains this PC's .venv path);
+# made by scripts/create_data_acquisition_exe.py.
+/Data acquisition.exe
 # Claude Code: per-PC junction to .agents/skills (recreate on each PC) and personal settings.
 .claude/skills
 .claude/settings.local.json
