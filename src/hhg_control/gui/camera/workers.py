@@ -1,5 +1,6 @@
 """Background Qt workers for serialized camera operations."""
 
+import json
 from pathlib import Path
 from threading import Event
 import time
@@ -11,6 +12,7 @@ from hhg_control.safe_io import filesystem_path
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from hhg_control.camera.sequencer.capture_pipeline import FileVerificationError
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
 from hhg_control.camera.sequencer.measurement_preview import MeasurementPreview
 from hhg_control.camera.drivers.base_camera import BaseCamera, ReadoutMode, TriggerMode
@@ -276,6 +278,19 @@ class LiveStreamTask(QThread):
                 self.error_occurred.emit(f"Failed to stop live acquisition; camera state unknown: {exc}")
 
 
+def _file_verified(path: Path) -> bool:
+    """True only if ``path``'s verification sidecar reads status VERIFIED.
+
+    A missing, unreadable or other-status sidecar (PENDING, UNVERIFIED,
+    FAILED) counts as not verified. Read-only.
+    """
+    try:
+        report = filesystem_path(path.with_suffix(".verification.json"))
+        return json.loads(report.read_text(encoding="utf-8")).get("status") == "VERIFIED"
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 class ScanSequenceTask(QThread):
     """Execute and persist a scan in bounded acquisition batches."""
 
@@ -325,8 +340,20 @@ class ScanSequenceTask(QThread):
         self.expected_roi, self.expected_trigger = expected_roi, expected_trigger
         self._abort_requested = False
         self._current_step = start_step
+        # First step whose file has not been saved yet. A STOP or an error
+        # resumes here: every earlier step of this segment is complete.
         self._next_step = start_step
         self.acquisition_started = False
+        # True once this segment began a step (move or recording); a preflight
+        # refusal before that leaves any earlier paused state valid.
+        self.step_attempted = False
+        # Set just before error_occurred is emitted: the step a "Continue"
+        # would start from, or None (no step begun, all steps saved, or a file
+        # failed verification).
+        self.resume_step_after_error: int | None = None
+        # Step files saved by this segment, in order; their verification
+        # sidecars decide whether a Continue after an error is allowed.
+        self._saved_files: list[Path] = []
         self.preview = MeasurementPreview()
 
     def request_abort(self) -> None:
@@ -349,6 +376,7 @@ class ScanSequenceTask(QThread):
             self.acquisition_started = True
             def on_start(step: int, value: float) -> None:
                 self._current_step = step
+                self.step_attempted = True
                 self.step_started.emit(step, self.num_steps, value, self.param_name)
 
             if self.motor is not None:
@@ -372,6 +400,7 @@ class ScanSequenceTask(QThread):
                 measurement_attrs=self.measurement_attrs,
             ):
                 self._next_step = step + 1
+                self._saved_files.append(Path(filepath))
                 self.step_completed.emit(
                     step, self.num_steps, value, self.param_name, latest_frame, filepath
                 )
@@ -383,7 +412,39 @@ class ScanSequenceTask(QThread):
             else:
                 self.scan_finished.emit(self.num_steps)
         except Exception as exc:
+            self.resume_step_after_error = self._resume_step_for(exc)
             self.error_occurred.emit(str(exc))
+
+    def _resume_step_for(self, exc: BaseException) -> int | None:
+        """Step to continue from after ``exc``, or None if the run must be cut.
+
+        Continuing re-records the interrupted step (its partial file is kept
+        under its own name) into the same measurement folder. None when no
+        step was begun (e.g. preflight refused; the caller keeps any earlier
+        paused state), when every step is already saved, after any storage
+        failure (``FileVerificationError`` anywhere in the error, including
+        the cleanup half of a combined error), and when any step file this
+        segment saved is not VERIFIED in its ``.verification.json`` sidecar:
+        continuing would hide a FAILED or UNVERIFIED file inside an otherwise
+        complete run.
+        """
+        if not self.step_attempted or self._next_step >= self.num_steps:
+            return None
+        seen: set[int] = set()
+        pending: list[BaseException] = [exc]
+        while pending:
+            error = pending.pop()
+            if error is None or id(error) in seen:
+                continue
+            if isinstance(error, FileVerificationError):
+                return None
+            seen.add(id(error))
+            pending.extend((error.__cause__, error.__context__,
+                            getattr(error, "acquisition_error", None),
+                            getattr(error, "cleanup_error", None)))
+        if not all(_file_verified(path) for path in self._saved_files):
+            return None
+        return self._next_step
 
     def _run_motor_scan(self, on_start) -> None:
         """Stop-and-go TC motor scan: move, confirm, record, read back each step."""
@@ -397,11 +458,16 @@ class ScanSequenceTask(QThread):
             on_step_start=on_start, motor_source=self.motor_source,
             measurement_attrs=self.measurement_attrs,
         ):
+            self._next_step = step + 1
+            self._saved_files.append(Path(filepath))
             self.motor_step_recorded.emit(step, dict(motor_meta))
             self.step_completed.emit(step, self.num_steps, value, self.param_name, latest_frame, filepath)
-        if self._abort_requested:
-            value = self.motor_plan.setpoint(self._current_step)
-            self.scan_aborted.emit(self._current_step, self.num_steps, value, self.param_name)
+        # Resume at the first step not yet saved. A STOP between steps (after a
+        # step's file closed, before the next move) must not offer that saved
+        # step again: it would be recorded twice into the same measurement.
+        if self._abort_requested and self._next_step < self.num_steps:
+            value = self.motor_plan.setpoint(self._next_step)
+            self.scan_aborted.emit(self._next_step, self.num_steps, value, self.param_name)
         else:
             self.scan_finished.emit(self.num_steps)
 

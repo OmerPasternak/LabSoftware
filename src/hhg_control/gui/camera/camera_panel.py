@@ -33,11 +33,12 @@ from matplotlib.figure import Figure
 import matplotlib.patches as mpatches
 
 from hhg_control.camera.drivers.base_camera import BaseCamera, ReadoutMode, TriggerMode
-from hhg_control.camera.drivers.camera_defaults import DEFAULT_CAMERA_SERIAL
+from hhg_control.camera.drivers.camera_defaults import DEFAULT_CAMERA_SERIAL, describe_camera_configuration
 from hhg_control.camera.drivers.mock_camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager, new_measurement_folder
 from hhg_control.project_paths import project_root
 from hhg_control.safe_io import filesystem_path
+from hhg_control.tc_motor.drivers.base import MotorSafetyError
 from hhg_control.scan.scan_metadata import (
     SCAN_METADATA_FIELDS,
     SIDECAR_NAME,
@@ -1751,6 +1752,7 @@ class CameraMainWindow(QMainWindow):
         self._connected_source = "simulated" if is_sim else "physical"
         self._configure_writer_memory()
         self._append_log(f"[CAMERA SETTINGS] Serial {camera.get_sensor_info().get('serial_number')}; exposure {camera._exposure_time_s} s; mode {camera._readout_mode.name}; trigger {camera._trigger_mode.value}.")
+        self._log_required_camera_settings(camera)
         self._sync_trigger_checkbox()
         self.chk_external_trigger.setEnabled(True)
         info = self.camera.get_sensor_info()
@@ -1915,24 +1917,23 @@ class CameraMainWindow(QMainWindow):
         mode = self.cmb_readout_mode.itemData(index)
         if mode is None:
             return
-        if self._configuration_busy() or self.active_preview_task is not None:
-            self._append_log("[READOUT MODE] Wait for the trigger mode change to finish.")
-            return
-
-        # Block mode changes while an automated scan is actively writing datasets
+        # The selector stays enabled (never greyed out); a change is simply
+        # refused and the box snaps back to the camera's actual mode while a
+        # measurement owns the camera. A shutter switch reboots the camera.
         if self.active_scan_task is not None and self.active_scan_task.isRunning():
-            QMessageBox.warning(
-                self,
-                "Scan in Progress",
-                "Cannot change sensor readout mode while an experiment scan is executing."
-            )
-            self.cmb_readout_mode.blockSignals(True)
-            curr = self.camera._readout_mode
-            for idx in range(self.cmb_readout_mode.count()):
-                if self.cmb_readout_mode.itemData(idx) == curr:
-                    self.cmb_readout_mode.setCurrentIndex(idx)
-                    break
-            self.cmb_readout_mode.blockSignals(False)
+            self._refuse_readout_mode_change(
+                "Cannot change the shutter mode while a measurement or test is running. "
+                "Stop it first.")
+            return
+        if self._paused_step is not None:
+            self._refuse_readout_mode_change(
+                f"Cannot change the shutter mode while a measurement is paused at Step "
+                f"{self._paused_step + 1}: its remaining steps must use the same mode. "
+                "Continue it, or click 'Cut Measurement' first.")
+            return
+        if self._configuration_busy() or self.active_preview_task is not None:
+            self._append_log("[READOUT MODE] Wait for the current camera setting change to finish.")
+            self._show_actual_readout_mode()
             return
 
         if not self.camera.is_connected:
@@ -1950,6 +1951,45 @@ class CameraMainWindow(QMainWindow):
             self._stop_live(after_stop=lambda generation=self._stop_generation: self._start_mode_change(mode, resume_live=generation == self._stop_generation))
             return
         self._start_mode_change(mode, resume_live=False)
+
+    def _log_required_camera_settings(self, camera) -> None:
+        """Log the lab-pinned camera settings read back at connect.
+
+        ``connect()`` has already applied and verified them (it refuses to
+        connect otherwise); this only shows the operator what every file will
+        record. Read-only, called while the camera is idle.
+        """
+        try:
+            attrs = describe_camera_configuration(camera.get_camera_configuration())
+        except NotImplementedError:
+            return
+        except Exception as exc:
+            self._append_log(f"[CAMERA SETTINGS] Could not read the camera configuration: {exc}")
+            return
+        rate = attrs["camera_pixel_rate_hz"]
+        rate_text = f"{rate / 1e6:.1f} MHz" if rate == rate else "unknown"  # NaN = unreported
+        self._append_log(
+            f"[CAMERA SETTINGS] Timestamp {attrs['camera_timestamp_mode']} "
+            f"({attrs['camera_timestamp_pixels']}); noise filter {attrs['camera_noise_filter']}; "
+            f"pixel rate {rate_text}.")
+
+    def _show_actual_readout_mode(self) -> None:
+        """Point the shutter selector back at the camera's mode, without a switch."""
+        current = self.camera._readout_mode
+        self.cmb_readout_mode.blockSignals(True)
+        try:
+            for idx in range(self.cmb_readout_mode.count()):
+                if self.cmb_readout_mode.itemData(idx) == current:
+                    self.cmb_readout_mode.setCurrentIndex(idx)
+                    break
+        finally:
+            self.cmb_readout_mode.blockSignals(False)
+
+    def _refuse_readout_mode_change(self, message: str) -> None:
+        """Refuse a shutter-mode selection: log, tell the operator, snap the box back."""
+        self._append_log(f"[READOUT MODE BLOCKED] {message}")
+        self._show_actual_readout_mode()
+        QMessageBox.warning(self, "Measurement in Progress", message)
 
     def _start_mode_change(
         self,
@@ -3184,14 +3224,18 @@ class CameraMainWindow(QMainWindow):
             )
         except ValueError as exc:
             return block("Invalid Motor Scan", str(exc))
-        limits = self.motor.limits
         first, last = plan.setpoint(start_step), plan.setpoint(plan.num_steps - 1)
         approach = plan.approach_point(start_step)
+        # Setpoints lie on a straight line, so the two ends and the approach
+        # point bound every step. validate_target applies the same rule as the
+        # driver (limits, plus half an encoder count of margin) without any
+        # serial I/O, so an endpoint the controller would refuse is caught here,
+        # before a measurement folder is created.
         for value in (first, last) + ((approach,) if approach is not None else ()):
-            if not limits.min_position_mm <= value <= limits.max_position_mm:
-                return block("Motor Scan Outside Limits",
-                             f"{value:g} mm is outside the motor limits "
-                             f"{limits.min_position_mm:g}–{limits.max_position_mm:g} mm.")
+            try:
+                self.motor.driver.validate_target(value)
+            except MotorSafetyError as exc:
+                return block("Motor Scan Outside Limits", str(exc))
         if self._motor_source == "physical":
             here = f"{self._motor_position_mm:.4f} mm" if self._motor_position_mm is not None else "its position"
             answer = QMessageBox.question(
@@ -3380,7 +3424,48 @@ class CameraMainWindow(QMainWindow):
         )
         self.lbl_system_status.setText("Status: Scan Error")
         self.lbl_system_status.setStyleSheet("font-weight: bold; font-size: 13px; color: #dc3545; padding-left: 8px;")
+        resume_step = self._resume_step_after_error()
+        if resume_step is not None:
+            # Same as a STOP: the button becomes "Continue from Step N" (same
+            # folder and run id, re-records the interrupted step) or "Cut".
+            # Continue still re-runs every preflight (settings fingerprint,
+            # disk space, motor READY and limits) before anything moves.
+            self._paused_step = resume_step
+            self._paused_run_id = self._current_run_id
+            total = self.spn_num_steps.value()
+            self._append_log(
+                f"[SCAN STOPPED BY ERROR] Steps before Step {resume_step + 1} are saved; Step "
+                f"{resume_step + 1} was not completed (any partial file is kept). Fix the cause, then "
+                f"click 'Continue from Step {resume_step + 1}' to record Steps {resume_step + 1}–{total} "
+                "into the same measurement folder, or 'Cut Measurement'."
+            )
+            err_msg += (f"\n\nSteps before Step {resume_step + 1} are saved. After fixing the cause, "
+                        f"'Continue from Step {resume_step + 1}' finishes this measurement in the same "
+                        "folder; 'Cut Measurement' ends it here.")
+        elif self._paused_step is not None and getattr(self.active_scan_task, "step_attempted", False):
+            # A continued segment recorded steps and then failed in a way that
+            # must not be continued: the older "Continue from" step is stale and
+            # would record saved steps twice. (If no step began, e.g. the motor
+            # preflight refused, the earlier paused step is still correct.)
+            self._clear_paused_scan("This measurement cannot be continued after that error")
         QMessageBox.warning(self, "Scan Execution Error", f"Scan error occurred:\n\n{err_msg}")
+
+    def _resume_step_after_error(self) -> Optional[int]:
+        """Step a failed scan may continue from, or None to end the measurement.
+
+        Continue is offered only for a real measurement (not a Tests-dialog
+        run) whose camera state is still known: an unknown camera state forces
+        a disconnect, and after a file verification failure the task itself
+        returns None (see ``ScanSequenceTask._resume_step_for``).
+        """
+        task = self.active_scan_task
+        if type(task) is not ScanSequenceTask or self._closing:
+            return None
+        if self._hardware_state_unknown or getattr(self.camera, "state_unknown", False):
+            return None
+        if self._current_run_id is None or self._measurement_dir is None:
+            return None
+        return task.resume_step_after_error
 
     def _poll_measurement_preview(self) -> None:
         """Render opportunistically, budgeting roughly 10% GUI time for preview.
