@@ -836,21 +836,31 @@ class CameraMainWindow(QMainWindow):
         """
         group = QGroupBox("Scan metadata")
         group.setFixedWidth(636)
+        # Each label is a small tag joined to the left of its box, drawn in the
+        # same colours as the Pixel Intensity Metrics bar above it.
+        group.setStyleSheet(
+            "QLabel#scanMetadataTag { background: #f8f9fa; color: #212529; font-weight: bold;"
+            " border: 1px solid #dee2e6; border-right: none;"
+            " border-top-left-radius: 3px; border-bottom-left-radius: 3px; padding: 0 6px; }"
+        )
         grid = QGridLayout(group)
-        grid.setHorizontalSpacing(6)
+        # No spacing, so each tag touches its box; columns 2 and 5 are the gaps.
+        grid.setHorizontalSpacing(0)
         grid.setVerticalSpacing(2)
         grid.setContentsMargins(6, 8, 6, 6)
 
         self.scan_metadata_inputs: dict[str, QLineEdit | QPlainTextEdit] = {}
         single_line = [field for field in SCAN_METADATA_FIELDS if not field.multiline]
         rows = (len(single_line) + 1) // 2
-        # Two label/field columns (LabVIEW order runs down the first, then the
-        # second); Comments fills the third column.
+        # Two tag/box columns (LabVIEW order runs down the first, then the
+        # second); Comments fills the last column. Grid columns:
+        # 0 tag, 1 box, 2 gap, 3 tag, 4 box, 5 gap, 6 Comments.
         for index, field in enumerate(single_line):
-            row, column = index % rows, (index // rows) * 2
+            row, column = index % rows, (index // rows) * 3
             edit = QLineEdit()
             edit.setToolTip(f"Saved as {field.attribute} in every step file and in {SIDECAR_NAME}.")
             label = QLabel(field.label)
+            label.setObjectName("scanMetadataTag")
             label.setBuddy(edit)
             grid.addWidget(label, row, column)
             grid.addWidget(edit, row, column + 1)
@@ -863,12 +873,14 @@ class CameraMainWindow(QMainWindow):
             # The grid rows set its height, not the editor's large default size.
             box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
             box.setToolTip(f"Saved as {field.attribute} in every step file and in {SIDECAR_NAME}.")
-            grid.addWidget(QLabel(field.label), 0, 4)
-            grid.addWidget(box, 1, 4, rows - 1, 1)
+            grid.addWidget(QLabel(field.label), 0, 6)
+            grid.addWidget(box, 1, 6, rows - 1, 1)
             self.scan_metadata_inputs[field.key] = box
+        grid.setColumnMinimumWidth(2, 10)
+        grid.setColumnMinimumWidth(5, 10)
         grid.setColumnStretch(1, 3)
-        grid.setColumnStretch(3, 3)
-        grid.setColumnStretch(4, 4)
+        grid.setColumnStretch(4, 3)
+        grid.setColumnStretch(6, 4)
         return group
 
     def _scan_metadata_values(self) -> dict[str, str]:
