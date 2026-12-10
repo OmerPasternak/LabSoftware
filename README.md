@@ -26,7 +26,9 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-Launch the GUI with `run_camera_gui.vbs`, `run_camera_gui.bat`, or
+Launch the GUI with `.venv\Scripts\hhg-camera.exe` (see
+[Windows launchers](#windows-launchers)), `run_camera_gui.vbs`,
+`run_camera_gui.bat`, or
 `.\.venv\Scripts\python.exe -m hhg_control.ui.camera_gui`. An unqualified
 `python` can import a different checkout if another copy is installed.
 The GUI defaults to the simulated camera. Selecting the physical camera never
@@ -46,14 +48,30 @@ Open **Diagnostics…** for automatic
 harmonic rectangle; the tool acquires two delay ranges and opens a Python graph
 of average intensity with sample-STDEV error bars.
 
-On Windows, double-click `run_camera_gui.vbs` to open this checkout without a
-Command Prompt window. It uses this checkout's `.venv` and `src` directory and
-shows a setup message if `.venv` is missing. Keep `run_camera_gui.bat` for
+### Windows launchers
+
+Installing the checkout creates three windowless programs in `.venv\Scripts`:
+`hhg-camera.exe`, `hhg-tc-motor.exe` and `hhg-analysis.exe`. To pin one, right-click
+it and choose **Show more options → Send to → Desktop (create shortcut)**, or
+**Pin to Start**; the shortcut works from any start folder, and camera data
+still defaults to this checkout's `data` folder. If a program stops on an
+unexpected error, it shows the error with the path of a crash log in
+`%LOCALAPPDATA%\HHGControl\crash_logs`, then closes as before.
+
+They run the checkout this `.venv` was installed from, and start in that
+checkout's folder, as the `.vbs`/`.bat` do. After pulling a change to
+`pyproject.toml` (such as the one that made these windowless), refresh the
+programs once from the checkout folder:
+`.\.venv\Scripts\python.exe -m pip install -e . --no-deps`.
+
+`run_camera_gui.vbs` also opens this checkout without a Command Prompt window,
+but Windows is removing VBScript. Keep `run_camera_gui.bat` for
 troubleshooting: it leaves a console open when startup fails.
 
 ## HHG analysis
 
-Double-click `run_hhg_analysis.vbs` (or `.bat`) to open ShowScanGUI. The camera
+Double-click `.venv\Scripts\hhg-analysis.exe` or `run_hhg_analysis.vbs` (or
+`.bat`) to open ShowScanGUI. The camera
 GUI's **Fundamental Analysis** button opens the same analyzer. The
 self-contained feature lives in [`src/HHG analysis`](src/HHG%20analysis/).
 
@@ -67,7 +85,8 @@ self-contained feature lives in [`src/HHG analysis`](src/HHG%20analysis/).
 
 ## TC motor
 
-Launch [run_TC_motor.vbs](src/hhg_control/tc_motor/run_TC_motor.vbs) for the
+Launch `.venv\Scripts\hhg-tc-motor.exe` or
+[run_TC_motor.vbs](src/hhg_control/tc_motor/run_TC_motor.vbs) for the
 independent Newport LTA-HS/SMC100 interface. It starts disconnected in Mock mode.
 
 - [Operator guide](src/hhg_control/tc_motor/docs/motor_smc100.md) covers lab setup,

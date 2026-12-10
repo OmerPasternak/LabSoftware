@@ -28,10 +28,12 @@ test = [
     "pytest-qt>=4.4,<5",
 ]
 
-[project.scripts]
-hhg-camera = "hhg_control.gui.camera.camera_panel:main"
-hhg-tc-motor = "hhg_control.tc_motor.gui.motor_panel:main"
-hhg-analysis = "hhg_control.hhg_analysis.window:main"
+# gui-scripts: pip builds windowless .venv\Scripts\hhg-*.exe launchers (no
+# console). Each runs the same main() as the .vbs/.bat; see app_launch.py.
+[project.gui-scripts]
+hhg-camera = "hhg_control.app_launch:camera"
+hhg-tc-motor = "hhg_control.app_launch:tc_motor"
+hhg-analysis = "hhg_control.app_launch:analysis"
 
 [tool.setuptools.package-dir]
 "hhg_control.hhg_analysis" = "src/HHG analysis"

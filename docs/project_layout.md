@@ -62,8 +62,12 @@ not the alias files. Existing notebooks/scripts keep their current import paths.
 
 `run_camera_gui.bat` and `run_camera_gui.vbs` resolve the checkout from their own
 location and launch `python -m hhg_control.gui.camera`. The installed
-`hhg-camera` entry point uses the canonical package. The old
-`python -m hhg_control.ui.camera_gui` entry still works.
+`hhg-camera`, `hhg-tc-motor` and `hhg-analysis` entry points are windowless
+`gui-scripts` (`.venv\Scripts\hhg-*.exe`). They go through
+`hhg_control/app_launch.py`, which adds a crash log and error dialog and then
+runs the same `main()`; inside a source checkout they first switch to the
+checkout folder, as the `.vbs`/`.bat` do, whatever folder they start in. The
+old `python -m hhg_control.ui.camera_gui` entry still works.
 
 Analysis scripts and notebooks remain at their current project-relative paths.
 Resource lookup scans for the checkout's `pyproject.toml` and `src/hhg_control`

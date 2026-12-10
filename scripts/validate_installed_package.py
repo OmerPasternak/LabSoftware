@@ -54,7 +54,7 @@ for name,expected in RESOURCES.items():
     assert hashlib.sha256((base/name).read_bytes()).hexdigest()==expected,name
 for old,new in [('hhg_control.drivers.pco_edge','hhg_control.camera.drivers.pco_edge'),('hhg_control.ui.camera.camera_panel','hhg_control.gui.camera.camera_panel'),('hhg_control.gui.fundamental_analysis.window','hhg_control.hhg_analysis.window')]:
     assert importlib.import_module(old) is importlib.import_module(new)
-entries={ep.name:ep for ep in importlib.metadata.distribution('hhg-control').entry_points if ep.group=='console_scripts'}
+entries={ep.name:ep for ep in importlib.metadata.distribution('hhg-control').entry_points if ep.group=='gui_scripts'}
 assert set(entries)=={'hhg-camera','hhg-tc-motor','hhg-analysis'}
 assert not importlib.util.find_spec('pco')
 print(json.dumps({'resources_verified':len(RESOURCES),'entrypoints':sorted(entries),'installed_from':str(base)}))
@@ -66,7 +66,10 @@ print(json.dumps({'resources_verified':len(RESOURCES),'entrypoints':sorted(entri
 import importlib, importlib.metadata, pathlib, sys
 from PyQt6.QtCore import QTimer
 entry=next(ep for ep in importlib.metadata.distribution('hhg-control').entry_points if ep.name==NAME)
-module=importlib.import_module(entry.value.split(':')[0])
+# Entry points go through hhg_control.app_launch; patch the GUI module it runs.
+module=importlib.import_module({'hhg-camera':'hhg_control.gui.camera.camera_panel',
+                                'hhg-tc-motor':'hhg_control.tc_motor.gui.motor_panel',
+                                'hhg-analysis':'hhg_control.hhg_analysis.window'}[NAME])
 original=module.QApplication
 class AutoCloseApp(original):
     def __init__(self,*args):
