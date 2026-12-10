@@ -34,7 +34,7 @@ def _connected_window(qtbot, tmp_path):
 def test_motor_connects_with_camera_from_the_same_source(qtbot, tmp_path):
     window = _connected_window(qtbot, tmp_path)
     assert window.motor is not None and window._motor_source == "simulated"
-    assert "5.0000 mm" in window.lbl_motor_status.text()
+    assert window.lbl_motor_status.text() == "5.0000"
     assert not window.btn_motor_connect.isEnabled()  # retry only after a failed connection
     window._on_camera_disconnected()
     assert window.motor is None
@@ -51,15 +51,15 @@ def test_motor_group_moves_and_steps_with_position_readback(qtbot, tmp_path):
     window.btn_motor_move.click()
     assert not window.btn_motor_move.isEnabled()  # one motor command at a time
     _wait_motor_idle(qtbot, window)
-    assert "5.5000 mm" in window.lbl_motor_status.text()
+    assert window.lbl_motor_status.text() == "5.5000"
     window.spn_motor_step.setValue(0.01)
     window.btn_motor_plus.click()
     _wait_motor_idle(qtbot, window)
-    assert "5.5100 mm" in window.lbl_motor_status.text()
+    assert window.lbl_motor_status.text() == "5.5100"
     window.btn_motor_minus.click()
     window.btn_motor_minus.click()  # ignored: the first step is still running
     _wait_motor_idle(qtbot, window)
-    assert "5.5000 mm" in window.lbl_motor_status.text()
+    assert window.lbl_motor_status.text() == "5.5000"
     assert window.motor.snapshot().position_mm == pytest.approx(5.5, abs=1e-6)
     assert window.btn_motor_move.isEnabled()
 
@@ -89,7 +89,7 @@ def test_manual_move_clears_a_stop_latched_by_an_earlier_failure(qtbot, tmp_path
     window._move_motor(target_mm=5.2)
     _wait_motor_idle(qtbot, window)
     assert not window.motor.stop_requested
-    assert "5.2000 mm" in window.lbl_motor_status.text()
+    assert window.lbl_motor_status.text() == "5.2000"
     assert "latched STOP was acknowledged" in window.txt_activity_log.toPlainText()
 
 
@@ -144,7 +144,7 @@ def test_motor_scan_saves_readbacks_in_a_folder_named_after_the_measurement(qtbo
             assert h5f.attrs["motor_position_after_acquisition_mm"] == pytest.approx(5.02, abs=1e-3)
         window.lbl_scan_progress.setText("")
     assert window.txt_activity_log.toPlainText().count("[MOTOR] Step") == 6
-    assert "5.0200 mm" in window.lbl_motor_status.text()
+    assert window.lbl_motor_status.text() == "5.0200"
 
 
 def test_motor_axis_without_motor_is_blocked_before_recording(qtbot, tmp_path, monkeypatch):

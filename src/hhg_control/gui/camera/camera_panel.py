@@ -682,7 +682,6 @@ class CameraMainWindow(QMainWindow):
         lay_motor.addWidget(QLabel("Go to:"), 1, 0)
         self.spn_motor_target = QDoubleSpinBox()
         self.spn_motor_target.setDecimals(4)
-        self.spn_motor_target.setSuffix(" mm")
         self.spn_motor_target.setKeyboardTracking(False)
         self.spn_motor_target.setMinimumWidth(100)
         self.spn_motor_target.setToolTip("Absolute target in mm; limited to the motor's safe range.")
@@ -695,7 +694,6 @@ class CameraMainWindow(QMainWindow):
         lay_motor.addWidget(QLabel("Step:"), 1, 3, alignment=Qt.AlignmentFlag.AlignRight)
         self.spn_motor_step = QDoubleSpinBox()
         self.spn_motor_step.setDecimals(4)
-        self.spn_motor_step.setSuffix(" mm")
         self.spn_motor_step.setRange(0.0001, 1.0)
         self.spn_motor_step.setValue(0.0100)
         self.spn_motor_step.setSingleStep(0.001)
@@ -1015,7 +1013,8 @@ class CameraMainWindow(QMainWindow):
             self._motor_position_mm = float(status.position_mm)
             state = str(status.state)
         if self._motor_position_mm is not None:
-            self.lbl_motor_status.setText(f"{self._motor_position_mm:.4f} mm")
+            # Shown without a unit by lab choice; the value is in mm.
+            self.lbl_motor_status.setText(f"{self._motor_position_mm:.4f}")
         else:
             self.lbl_motor_status.setText("—")
         if state or note:
