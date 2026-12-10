@@ -12,7 +12,9 @@ from datetime import datetime
 from typing import Tuple, List, Dict, Any
 import numpy as np
 from .base_camera import BaseCamera, CameraSafetyError, ReadoutMode, TriggerMode
-from .camera_defaults import DEFAULT_CAMERA_SERIAL, DISCONNECT_EXPOSURE_S
+from .camera_defaults import (
+    DEFAULT_CAMERA_SERIAL, DISCONNECT_EXPOSURE_S, REQUIRED_CAMERA_SETTINGS,
+)
 from ...safe_io import check_stack_memory
 from ..payload import CameraPayload
 
@@ -110,7 +112,9 @@ class PcoEdgeCamera(BaseCamera):
         if not self._serial or not str(self._serial).isdigit():
             raise ValueError(f"Configured camera serial must be numeric, got {self._serial!r}.")
         try:
-            # The GUI owns configuration; the vendor's default reset is intentional.
+            # pco.Camera() runs the vendor reset to defaults; the GUI owns the
+            # rest of the configuration. The lab's required settings are applied
+            # right after, and verified once exposure has been armed (below).
             self._cam = pco.Camera(interface=self._interface_name, serial=int(self._serial))
             description = getattr(self._cam, "description", {})
             self._description = description
@@ -128,7 +132,9 @@ class PcoEdgeCamera(BaseCamera):
                 raise RuntimeError("This driver requires a pco.edge 5.5 camera.")
             self.get_readout_mode()
             self.get_trigger_mode()
-            self.set_exposure_time(self._exposure_time_s)
+            self._apply_required_camera_settings()
+            self.set_exposure_time(self._exposure_time_s)  # arms the camera
+            self.check_required_camera_settings(self._cam.configuration)
             self._roi = self.get_roi()
             self._is_connected = True
             self.state_unknown = False
@@ -142,6 +148,44 @@ class PcoEdgeCamera(BaseCamera):
             self._cam = None
             self._is_connected = False
             raise ConnectionError(f"Failed to connect to PCO camera: {exc}") from exc
+
+    def _apply_required_camera_settings(self) -> None:
+        """Write the lab's required settings (``REQUIRED_CAMERA_SETTINGS``) while idle.
+
+        ``Camera.configuration`` takes the SDK's own keys and strings. Values
+        wanted as ``None`` (pixel rate) are left alone. "noise filter" is only
+        written when the camera lists it in its configuration, because the SDK
+        silently ignores it on cameras without that feature. In pco 2.2.1 the
+        setter ends with its own ``arm_camera()``; ``connect()`` then sets the
+        exposure (arming again) and verifies the readback.
+        """
+        current = self._cam.configuration
+        wanted = {key: value for key, value in REQUIRED_CAMERA_SETTINGS.items()
+                  if value is not None and (key in current or key != "noise filter")}
+        if wanted:
+            self._cam.configuration = wanted
+
+    def get_camera_configuration(self) -> Dict[str, Any]:
+        """Return a JSON-safe copy of the SDK configuration, read while idle.
+
+        Contains ``"timestamp"``, ``"pixel rate"`` (Hz), ``"noise filter"`` (only
+        if the camera supports it), exposure/delay in seconds, ``"roi"`` and the
+        other SDK keys; tuples become lists. Raises while recording or live
+        because the SDK must not be queried mid-recording.
+        """
+        if self._cam is None or not self._is_connected:
+            raise RuntimeError("Camera is not connected; configuration cannot be read.")
+        if getattr(self._cam, "is_recording", False) or getattr(self, "_live_active", False):
+            raise RuntimeError("Stop recording before reading the camera configuration.")
+        def plain(value):
+            if isinstance(value, dict):
+                return {str(k): plain(v) for k, v in value.items()}
+            if isinstance(value, (tuple, list)):
+                return [plain(v) for v in value]
+            if isinstance(value, np.generic):
+                return value.item()
+            return value
+        return plain(dict(self._cam.configuration))
 
     def close(self) -> None:
         """Reset to Rolling Shutter at 100 ms, then release the camera handle.
@@ -464,7 +508,9 @@ class PcoEdgeCamera(BaseCamera):
         unknown = set(configuration) - known
         if unknown:
             raise RuntimeError(f"Cannot preserve unreviewed SDK configuration keys: {sorted(unknown)}")
-        keys = ("timestamp", "acquire", "metadata", "binning", "noise filter", "auto exposure")
+        # timestamp and noise filter are not restored from the snapshot: connect()
+        # applies and verifies the lab's REQUIRED_CAMERA_SETTINGS after each reboot.
+        keys = ("acquire", "metadata", "binning", "auto exposure")
         saved = {"configuration": {k: configuration[k] for k in keys if k in configuration},
                  "timing": None, "signals": [], "pixel_rate": configuration.get("pixel rate"),
                  "auto_exposure_enabled": getattr(self._cam, "_auto_exp_state", None)}
@@ -540,6 +586,7 @@ class PcoEdgeCamera(BaseCamera):
         self.check_exposure_readback(self.get_exposure_time(), exposure,
                                      when="during final shutter verification")
         actual = self._cam.configuration
+        self.check_required_camera_settings(actual)
         if saved.get("expected_pixel_rate") is not None and actual.get("pixel rate") != saved["expected_pixel_rate"]:
             raise RuntimeError("Pixel rate changed during final shutter verification.")
         for key, expected in saved["configuration"].items():
@@ -665,7 +712,7 @@ class PcoEdgeCamera(BaseCamera):
             self.connect()
             self.last_mode_switch_timing["reconnect_s"] = time.perf_counter() - phase
             phase = time.perf_counter()
-            if mode in self._mode_pixel_rates:
+            if mode in self._mode_pixel_rates and REQUIRED_CAMERA_SETTINGS["pixel rate"] is None:
                 rate = self._mode_pixel_rates[mode]
                 self._cam.configuration = {"pixel rate": rate}
                 if self._cam.configuration.get("pixel rate") != rate:
@@ -780,10 +827,11 @@ class PcoEdgeCamera(BaseCamera):
         if previous_id is not None and frame_id != (previous_id + 1) % 2**32:
             raise RuntimeError(f"PCO FIFO frame gap: expected {(previous_id + 1) % 2**32}, got {frame_id}.")
         cam_time, time_text, timestamp_source = _frame_time_fields(raw_meta)
+        from ..strict_json import to_strict_json  # raw_meta as a JSON object, not a repr
         return frame, {
             "frame_id": frame_id, "camera_timestamp": cam_time, "camera_time_str": time_text,
             "timestamp_source": timestamp_source, "host_frame_read_monotonic_ns": time.perf_counter_ns(),
-            "raw_meta": str(raw_meta), "exposure_s": self._recording_exposure_s, "roi": roi,
+            "raw_meta": to_strict_json(raw_meta), "exposure_s": self._recording_exposure_s, "roi": roi,
         }
 
     def _stop_recording(self):

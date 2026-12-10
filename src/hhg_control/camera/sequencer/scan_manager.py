@@ -21,7 +21,9 @@ from typing import Any, Optional
 import numpy as np
 
 from ..drivers.base_camera import BaseCamera, TriggerMode
+from ..drivers.camera_defaults import describe_camera_configuration
 from ..payload import CameraPayload, combine_errors
+from ..strict_json import strict_dumps
 from .recovery import RecoveryJournal
 from ...safe_io import available_physical_memory_bytes, check_disk_space, filesystem_path
 
@@ -492,6 +494,14 @@ class CameraScanManager:
                 "available_physical_memory_at_start_bytes": int(available_memory_at_start),
                 "camera_yields_owned_batches": bool(self.camera.yields_owned_batches),
         }
+        # Camera settings that change pixels or the image rows (timestamp mode,
+        # noise filter) and the pixel rate. Read while the camera is idle: a
+        # BufferedCamera returns the readback it took before recording started.
+        try:
+            camera_configuration = self.camera.get_camera_configuration()
+        except NotImplementedError:
+            camera_configuration = {}  # replay/test doubles: recorded as "unknown"
+        attrs.update(describe_camera_configuration(camera_configuration))
         if scan_plan is not None:
             attrs.update(scan_plan)
         if trigger_mode == TriggerMode.EXTERNAL_EXPOSURE_START:
@@ -834,7 +844,7 @@ class CameraScanManager:
         end = start + len(images)
         image_dset[start:end] = images
         metadata_dset[start:end] = [
-            json.dumps(item, default=_json_safe, sort_keys=True) for item in metadata
+            strict_dumps(item, sort_keys=True) for item in metadata  # strict JSON: NaN/Inf -> null
         ]
 
     def execute_scan(
@@ -911,7 +921,7 @@ class CameraScanManager:
         run_storage_dir = self.storage_dir
         run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
 
-        from .capture_pipeline import BufferedCamera, ClosedFilePipeline
+        from .capture_pipeline import BufferedCamera, ClosedFilePipeline, FileVerificationError
         self.last_scan_pipeline = {}
 
         # Keep the original camera identity and the established setpoint/file
@@ -973,10 +983,24 @@ class CameraScanManager:
                             extra_attrs=extra_attrs, after_frames=step_after_frames,
                         )
                         last_output = filepath
-                        manifest = source.finish_manifest()
-                        storage.submit(filepath, manifest, acquisition={"started_at": started_at,
-                            "capture_and_save_s": time.perf_counter() - started_at,
-                            "writer": writer.last_step_timing, "reader": source.summary()})
+                        try:
+                            manifest = source.finish_manifest()
+                            storage.submit(filepath, manifest, acquisition={"started_at": started_at,
+                                "capture_and_save_s": time.perf_counter() - started_at,
+                                "writer": writer.last_step_timing, "reader": source.summary()})
+                        except FileVerificationError:
+                            raise
+                        except Exception as exc:
+                            # The step file is already published under its final
+                            # name but was never queued for sync and re-read. This
+                            # must end the measurement, not offer Continue: that
+                            # would record this step a second time. The pipeline
+                            # is not trusted after this, so the error path does
+                            # not wait on a file that may never have been queued.
+                            storage.failed = True
+                            raise FileVerificationError(
+                                f"Step file {filepath.name} was saved but could not be queued "
+                                f"for verification: {exc}") from exc
                     except AcquisitionAborted:
                         break
                     finally:
@@ -1006,4 +1030,16 @@ class CameraScanManager:
                 except BaseException as cleanup:
                     raise combine_errors(active_error, cleanup, "recording-tail recovery failed")
                 finally:
-                    storage.close()
+                    try:
+                        if isinstance(active_error, Exception):
+                            # A camera or writer error: finish checking the step
+                            # files that were already closed, as STOP does, so
+                            # they end VERIFIED (or FAILED), not UNVERIFIED. The
+                            # camera recording is closed above, and in a motor
+                            # scan the stage is stationary while recording.
+                            storage.finish_after_error()
+                    except Exception as drain_error:
+                        raise combine_errors(active_error, drain_error,
+                                             "verifying the already-closed step files failed")
+                    finally:
+                        storage.close()

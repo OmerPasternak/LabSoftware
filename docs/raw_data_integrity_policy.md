@@ -18,6 +18,10 @@ or apparent acquisition success.
 - Explicitly configured ROI, exposure, trigger and readout are hardware settings;
   record them faithfully. They do not authorize changes to returned pixels.
 - Never weaken frame-ID, pixel-integrity or completion checks for performance.
+- The camera's binary timestamp is a deliberate, recorded camera setting: it
+  overwrites the first 14 pixels of image row 0 in every frame. The camera noise
+  filter / hot-pixel correction is forced off. Both are applied and verified at
+  every connect (`camera/drivers/camera_defaults.py`) and recorded in every scan file.
 
 ## Display and explicitly requested analysis
 

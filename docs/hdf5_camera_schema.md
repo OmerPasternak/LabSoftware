@@ -59,6 +59,49 @@ different order, so verify the resulting array shape against the stored axis
 attributes before indexing frames. The `frame_metadata/json` values are UTF-8
 JSON strings that can be decoded separately.
 
+## Reading metadata in MATLAB (`hhg_analysis_read_metadata`)
+
+```matlab
+[attrs, frames] = hhg_analysis_read_metadata('step_0003.h5');          % all frames
+[attrs, frames] = hhg_analysis_read_metadata('step_0003.h5', 1, 100);  % frames 1..100
+```
+
+- `attrs` is a struct of all root attributes; each `*_json` attribute is also
+  decoded into `<name>_decoded`.
+- `frames` is a struct array, one element per frame, decoded from
+  `/frame_metadata/json`. Index is 1-based (`frames(k)` is `images(:,:,k)` in
+  `[x y frame]` order); `frame_id` is the camera recorder number, not an index.
+- The per-frame JSON is strict JSON: non-finite numbers (NaN, Infinity) are
+  written as `null`, so `jsondecode` always works.
+- `raw_meta` (the PCO SDK's per-frame metadata) is a nested JSON object with the
+  SDK's own keys and values (older files stored a Python `repr` string, which
+  MATLAB cannot parse). Mapping: numpy numbers become plain numbers, arrays
+  become lists, `bytes` become a lowercase hex string, dates and times become
+  ISO 8601 strings, NaN/Infinity become `null`, and any unknown object becomes its
+  `repr` string. Keys such as `"recorder image number"` become
+  `recorderImageNumber` in MATLAB.
+
+## Camera settings attributes (additive)
+
+Every scan step file records the camera settings that affect pixels or image
+rows, read back from the camera while idle (once per step, before the recording
+starts; never during a recording). Files from before this change lack them. The
+lab's wanted values live in `camera/drivers/camera_defaults.py`
+(`REQUIRED_CAMERA_SETTINGS`); connecting is refused if the camera does not
+report them.
+
+| Attribute | Meaning |
+| --- | --- |
+| `camera_configuration_json` | JSON object: full `pco.Camera.configuration` readback (exposure and delay in s, `roi` one-based inclusive, `timestamp`, `pixel rate` in Hz, `noise filter` if supported, trigger, acquire, metadata, binning, ...). |
+| `camera_timestamp_mode` | SDK timestamp mode: `binary` (the lab setting), `off`, `ascii` or `binary & ascii`. |
+| `camera_noise_filter` | `off` (the lab setting), `on`, `on & hot pixel correction`, or `not supported` when the camera has no noise filter. |
+| `camera_pixel_rate_hz` | Sensor pixel rate in Hz as the camera reports it (not forced by the software). |
+| `camera_timestamp_pixels` | Which pixels the camera timestamp overwrites: `row 0, columns 0-13: camera BCD timestamp` for `binary`, `none` for `off`. |
+
+With `binary`, the first 14 pixels of row 0 (columns 0-13) of every frame hold
+the camera's BCD timestamp, not light; exclude them in analysis. MATLAB:
+`h5readatt(file, '/', 'camera_timestamp_mode')`.
+
 ## Scan metadata (additive, `scan_metadata_version` 1.0)
 
 The camera window's **Scan metadata** box holds the same free-text fields as

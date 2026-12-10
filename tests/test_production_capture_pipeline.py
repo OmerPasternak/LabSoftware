@@ -205,8 +205,10 @@ def test_dead_worker_cannot_leave_a_silent_infinite_wait():
         workers.start()
         workers.sync.terminate()
         workers.sync.join(timeout=5)
-        with pytest.raises(RuntimeError, match="exited unexpectedly"):
+        with pytest.raises(pipeline.FileVerificationError, match="exited unexpectedly"):
             workers.collect()
+        assert workers.failed  # after a storage failure the error path must not wait on it
+        workers.finish_after_error()
     finally:
         workers.close()
 

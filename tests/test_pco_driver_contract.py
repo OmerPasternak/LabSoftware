@@ -15,11 +15,23 @@ class FakePcoCamera:
         self.camera_name = "pco.edge 5.5 TEST DOUBLE"
         self.camera_serial = "12345"
         self.exposure_time = 0.01
-        self.configuration = {"roi": (1, 1073, 64, 1088)}
+        # Like pco.Camera.configuration: the setter merges keys, it does not replace.
+        self._configuration = {"roi": (1, 1073, 64, 1088), "timestamp": "off",
+                               "pixel rate": 95_333_333, "noise filter": "on"}
+        self.configuration_writes = []
         self.is_recording = False
         self.record_calls = []
         self.image_metadata = {"recorder image number": 9}
         self.sdk = FakeSdk()
+
+    @property
+    def configuration(self):
+        return dict(self._configuration)
+
+    @configuration.setter
+    def configuration(self, values):
+        self.configuration_writes.append(dict(values))
+        self._configuration.update(values)
 
     def record(self, number_of_images=1, mode="sequence"):
         self.record_calls.append((number_of_images, mode))
@@ -668,7 +680,7 @@ def test_shutter_reboot_restores_settings_and_raw_image(monkeypatch, fault, auto
     camera._cam.signals[1].update(enabled="on", polarity="high level", selected=1)
     camera._cam.signals[2].update(polarity="low level", filter="medium")
     camera._cam._auto_exp_state = auto_enabled
-    camera._cam.configuration = {"metadata": "on", "timestamp": "off", "acquire": "auto", "binning": (1, 1, "sum"), "noise filter": "off", "auto exposure": ("center", .001, .08)}
+    camera._cam.configuration = {"metadata": "on", "timestamp": "binary", "acquire": "auto", "binning": (1, 1, "sum"), "noise filter": "off", "auto exposure": ("center", .001, .08)}
     expected_config = camera._cam.configuration
     expected_signals = copy.deepcopy(camera._cam.signals)
     expected_signal = copy.deepcopy(camera._cam.signal)
@@ -752,7 +764,7 @@ def test_mock_round_trip_shutter_preserves_user_settings(tmp_path, qtbot):
 
 def test_shutter_switch_refuses_unknown_sdk_setting_before_reboot(monkeypatch):
     fake = FakePcoCamera("USB 3.0")
-    fake.configuration["future setting"] = 7
+    fake._configuration["future setting"] = 7
     monkeypatch.setattr(pco_edge, "pco", SimpleNamespace(Camera=lambda **_: fake))
     monkeypatch.setattr(pco_edge, "PCO_AVAILABLE", True)
     camera = pco_edge.PcoEdgeCamera(serial="12345")

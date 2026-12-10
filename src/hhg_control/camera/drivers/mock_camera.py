@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Tuple, List, Dict, Any
 import numpy as np
 from .base_camera import BaseCamera, CameraSafetyError, ReadoutMode, TriggerMode
-from .camera_defaults import DISCONNECT_EXPOSURE_S
+from .camera_defaults import DISCONNECT_EXPOSURE_S, REQUIRED_CAMERA_SETTINGS
 from ...safe_io import check_stack_memory
 
 
@@ -46,6 +46,28 @@ class MockPcoCamera(BaseCamera):
         self._delay_time_s = 0.0
         self._external_trigger_input_enabled = False
         self._external_trigger_input_polarity = "rising edge"
+        # Simulated camera configuration, using pco.Camera.configuration keys.
+        # Power-on values deliberately differ from the lab's required settings,
+        # so connect() has to apply them. Pixel rate is in Hz.
+        self.simulated_noise_filter_supported = True
+        self._refused_settings: dict[str, Any] = {}
+        self._configuration: dict[str, Any] = {}
+        self._reset_simulated_configuration()
+
+    def _reset_simulated_configuration(self) -> None:
+        """Put the simulated camera in its vendor-default state (as pco.Camera() does)."""
+        self._configuration = {"timestamp": "off", "pixel rate": 286_000_000}
+        if self.simulated_noise_filter_supported:
+            self._configuration["noise filter"] = "on"
+
+    def simulate_refused_setting(self, key: str, value: Any) -> None:
+        """Test hook: the simulated camera ignores writes to ``key`` and reports ``value``.
+
+        Opt-in. Used to test that ``connect()`` refuses a camera that will not
+        take a required setting.
+        """
+        self._refused_settings[key] = value
+        self._configuration[key] = value
 
     def _prepare_simulation_data(self) -> None:
         """Build separated bright/weak lines and a noisy sloping background.
@@ -87,7 +109,36 @@ class MockPcoCamera(BaseCamera):
     def connect(self) -> None:
         """Prepare synthetic data and mark the mock connected; no hardware is used."""
         self._prepare_simulation_data()
+        self._reset_simulated_configuration()
+        for key, value in self._refused_settings.items():
+            self._configuration[key] = value
+        for key, value in REQUIRED_CAMERA_SETTINGS.items():
+            if value is None or key in self._refused_settings:
+                continue
+            if key == "noise filter" and key not in self._configuration:
+                continue  # camera does not support it: not written, as on the real SDK
+            self._configuration[key] = value
+        try:
+            self.check_required_camera_settings(self._configuration)
+        except ConnectionError as exc:
+            self._is_connected = False
+            raise ConnectionError(f"Failed to connect to mock camera: {exc}") from exc
         self._is_connected = True
+
+    def get_camera_configuration(self) -> Dict[str, Any]:
+        """Return a JSON-safe copy of the simulated camera configuration.
+
+        Reports the lab's required settings after ``connect()``: ``"timestamp"``,
+        ``"pixel rate"`` (Hz) and, if supported, ``"noise filter"``, plus the
+        current exposure and delay in seconds and the ROI as a list.
+        """
+        if not self._is_connected:
+            raise RuntimeError("Camera is not connected; configuration cannot be read.")
+        x0, y0, x1, y1 = self.get_roi()
+        return {**self._configuration,
+                "exposure time": float(self._exposure_time_s),
+                "delay time": float(self._delay_time_s),
+                "roi": [x0 + 1, y0 + 1, x1, y1]}
 
     def close(self) -> None:
         """Simulate disconnect defaults: Rolling Shutter and 100 ms exposure."""

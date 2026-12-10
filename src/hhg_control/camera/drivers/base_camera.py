@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from typing import Tuple, List, Dict, Any, Callable
 import numpy as np
 from ..payload import PayloadLedger
+from .camera_defaults import find_setting_mismatches
 
 
 class CameraSafetyError(ValueError):
@@ -116,6 +117,30 @@ class BaseCamera(ABC):
         100 ms exposure before releasing the connection.
         """
         pass
+
+    def get_camera_configuration(self) -> Dict[str, Any]:
+        """Return a JSON-safe copy of the camera's current configuration.
+
+        Read from the camera while it is idle (never during a recording).
+        Keys follow ``pco.Camera.configuration``: ``"timestamp"`` ("off",
+        "binary", ...), ``"noise filter"`` (only when the camera supports it),
+        ``"pixel rate"`` (Hz), ``"exposure time"`` and ``"delay time"`` (s),
+        ``"roi"`` (one-based inclusive x0, y0, x1, y1 as a list), and more.
+        Read-only: it changes nothing on the camera. Drivers that cannot read a
+        configuration (replay or test doubles) raise ``NotImplementedError``;
+        saved files then record these settings as ``unknown``.
+        """
+        raise NotImplementedError("This camera driver cannot report its configuration.")
+
+    def check_required_camera_settings(self, configuration: Dict[str, Any]) -> None:
+        """Raise ``ConnectionError`` if a readback violates the lab's required settings.
+
+        The wanted values live in ``camera_defaults.REQUIRED_CAMERA_SETTINGS``.
+        The message names each setting with its wanted and actual value.
+        """
+        problems = find_setting_mismatches(configuration)
+        if problems:
+            raise ConnectionError("; ".join(problems))
 
     def validate_exposure_time(self, exposure_s: float) -> None:
         """Check whether exposure time is within safe physical limits."""

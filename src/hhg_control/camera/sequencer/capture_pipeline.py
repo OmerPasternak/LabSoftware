@@ -24,11 +24,24 @@ from ...safe_io import available_physical_memory_bytes, filesystem_path
 from ..payload import CameraPayload, PayloadLedger, combine_errors
 
 
+class FileVerificationError(RuntimeError):
+    """A closed step file failed, or can no longer finish, its fsync and re-read.
+
+    Raised (instead of a plain RuntimeError) for every storage-pipeline failure:
+    a FAILED sync or pixel/frame-ID re-read, a storage worker that died, a file
+    that exceeded its verification deadline, a full verification backlog, and a
+    published step file that could not be queued. Callers use it to tell a
+    data-integrity failure apart from an acquisition or hardware error: after
+    it, a measurement must not simply be continued, because an earlier step
+    file is FAILED, UNVERIFIED or has no ``.verification.json`` sidecar.
+    """
+
+
 def _update_metadata_digest(digest, metadata):
     """Hash normalized JSON values using the writer's existing conversion rules."""
-    from .scan_manager import _json_safe
+    from ..strict_json import strict_dumps
     for item in metadata:
-        normalized = json.loads(json.dumps(item, default=_json_safe))
+        normalized = json.loads(strict_dumps(item))
         digest.update((json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8"))
 
 
@@ -62,6 +75,12 @@ class BufferedCamera:
         self.requested_exposure = camera.get_requested_exposure_time()
         self.readout = camera.get_readout_mode()
         self.trigger = camera.get_trigger_mode()
+        # One idle readback per BufferedCamera (per step, or per continuous
+        # recording), taken before any recording starts; none while recording.
+        try:
+            self.camera_configuration = camera.get_camera_configuration()
+        except NotImplementedError:
+            self.camera_configuration = {}
         self.trigger_input = None
         from ..drivers.base_camera import TriggerMode
         if self.trigger == TriggerMode.EXTERNAL_EXPOSURE_START:
@@ -112,6 +131,10 @@ class BufferedCamera:
     def get_sensor_info(self):
         """Return identity cached before recording starts."""
         return self.sensor
+
+    def get_camera_configuration(self):
+        """Return the configuration read while the camera was idle, before recording."""
+        return dict(self.camera_configuration)
 
     def get_roi(self):
         """Return applied, unbinned pixel bounds cached before recording."""
@@ -495,6 +518,9 @@ class ClosedFilePipeline:
         self.frames_synced = 0
         self.peak_pending = 0
         self.closed = False
+        # Set once any storage failure was raised; the pipeline is then not
+        # trusted to finish its pending checks (see finish_after_error).
+        self.failed = False
 
     def start(self, abort_check=None):
         """Warm workers before recording; fail without sending hardware commands."""
@@ -532,7 +558,8 @@ class ClosedFilePipeline:
             timeout = 0
             if kind == "error":
                 _write_status(task["report"], {"status": "FAILED", "file": task["path"], "error": task["error"]})
-                raise RuntimeError("Acquisition file sync/pixel verification failed: " + task["error"])
+                self.failed = True
+                raise FileVerificationError("Acquisition file sync/pixel verification failed: " + task["error"])
             if kind == "synced":
                 acquisition = task.get("acquisition")
                 if acquisition is not None:
@@ -549,10 +576,12 @@ class ClosedFilePipeline:
                 self.completed += 1
         for process in (self.sync, self.verify):
             if process.exitcode is not None:
-                raise RuntimeError(f"Acquisition storage worker exited unexpectedly: {process.name}.")
+                self.failed = True
+                raise FileVerificationError(f"Acquisition storage worker exited unexpectedly: {process.name}.")
         for task in self.pending.values():
             if time.monotonic() > task["deadline"]:
-                raise TimeoutError("Acquisition storage worker exceeded its size-dependent file timeout.")
+                self.failed = True
+                raise FileVerificationError("Acquisition storage worker exceeded its size-dependent file timeout.")
 
     def wait_for_slot(self, abort_check=None):
         """Bound verification backlog before the camera starts another step."""
@@ -567,7 +596,8 @@ class ClosedFilePipeline:
         """Queue a closed file; sync includes its complete source manifest."""
         self.collect()
         if len(self.pending) >= self.limit:
-            raise RuntimeError("Closed-file verification backlog exceeded its bound.")
+            self.failed = True
+            raise FileVerificationError("Closed-file verification backlog exceeded its bound.")
         # Long steps may exceed 120 s of verification; scale the safety timeout
         # to file size rather than treating a TB file as a two-GB diagnostic.
         timeout_s = max(120.0, filesystem_path(path).stat().st_size / 10e6 + 60.0)
@@ -583,6 +613,22 @@ class ClosedFilePipeline:
         """Complete all submitted durability and integrity work before success."""
         while self.pending:
             self.collect(timeout=0.05)
+
+    def finish_after_error(self):
+        """Finish checking already-closed step files after a non-storage error.
+
+        A camera or writer error ends the scan while up to ``limit`` earlier,
+        complete step files may still be syncing or being re-read. Closing the
+        workers at once would mark them UNVERIFIED; STOP already waits for
+        them, and so does this. Each file is still bounded by its own
+        size-scaled deadline, so a stuck worker raises FileVerificationError
+        instead of waiting forever. Does nothing after a storage failure (the
+        pipeline is not trusted then) or once closed. Sends no camera or motor
+        commands.
+        """
+        if self.closed or self.failed:
+            return
+        self.finish()
 
     def durable_summary(self):
         """Rate for this scan segment: first capture preparation to final sync.

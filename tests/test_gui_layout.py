@@ -254,6 +254,9 @@ def test_simulated_writer_memory_fits_8gb_and_physical_budget_is_preserved(qtbot
             assert manager.writer_memory_reserve_bytes == 2 * 2**30
             # Exercise the real full-sensor, long-scan preflight with only
             # 8 GiB available; this constructs a lazy queue, no image stack.
+            # A recording source reads the camera configuration, so the mock
+            # must be connected, as it is before any real recording.
+            window.camera.connect()
             source = capture_pipeline.BufferedCamera(
                 window.camera, 10000, 4, manager.writer_queue_byte_budget,
                 manager.writer_memory_reserve_bytes, lambda: None,
