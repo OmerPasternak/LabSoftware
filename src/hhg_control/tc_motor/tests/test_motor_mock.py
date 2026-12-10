@@ -133,3 +133,18 @@ def test_invalid_target_at_mock_entrypoint_cannot_start_motion(limits):
     motor=MockMotor(limits,initial_position_mm=1);motor.connect()
     with pytest.raises(MotorSafetyError):motor.move_to(-1)
     assert motor.get_position()==1 and not motor.is_moving()
+
+
+def test_mock_validate_target_reproduces_half_count_rule():
+    motor = MockMotor(MotorLimits(0.1, 40, 2, 4, 39.9), initial_position_mm=5, encoder_increment_mm=1e-4)
+    motor.connect()
+    for bad in (0.1, 40.0, 0.1 + 4e-5, 40.0 - 4e-5):
+        with pytest.raises(MotorSafetyError, match="half a count"):
+            motor.validate_target(bad)
+        with pytest.raises(MotorSafetyError):
+            motor.move_to(bad)
+    assert motor.motion_enabled and motor.get_position() == 5
+    assert motor.validate_target(0.1 + 6e-5) == 0.1 + 6e-5
+    exact = MockMotor(MotorLimits(0.1, 40, 2, 4, 39.9), initial_position_mm=5, encoder_increment_mm=0)
+    exact.connect()
+    assert exact.validate_target(40.0) == 40.0

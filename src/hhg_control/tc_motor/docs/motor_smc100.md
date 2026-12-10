@@ -116,6 +116,14 @@ the path. The report preserves verified steps and faults even when a test aborts
    verified arrival plus the configured settling time. The existing controller
    velocity and acceleration are used.
 
+**Targets near a limit are refused.** `PA` rounds to the nearest encoder count
+(`SU`, about 0.0000354 mm), so `validate_target` requires target +/- half a count
+to stay inside both the 0–40 mm hard travel and the profile limits. A setpoint
+exactly at 40.0 mm or at the profile minimum (0.1 mm) is therefore refused, for
+example with "keep setpoints at least 0.0000177 mm inside 0.1–40 mm". The
+refusal happens before any motion or serial write, latches no fault and sends
+no STOP; scan preflight reports the failing step (1-based) or the approach point.
+
 Motion targets and their encoder rounding must fit the intersection of the
 requested 0–100 test interval, controller limits and reviewed safety profile.
 The controller must already be READY at a position with reviewed clearance in

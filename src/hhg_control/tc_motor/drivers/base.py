@@ -196,6 +196,43 @@ class BaseMotor(ABC):
             raise MotorSafetyError("Physical motion is locked; a reviewed safety profile is required.")
         return self.limits.validate_position(target_mm)
 
+    def _half_count_mm(self) -> float:
+        """Half an encoder increment in mm (0 when unknown); no I/O. Overridden by drivers."""
+        return 0.0
+
+    def _hard_travel_mm(self) -> tuple[float, float] | None:
+        """Mechanical hard travel (low, high) in mm, or None if the driver has none."""
+        return None
+
+    def validate_target(self, target_mm: float) -> float:
+        """Validate a commanded target in mm; refuse it up front, never latching a fault.
+
+        Does everything ``validate_position`` does and additionally requires
+        target +/- half an encoder count to lie inside the hard travel and the
+        profile limits, because the controller rounds ``PA`` to the nearest
+        count. A target exactly on a limit is therefore refused; keep setpoints
+        at least half a count (about 0.0000177 mm for the lab stage) inside.
+        Performs no serial I/O (uses the cached increment), changes no state and
+        raises ``MotorSafetyError`` before any motion is possible.
+        """
+        target = self.validate_position(target_mm)
+        assert self.limits is not None
+        low, high = self.limits.min_position_mm, self.limits.max_position_mm
+        hard = self._hard_travel_mm()
+        label = "limits"
+        if hard is not None:
+            if hard[0] > low or hard[1] < high:
+                label = "hard travel limit"
+            low, high = max(low, hard[0]), min(high, hard[1])
+        half = self._half_count_mm()
+        if not (low <= target - half and target + half <= high):
+            raise MotorSafetyError(
+                f"Target {target:.7g} mm is too close to the travel limit: the controller rounds to "
+                f"the nearest encoder count, so keep setpoints at least {half:.7f} mm "
+                f"(half a count) inside the {label} {low:g}-{high:g} mm."
+            )
+        return target
+
     def move_relative(self, delta_mm: float) -> None:
         """Start a relative move in mm using fresh readback and absolute validation."""
         delta = finite(delta_mm, "Relative displacement (mm)")

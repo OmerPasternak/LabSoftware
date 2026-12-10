@@ -458,3 +458,18 @@ def test_external_cancel_during_motion_preflight_prevents_dispatch(rig, monkeypa
     assert motor.get_position() == 1
     assert motor.stops == 1
     assert motor._motion_guard_check is None
+
+
+def test_refused_target_is_a_plain_refusal_without_stop_or_latch(rig):
+    clock, motor, seq = rig
+    # Limits are 0-10 mm; give the mock an encoder count so it keeps half of it clear.
+    motor._encoder_increment_mm = 1e-4
+    with pytest.raises(MotorSafetyError):
+        seq.move_to(10.0)
+    with pytest.raises(MotorSafetyError):
+        seq.move_relative(9.0)  # from 1 mm -> exactly 10 mm
+    with pytest.raises(MotorSafetyError):
+        seq.scan([2.0, 0.0], lambda status: None)
+    assert motor.stops == 0 and motor.moves == []
+    assert not motor.stop_requested and not seq.stop_requested
+    assert seq.move_to(2.0).position_mm == 2.0  # still usable

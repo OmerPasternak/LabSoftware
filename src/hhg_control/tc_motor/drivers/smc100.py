@@ -623,8 +623,20 @@ class SMC100Motor(BaseMotor):
                            state in self.MOVING, state in self.READY and not error and not self._fault,
                            native_position=position)
 
+    def _half_count_mm(self) -> float:
+        """Half the cached SU encoder increment in mm (0 before settings are read)."""
+        return self.inspection_settings.get("SU", 0.0) / 2
+
+    def _hard_travel_mm(self) -> tuple[float, float]:
+        """The 0-40 mm hard travel, mm."""
+        return HARD_TRAVEL_MM
+
     def move_to(self, target_mm: float) -> None:
         """Start one PA move after readiness/position and rounded-target checks.
+
+        ``target_mm`` (mm) is first checked by ``validate_target``: target
+        +/- half an encoder count must stay inside the hard travel and profile
+        limits. That refusal sends nothing and does not latch a fault.
 
         A fresh TS/TP readback (READY, position) precedes every PA. Identity and
         settings are re-verified when due (see SETTINGS_RECHECK_MOVES/_S), and
@@ -633,11 +645,8 @@ class SMC100Motor(BaseMotor):
         """
         with self._lock:
             dispatch_started = time.monotonic()
-            target = self.validate_position(target_mm)
-            low, high = HARD_TRAVEL_MM
-            half_count = self.inspection_settings.get("SU", 0.0) / 2
-            if not (low <= target - half_count and target + half_count <= high):
-                raise MotorSafetyError(f"Target {target:g} mm is outside the hard travel limit {low:g}–{high:g} mm.")
+            # Refused before the try below, so a refused target never latches a fault.
+            target = self.validate_target(target_mm)
             if self._fault:
                 raise MotorSafetyError(f"Motion is latched off: {self._fault}")
             if self.stop_requested:

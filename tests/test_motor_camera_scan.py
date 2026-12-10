@@ -14,6 +14,8 @@ from hhg_control.tc_motor.drivers.base import MotorLimits, MotorSafetyError
 from hhg_control.tc_motor.drivers.mock import MockMotor
 from hhg_control.tc_motor.sequencer import MotorSequencer
 
+SU = 3.53932e-05  # the lab stage's encoder increment, mm
+
 
 def _camera(tmp_path):
     camera = MockPcoCamera()
@@ -24,8 +26,10 @@ def _camera(tmp_path):
                                      writer_memory_reserve_bytes=0)
 
 
-def _motor(limits=SIMULATED_SCAN_MOTOR_LIMITS, position=5.0):
-    sequencer = MotorSequencer(MockMotor(limits, initial_position_mm=position), poll_interval_s=0.01)
+def _motor(limits=SIMULATED_SCAN_MOTOR_LIMITS, position=5.0, encoder_increment_mm=0.0):
+    sequencer = MotorSequencer(
+        MockMotor(limits, initial_position_mm=position, encoder_increment_mm=encoder_increment_mm),
+        poll_interval_s=0.01)
     sequencer.connect()
     return sequencer
 
@@ -56,6 +60,32 @@ def test_preflight_rejects_unsafe_paths_before_any_motion():
     motor.disconnect()
     with pytest.raises(MotorSafetyError):
         preflight_motor_scan(motor, MotorScanPlan(5.0, 0.01, 2, 1))
+
+
+def test_preflight_refuses_setpoints_within_half_a_count_of_a_limit():
+    motor = _motor(MotorLimits(0.1, 40.0, 5.0, 20.0, 39.9), position=39.0, encoder_increment_mm=SU)
+    dispatched = []
+    original = motor.driver.move_to
+    motor.driver.move_to = lambda target: (dispatched.append(target), original(target))
+    with pytest.raises(MotorSafetyError, match="step 3"):  # ends exactly at 40.0 mm
+        preflight_motor_scan(motor, MotorScanPlan(39.8, 0.1, 3, 1, approach_mm=0))
+    preflight_motor_scan(motor, MotorScanPlan(39.7, 0.1, 3, 1, approach_mm=0))  # ends at 39.9
+    preflight_motor_scan(motor, MotorScanPlan(39.7, 0.0999, 3, 1, approach_mm=0))
+    with pytest.raises(MotorSafetyError, match="step 1"):  # starts exactly at 0.1 mm
+        preflight_motor_scan(motor, MotorScanPlan(0.1, 0.1, 2, 1, approach_mm=0), 0)
+    with pytest.raises(MotorSafetyError, match="approach point"):
+        preflight_motor_scan(motor, MotorScanPlan(0.2, 0.1, 2, 1, approach_mm=0.1))
+    assert dispatched == [] and motor.motion_enabled and not motor.stop_requested
+    motor.disconnect()
+
+
+def test_preflight_accepts_just_inside_the_limits():
+    motor = _motor(MotorLimits(0.1, 40.0, 5.0, 20.0, 39.9), position=0.2, encoder_increment_mm=SU)
+    preflight_motor_scan(motor, MotorScanPlan(0.1001, 0.1, 2, 1, approach_mm=0))
+    motor.disconnect()
+    motor = _motor(MotorLimits(0.1, 40.0, 5.0, 20.0, 39.9), position=39.5, encoder_increment_mm=SU)
+    preflight_motor_scan(motor, MotorScanPlan(39.9999, -0.1, 2, 1, approach_mm=0))
+    motor.disconnect()
 
 
 def test_per_step_metadata_is_saved_and_summarized(tmp_path):

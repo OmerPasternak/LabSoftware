@@ -26,8 +26,17 @@ class MockMotor(BaseMotor):
         velocity_mm_s: float | None = None,
         acceleration_mm_s2: float | None = None,
         clock: Callable[[], float] = time.monotonic,
+        encoder_increment_mm: float = 0.0,
     ) -> None:
-        """Set synthetic position, mm/s speed, and mm/s² acceleration within limits."""
+        """Set synthetic position, mm/s speed, and mm/s² acceleration within limits.
+
+        ``encoder_increment_mm`` (mm, default 0 = exact) reproduces the real
+        controller's rounding: ``validate_target`` keeps half of it clear of
+        the limits. Pass the lab SU, 3.53932e-05, to mimic the real stage.
+        """
+        self._encoder_increment_mm = finite(encoder_increment_mm, "encoder_increment_mm")
+        if self._encoder_increment_mm < 0:
+            raise MotorSafetyError("Encoder increment must not be negative.")
         if not isinstance(limits, MotorLimits):
             raise MotorSafetyError("The mock requires explicit synthetic MotorLimits.")
         super().__init__(limits)
@@ -113,10 +122,18 @@ class MockMotor(BaseMotor):
             moving = self._profile is not None
             return MotorStatus(self._position, "MOVING" if moving else "READY", self._state_code, 0, moving, not moving)
 
+    def _half_count_mm(self) -> float:
+        """Half the simulated encoder increment in mm."""
+        return self._encoder_increment_mm / 2
+
     def move_to(self, target_mm: float) -> None:
-        """Start an absolute mm move, enforcing current, target, step and ready state."""
+        """Start an absolute mm move, enforcing current, target, step and ready state.
+
+        The target must also keep half an encoder count clear of the limits
+        (``validate_target``), like the physical driver.
+        """
         with self._lock:
-            target = self.validate_position(target_mm)
+            target = self.validate_target(target_mm)
             self._update()
             self.check_motion_guard()
             if self._profile is not None:

@@ -159,10 +159,19 @@ def preflight_motor_scan(motor, plan: MotorScanPlan, start_step: int = 0) -> Mot
         raise MotorSafetyError("TC motor communication is uncertain; reconnect before scanning.")
     if motor.stop_requested:
         motor.acknowledge_stop()
-    targets = [motor.driver.validate_position(plan.setpoint(i)) for i in range(start_step, plan.num_steps)]
+    # validate_target also keeps half an encoder count (mm) clear of the limits.
+    targets = []
+    for i in range(start_step, plan.num_steps):
+        try:
+            targets.append(motor.driver.validate_target(plan.setpoint(i)))
+        except MotorSafetyError as exc:
+            raise MotorSafetyError(f"Scan step {i + 1} refused: {exc}") from exc
     approach = plan.approach_point(start_step)
     if approach is not None:
-        motor.driver.validate_position(approach)
+        try:
+            motor.driver.validate_target(approach)
+        except MotorSafetyError as exc:
+            raise MotorSafetyError(f"Scan approach point refused: {exc}") from exc
     status = motor.snapshot()
     if status.error_code:
         raise MotorSafetyError(f"TC motor reports controller error {status.error_code:#x}.")

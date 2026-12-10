@@ -405,7 +405,8 @@ class MotorSequencer:
         """
         with self._operation():
             timeout, settle = self._timing(timeout_s, settle_s)
-            target = self.driver.validate_position(target_mm)
+            # A refused target is a plain refusal: no motion, no STOP, no latch.
+            target = self.driver.validate_target(target_mm)
             try:
                 return self._move(target, timeout, settle, cancel_event, on_status)
             except BaseException as error:
@@ -427,15 +428,21 @@ class MotorSequencer:
             timeout, settle = self._timing(timeout_s, settle_s)
             if not self.motion_enabled or self.limits is None:
                 raise MotorSafetyError("Motion is locked; a reviewed safety profile is required.")
+            refused = False
             try:
                 deadline = time.monotonic() + timeout
                 self._check_motion_deadline(deadline, cancel_event)
                 current = self._checked_status(require_ready=True)
                 assert current.position_mm is not None
-                target = self.driver.validate_position(current.position_mm + delta)
+                try:
+                    target = self.driver.validate_target(current.position_mm + delta)
+                except MotorSafetyError:
+                    refused = True  # Nothing was commanded: no STOP, no latch.
+                    raise
                 return self._move(target, timeout, settle, cancel_event, on_status, deadline=deadline, initial=current)
             except BaseException as error:
-                self._cleanup_after_error(error)
+                if not refused:
+                    self._cleanup_after_error(error)
                 raise
 
     def scan(
@@ -461,7 +468,7 @@ class MotorSequencer:
             timeout, settle = self._timing(timeout_s, settle_s)
             if not callable(measure):
                 raise TypeError("measure must be callable.")
-            targets = [self.driver.validate_position(value) for value in positions_mm]
+            targets = [self.driver.validate_target(value) for value in positions_mm]
             if not targets:
                 return []
             results: list[ScanPoint[T]] = []

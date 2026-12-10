@@ -358,3 +358,36 @@ def test_connect_still_refuses_a_fresh_command_error_after_settings_reads():
     with pytest.raises(MotorError, match="Controller command error C"):
         driver.connect()
     assert not driver.is_connected
+
+
+def _lab_like_driver():
+    """Fake-transport driver with lab-like 0.1-40 mm limits (synthetic, not the lab profile)."""
+    transport = FakeTransport()
+    transport.responses["SR?"] = "40.2"  # controller software limit leaves the 0.1 mm clearance
+    lab = replace(profile(), limits=MotorLimits(0.1, 40, 1, 2, 2))
+    driver = SMC100Motor("ASRL21::INSTR", profile=lab, transport_factory=lambda: transport)
+    driver.connect()
+    transport.commands.clear()
+    return driver, transport
+
+
+@pytest.mark.parametrize("target", [40.0, 0.1, 0.1 + 4e-5, 40.0 - 4e-5])
+def test_target_within_half_count_of_a_limit_is_refused_without_latching(target):
+    driver, io = _lab_like_driver()  # SU = 0.0001 mm, half count 5e-5 mm
+    with pytest.raises(MotorSafetyError, match="half a count"):
+        driver.move_to(target)
+    assert io.commands == []  # no serial I/O at all, in particular no PA
+    assert driver.motion_enabled
+    driver.move_to(2.0)  # a following valid move still works
+    assert "1PA2.000000000000" in io.commands
+    driver.close()
+
+
+def test_validate_target_accepts_targets_clear_of_the_limits_and_sends_nothing():
+    driver, io = _lab_like_driver()
+    assert driver.validate_target(0.1 + 6e-5) == 0.1 + 6e-5
+    assert driver.validate_target(40.0 - 6e-5) == 40.0 - 6e-5
+    with pytest.raises(MotorSafetyError):
+        driver.validate_target(40.1)
+    assert io.commands == []
+    driver.close()
