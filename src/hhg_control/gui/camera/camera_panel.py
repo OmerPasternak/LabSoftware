@@ -837,11 +837,17 @@ class CameraMainWindow(QMainWindow):
         group = QGroupBox("Scan metadata")
         group.setFixedWidth(636)
         # Each label is a small tag joined to the left of its box, drawn in the
-        # same colours as the Pixel Intensity Metrics bar above it.
+        # same colours as the Pixel Intensity Metrics bar above it. The boxes get
+        # the same fine outline instead of the native style's dark underline.
         group.setStyleSheet(
             "QLabel#scanMetadataTag { background: #f8f9fa; color: #212529; font-weight: bold;"
             " border: 1px solid #dee2e6; border-right: none;"
             " border-top-left-radius: 3px; border-bottom-left-radius: 3px; padding: 0 6px; }"
+            "QLineEdit, QPlainTextEdit { background: #ffffff; border: 1px solid #dee2e6; }"
+            "QLineEdit { border-top-right-radius: 3px; border-bottom-right-radius: 3px; padding: 1px 3px; }"
+            "QPlainTextEdit { border-radius: 3px; }"
+            "QLineEdit:focus, QPlainTextEdit:focus { border-color: #86b7fe; }"
+            "QLineEdit:disabled, QPlainTextEdit:disabled { background: #f1f3f5; color: #6c757d; }"
         )
         grid = QGridLayout(group)
         # No spacing, so each tag touches its box; columns 2 and 5 are the gaps.
