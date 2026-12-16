@@ -371,3 +371,44 @@ def test_triggered_tab_refuses_without_a_disk_test_and_runs_with_one(qtbot, tmp_
     assert camera.get_roi() == roi_before and camera.get_trigger_mode() == trigger_before
     assert tabs.btn_triggered.isEnabled()
     assert len(list((tmp_path / "triggered_roi_tests").rglob("triggered_roi_report.json"))) == 1
+
+
+def test_disk_tab_stress_button_runs_and_cleans_up(qtbot, tmp_path, monkeypatch, plenty_of_space):
+    camera = SimulatedTriggerCamera()
+    camera.connect()
+    window, dialog = _window(qtbot, tmp_path, camera)
+    _yes(monkeypatch)
+    tabs = dialog.saving_tests
+    tabs.spn_disk_gib.setValue(0.002)
+    tabs.btn_stress.click()
+    assert tabs.btn_stress.text() == "Stop stress test" and not tabs.btn_disk.isEnabled() and dialog.is_busy()
+    qtbot.waitUntil(lambda: tabs.disk_task is None, timeout=30000)
+    text = tabs.txt_disk_result.toPlainText()
+    assert text.startswith("Stress test ") and "all verified: True" in text
+    assert tabs.btn_disk.isEnabled() and tabs.btn_stress.text() == "Run stress test"
+    assert not list((tmp_path / "disk_speed_tests").glob("disk_stress_scratch_*"))
+    assert "No disk speed test" in tabs.lbl_disk_status.text()  # a stress run is not a speed result
+
+
+def test_disk_tests_and_measurements_never_overlap(qtbot, tmp_path, monkeypatch, plenty_of_space):
+    camera = SimulatedTriggerCamera()
+    camera.connect()
+    window, dialog = _window(qtbot, tmp_path, camera)
+    shown = _yes(monkeypatch)
+    tabs = dialog.saving_tests
+    window._paused_step = 0  # a paused, resumable scan
+    tabs.btn_stress.click()
+    tabs.btn_disk.click()
+    assert tabs.disk_task is None and len(shown) == 2 and "Finish or cut" in shown[0]
+    window._paused_step = None
+
+    from hhg_control.gui.camera import camera_panel
+
+    monkeypatch.setattr(camera_panel.QMessageBox, "information", lambda *args: shown.append(args[-1]))
+    tabs.disk_task = object()  # a disk test is running
+    try:
+        assert "disk test" in window._benchmark_busy_reason()
+        window._toggle_measurement_scan()
+        assert window.active_scan_task is None and "disk test" in shown[-1]
+    finally:
+        tabs.disk_task = None

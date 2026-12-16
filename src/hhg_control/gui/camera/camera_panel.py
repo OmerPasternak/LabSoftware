@@ -890,6 +890,12 @@ class CameraMainWindow(QMainWindow):
     def _scan_running(self) -> bool:
         return self.active_scan_task is not None and self.active_scan_task.isRunning()
 
+    def _disk_test_running(self) -> bool:
+        """True while the Tests dialog's disk speed or stress test writes to the data drive."""
+        dialog = self._phase_dialog
+        tabs = getattr(dialog, "saving_tests", None) if dialog is not None else None
+        return bool(tabs is not None and tabs.is_busy())
+
     def _refresh_motor_controls(self) -> None:
         """Retry only when the camera is connected but the motor is not; moves only when idle."""
         idle = self.active_motor_task is None and self.active_scan_task is None
@@ -1189,6 +1195,8 @@ class CameraMainWindow(QMainWindow):
         """Why a camera + motor benchmark cannot start now, or None when it can."""
         if self._scan_running() or self._paused_step is not None:
             return "Finish or cut the current measurement first."
+        if self._disk_test_running():
+            return "Wait for the disk test in the Tests dialog to finish (or stop it): it competes for the data drive."
         if not self.camera.is_connected:
             return "Press GO first: the camera and the TC motor connect together."
         if self.motor is None or self._motor_position_mm is None:
@@ -2948,6 +2956,13 @@ class CameraMainWindow(QMainWindow):
         # If scan is already running, this button functions as Stop
         if self.active_scan_task is not None and self.active_scan_task.isRunning():
             self._on_stop_clicked()
+            return
+
+        if self._disk_test_running():
+            message = "Wait for the disk test in the Tests dialog to finish (or stop it): it competes for the data drive."
+            self._append_log(f"[SCAN BLOCKED] {message}")
+            QMessageBox.information(self, "Disk test running", message)
+            self._resume_live_if_scan_not_started()
             return
 
         if self._configuration_busy() or self.active_preview_task is not None or self._hardware_state_unknown:

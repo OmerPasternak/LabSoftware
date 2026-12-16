@@ -3,7 +3,9 @@
 Each tab has one button and each run writes one JSON report:
 
 * Disk speed: sustained write speed of the data drive (``hhg_control.scan.disk_speed``).
-  No camera; deletes only its own scratch file.
+  No camera; deletes only its own scratch file. Its second button runs the
+  stress test (``hhg_control.scan.disk_stress``): the same size written as one
+  file per scan step, each read back and checked; deletes only its own files.
 * Triggered ROI: tallest ROI that saves every laser pulse at 1000 Hz (500 Hz one
   click away) through the real scan save path, then a soak of the tallest
   passing height (``hhg_control.scan.triggered_roi``). Uses the camera like a
@@ -84,6 +86,17 @@ class SavingTestTabs:
     def _root(self) -> Path:
         return Path(self.main_window.txt_storage_dir.text().strip()).expanduser().resolve()
 
+    def _disk_busy_reason(self) -> str | None:
+        """Why a disk test must not start now (a measurement would compete for the drive), or None."""
+        mw = self.main_window
+        if mw._scan_running() or mw._paused_step is not None:
+            return "Finish or cut the current measurement first: the test would compete with it for the drive."
+        if mw.active_preview_task is not None:
+            return "Wait for the current camera command to finish."
+        if self.dialog.offline_task is not None:
+            return "Wait for the offline check to finish: it writes to the same drive."
+        return None
+
     def _refuse(self, title: str, message: str) -> bool:
         self.main_window._append_log(f"[{title.upper()} BLOCKED] {message}")
         QMessageBox.information(self.dialog, title, message)
@@ -111,10 +124,21 @@ class SavingTestTabs:
         self.btn_disk.setStyleSheet("font-weight: bold; padding: 5px;")
         self.btn_disk.clicked.connect(self._toggle_disk_test)
         lay.addWidget(self.btn_disk, 1, 3)
+        lay.addWidget(_intro(
+            "Stress test: the same size written like a scan, one file per step (5000 frames at the current ROI, "
+            "kept within 64 MiB-4 GiB), each fsync'ed, read back and checked byte for byte (the read may come from "
+            "the Windows cache, as in a scan). Files stay until the end so the drive fills, then only the test's own "
+            "files are deleted. Passes if every file is verified and the slowest full-size file is at least 1.5 x "
+            "the camera's free-running data rate at the current width. Use a size well above RAM (e.g. 600 GiB): "
+            "a smaller run says nothing about the drive's slow mode."), 2, 0, 1, 3)
+        self.btn_stress = QPushButton("Run stress test")
+        self.btn_stress.setStyleSheet("font-weight: bold; padding: 5px;")
+        self.btn_stress.clicked.connect(self._toggle_stress_test)
+        lay.addWidget(self.btn_stress, 2, 3)
         self.txt_disk_result = QTextEdit()
         self.txt_disk_result.setReadOnly(True)
         self.txt_disk_result.setStyleSheet("font-family: Consolas, monospace; font-size: 10px;")
-        lay.addWidget(self.txt_disk_result, 2, 0, 1, 4)
+        lay.addWidget(self.txt_disk_result, 3, 0, 1, 4)
         self._set_default_disk_size()
         self.dialog.tabs.addTab(tab, "Disk speed")
 
@@ -139,8 +163,10 @@ class SavingTestTabs:
         )
 
         if self.disk_task is not None:
-            self._disk_stop.set()
-            self.btn_disk.setText("Stopping...")
+            self._stop_disk_task()
+            return
+        if (reason := self._disk_busy_reason()) is not None:
+            self._refuse("Disk speed test", reason)
             return
         root = self._root()
         total = int(self.spn_disk_gib.value() * 2**30)
@@ -160,16 +186,73 @@ class SavingTestTabs:
         def run(progress):
             return run_disk_speed_test(root, total, roi=roi, abort_check=self._disk_stop.is_set, progress=progress)
 
-        task = MotorCallTask(run, "Disk speed test", with_progress=True)
+        self._start_disk_task(run, "Disk speed test", self._on_disk_done, DiskSpeedRefused.__name__)
+        self.btn_disk.setText("Stop disk test")
+        self.btn_stress.setEnabled(False)
+        self.main_window._append_log(f"[DISK TEST] {total / 2**30:.1f} GiB on {drive_of(root)}")
+
+    def _toggle_stress_test(self) -> None:
+        from hhg_control.scan.disk_speed import DiskSpeedRefused, disk_test_folder, drive_of
+        from hhg_control.scan.disk_stress import required_rate_mb_s, run_disk_stress_test, step_file_bytes
+
+        if self.disk_task is not None:
+            self._stop_disk_task()
+            return
+        if (reason := self._disk_busy_reason()) is not None:
+            self._refuse("Disk stress test", reason)
+            return
+        root = self._root()
+        total = int(self.spn_disk_gib.value() * 2**30)
+        roi = self.main_window._entered_roi()
+        step = step_file_bytes(roi)
+        required = required_rate_mb_s(roi)
+        minutes = total / (ASSUMED_DISK_MB_S * 1e6) / 60
+        answer = QMessageBox.question(
+            self.dialog, "Run the disk stress test?",
+            f"Write {total / 2**30:.1f} GiB to {disk_test_folder(root)} (drive {drive_of(root)}) as about "
+            f"{max(1, round(total / step))} files of {step / 2**30:.2f} GiB, each read back and checked; at least "
+            f"{minutes:.0f} min at {ASSUMED_DISK_MB_S:.0f} MB/s (read-back adds time).\n\nPasses if the slowest file "
+            f"writes at {required:.0f} MB/s or more. The files are kept until the end, then deleted (also on stop "
+            "or error); nothing else is touched. The camera and motor are not used.\n\nContinue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._disk_stop.clear()
+
+        def run(progress):
+            return run_disk_stress_test(root, total, roi=roi, abort_check=self._disk_stop.is_set, progress=progress)
+
+        self._start_disk_task(run, "Disk stress test", self._on_stress_done, DiskSpeedRefused.__name__)
+        self.btn_stress.setText("Stop stress test")
+        self.btn_disk.setEnabled(False)
+        self.main_window._append_log(f"[DISK STRESS] {total / 2**30:.1f} GiB on {drive_of(root)}")
+
+    def _start_disk_task(self, run, name: str, on_done, refused_name: str) -> None:
+        task = MotorCallTask(run, name, with_progress=True)
         task.progress.connect(lambda text: self.dialog.lbl_result.setText(str(text)))
-        task.succeeded.connect(self._on_disk_done)
-        task.failed.connect(lambda error: self._on_disk_failed(error, DiskSpeedRefused.__name__))
+        task.succeeded.connect(on_done)
+        task.failed.connect(lambda error: self._on_disk_failed(error, refused_name))
         task.finished.connect(self._on_disk_finished)
         self.disk_task = task
-        self.btn_disk.setText("Stop disk test")
-        self.dialog.lbl_result.setText("Disk speed test running...")
-        self.main_window._append_log(f"[DISK TEST] {total / 2**30:.1f} GiB on {drive_of(root)}")
+        self.dialog.lbl_result.setText(f"{name} running...")
         task.start()
+
+    def _stop_disk_task(self) -> None:
+        self._disk_stop.set()
+        for button in (self.btn_disk, self.btn_stress):
+            if button.isEnabled():
+                button.setText("Stopping...")
+
+    def _on_stress_done(self, report: dict) -> None:
+        from hhg_control.scan.disk_stress import format_stress_report
+
+        text = format_stress_report(report)
+        samples = ["", " file  end GiB  write MB/s  fsync s  read MB/s  verified"] + [
+            f"{s['index']:5d}  {s['end_bytes'] / 2**30:7.1f}  {s['mb_s']:10.0f}  {s['fsync_s']:7.2f}  "
+            f"{s['read_mb_s']:9.0f}  {s['verified']}" for s in report.get("samples", [])]
+        self.txt_disk_result.setPlainText("\n".join([text] + samples))
+        self.dialog.lbl_result.setText(text.splitlines()[0])
+        self.main_window._append_log(f"[DISK STRESS] {text.splitlines()[0]} ({report.get('report_file')})")
 
     def _on_disk_done(self, report: dict) -> None:
         from hhg_control.scan.disk_speed import format_disk_report
@@ -194,6 +277,9 @@ class SavingTestTabs:
         if task is not None:
             task.deleteLater()
         self.btn_disk.setText("Run disk speed test")
+        self.btn_stress.setText("Run stress test")
+        self.btn_disk.setEnabled(True)
+        self.btn_stress.setEnabled(True)
         if getattr(self.main_window, "_closing", False):
             self.main_window.close()
 

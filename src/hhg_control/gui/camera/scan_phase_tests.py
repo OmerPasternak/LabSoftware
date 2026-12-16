@@ -357,6 +357,9 @@ class ScanPhaseTestsDialog(QDialog):
     def _run_offline(self) -> None:
         if self.offline_task is not None:
             return
+        if self.saving_tests.is_busy():  # it writes a small scan folder: keep it off the drive under test
+            self.lbl_result.setText("Wait for the disk test to finish first.")
+            return
         base = Path(self.main_window.txt_storage_dir.text().strip()).expanduser() / "scan_offline_checks"
         base.mkdir(parents=True, exist_ok=True)
         self.lbl_result.setText("Offline check running...")
