@@ -95,9 +95,14 @@ WEAKENED_TEST = re.compile(
     r"^-(?!--).*(\bassert\b|pytest\.raises|approx|\btol)"
     r"|^\+(?!\+\+).*(skip|xfail|importorskip)"
 )
-# A git commit anywhere in a shell command. Over-matching (e.g. inside quotes)
-# is the safe direction.
-COMMIT = re.compile(r"\bgit(?:\.exe)?\b(?P<options>[^;&|\n]*?)\bcommit\b", re.IGNORECASE)
+# A git commit anywhere in a shell command. Over-matching (e.g. inside quotes,
+# `commit-tree`, `--commit`, `alias.ci=commit`) is the safe direction. Not
+# matched: `--no-commit` (an option that means "do not commit") and "commit"
+# inside a path or file name (`notes/commit.txt`, `C:\logs\commit`).
+COMMIT = re.compile(
+    r"\bgit(?:\.exe)?\b(?P<options>[^;&|\n]*?)(?<!no-)(?<![/\\.:])\bcommit\b(?![./\\])",
+    re.IGNORECASE,
+)
 # A folder change at the start of a shell segment.
 CHANGE_DIR = re.compile(
     r"(?:^|[;&|\n(]\s*)(?:cd|pushd|chdir|Set-Location|Push-Location|sl)\s+(?:/d\s+|-(?:Literal)?Path\s+)?"

@@ -125,6 +125,39 @@ def test_misread_commands_still_check_the_main_checkout(gate, monkeypatch, capsy
     assert _hook(module, monkeypatch, capsys, worktree, command)
 
 
+@pytest.mark.parametrize("command", [
+    "git revert --no-commit HEAD",
+    "git merge --NO-COMMIT side",
+    "git cherry-pick -x --no-commit side",
+    "git add notes/commit.txt",
+    "git add commit.txt",
+    r"git -C C:\logs\commit status",
+    "git -C C:/logs/commit-graph log",
+    "git status",
+])
+def test_commands_that_do_not_commit_pass(gate, monkeypatch, capsys, command):
+    """The word "commit" in an option or a path is not a commit."""
+    module, main, _ = gate
+    _edit(main)
+    assert not _hook(module, monkeypatch, capsys, main, command)
+
+
+@pytest.mark.parametrize("command", [
+    "git commit -m step",
+    "git revert --no-commit HEAD && git commit -m step",
+    "git revert --commit HEAD",
+    "git commit-tree HEAD^{tree} -m step",
+    'git "commit" -m step',
+    "git -c alias.ci=commit ci -m step",
+    "git -C C:/logs/commit commit -m step",
+    "git.exe Commit -m step",
+])
+def test_real_commits_are_still_gated(gate, monkeypatch, capsys, command):
+    module, main, _ = gate
+    _edit(main)
+    assert _hook(module, monkeypatch, capsys, main, command)
+
+
 def test_missing_hook_folder_still_checks_the_script_checkout(gate, monkeypatch, capsys):
     module, main, _ = gate
     _edit(main)
