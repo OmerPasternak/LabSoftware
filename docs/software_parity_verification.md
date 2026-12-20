@@ -42,12 +42,24 @@ or FAIL directly.
    **binary**, as the new software does. Both programs' files then carry the
    camera's frame counter in row 0, columns 0–13. The script uses it to find
    missing, repeated or reordered frames.
-4. Have the files open/save layout ready: one folder per block, named after
-   its order, for example `D:\parity_2026-12-xx\hhg_05_labview`.
-5. Make the manifest template:
+4. Make one folder per program, for example `D:\parity\LabVIEW` and
+   `D:\parity\New software`. Every block goes into its own subfolder of its
+   program's folder. Put `dark` (or `bg`) in the name of every dark block;
+   every other block counts as plain HHG. In the new software, set the
+   storage folder to `D:\parity\New software` and type `dark` or `hhg` in
+   **Header:**; each measurement then gets its own subfolder (`dark`,
+   `dark_2`, `hhg`, ...). The printable list of blocks is
+   `PARITY_CHECK_MEASUREMENTS.txt` in the repository root.
+5. The script finds the recording order from the recording times: the start
+   time in each `.h5` file, and the modification time of each LabVIEW image.
+   Both programs run on the lab PC, so both come from the same clock. Copying
+   the files keeps these times; re-saving or exporting them does not.
+
+   If the folders cannot be laid out like this, write a manifest by hand
+   instead (one row per block, in order):
 
    ```powershell
-   .\.venv\Scripts\python.exe scripts\compare_labview_and_new_software.py --write-template D:\parity_2026-12-xx\manifest.csv
+   .\.venv\Scripts\python.exe scripts\compare_labview_and_new_software.py --write-template D:\parity\manifest.csv
    ```
 
 ## B. Fix and record the settings (start of the lab day)
@@ -77,9 +89,9 @@ every time and note how long it takes.
 ## C. The measurements
 
 Use the same number of frames in every block. The suggested number is the one
-used for real data (3000–5000 frames at 1 kHz). Write every block into the
-manifest **as you record it**, in order, with `expected_frames` and anything
-unusual in `notes`.
+used for real data (3000–5000 frames at 1 kHz). Save every block into its own
+subfolder (part A, step 4) and note anything unusual, such as a laser hiccup,
+on paper.
 
 **Session 1, dark** (laser blocked, everything else as for HHG):
 
@@ -135,10 +147,24 @@ HHG block and one new-software HHG block.
 
 ## E. Run the comparison
 
+Double-click `run_parity_check.bat` in the repository root. It asks for the
+LabVIEW folder, then the new-software folder, prints the blocks it found
+(order, program, dark or HHG), runs every comparison and opens `report.html`
+in the browser. Check the printed block list first.
+
+The same from PowerShell, with options:
+
 ```powershell
-.\.venv\Scripts\python.exe scripts\compare_labview_and_new_software.py D:\parity_2026-12-xx\manifest.csv --labview-image single --harmonics D:\parity_2026-12-xx\harmonics.json --tolerances D:\parity_2026-12-xx\tolerances.json
+.\.venv\Scripts\python.exe scripts\compare_labview_and_new_software.py --labview D:\parity\LabVIEW --new "D:\parity\New software" --harmonics D:\parity\harmonics.json --tolerances D:\parity\tolerances.json --open
 ```
 
+Options also pass through the launcher, for example
+`run_parity_check.bat --labview-image sum:10`. With a hand-written manifest,
+give its path instead of `--labview`/`--new`.
+
+- `--labview-image`: what one LabVIEW image holds (part A, step 2). If the
+  LabVIEW dark level comes out a whole multiple of the new one, the report
+  says so and suggests `sum:N`.
 - `--harmonics`: reviewed harmonic windows from
   `scripts\mark_harmonic_limits.py`, made on a new-software HHG block.
   Without it, peaks are found automatically. That is fine for a first look,
@@ -148,11 +174,20 @@ HHG block and one new-software HHG block.
 - `--labview-shape WIDTH HEIGHT`: only if the `.txt` header cannot be read.
 - `--no-drift-model`: compare plain means (not recommended).
 
-The report goes to a new folder `parity_report_<UTC time>` next to the
-manifest: `report.md` (open in VS Code or any Markdown viewer), `results.json`
-(all numbers; MATLAB: `jsondecode(fileread('results.json'))`),
-`harmonic_windows.json` and `figures/`. The exit code is 0 for PASS, 2 for
-DIFFERENT, 3 for INCONCLUSIVE and 1 for an error.
+The report goes to a new folder `parity_report_<UTC time>` next to the two
+program folders (or next to the manifest):
+
+- `report.html`: verdicts, tables and every figure on one page (any browser);
+- `report.md`: the same as text;
+- `figures/`: the graphs as PNG;
+- `results.json`: every number (MATLAB: `jsondecode(fileread('results.json'))`);
+- `harmonic_windows.json`: the windows used;
+- `blocks_used.csv`: the blocks with their kind and order. To correct one,
+  edit this file and give it to the script as a manifest.
+
+Warnings about the block list (too few blocks, darks from one program only,
+blocks not interleaved) appear at the top of the report. The exit code is 0
+for PASS, 2 for DIFFERENT, 3 for INCONCLUSIVE and 1 for an error.
 
 ## What the report checks
 

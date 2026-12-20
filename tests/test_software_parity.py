@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import h5py
@@ -10,6 +12,7 @@ import numpy as np
 import pytest
 
 from hhg_control.camera.analysis import software_parity as parity
+from hhg_control.camera.analysis import software_parity_folders as folders
 from hhg_control.camera.drivers.pco_timestamp import encode_bcd_timestamp
 
 HEIGHT, WIDTH = 24, 160
@@ -67,14 +70,21 @@ def _frames(order: int, *, light: bool, offset: float = 0.0, flip: bool = False,
     return data, counters
 
 
-def _write_new(folder: Path, frames: np.ndarray, counters: list[int], order: int, timestamp: bool = True) -> None:
-    folder.mkdir(parents=True)
-    with h5py.File(folder / "step_0000.h5", "w") as h5:
+def _write_new(folder: Path, frames: np.ndarray, counters: list[int], order: int, timestamp: bool = True, *,
+               file_name: str = "step_0000.h5", run_id: str | None = None, started: str | None = None,
+               num_frames: int | None = None) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    with h5py.File(folder / file_name, "w") as h5:
         h5.create_dataset("images", data=frames)
-        h5.attrs.update(schema_version="2.0", complete=True, frames_written=len(frames), run_id=f"run{order}",
+        h5.attrs.update(schema_version="2.0", complete=True, frames_written=len(frames),
+                        run_id=run_id or f"run{order}",
                         scan_step_index=0, exposure_time_s=0.001, roi_bounds=[0, 0, WIDTH, HEIGHT],
                         camera_timestamp_mode="binary" if timestamp else "off", readout_mode="ROLLING",
                         camera_serial="SIM")
+        if started is not None:
+            h5.attrs["acquisition_timestamp_utc_iso8601"] = started
+        if num_frames is not None:
+            h5.attrs["num_frames"] = num_frames
         h5.create_dataset("frame_metadata/json", data=[json.dumps({"frame_id": c}) for c in counters],
                           dtype=h5py.string_dtype("utf-8"))
 
@@ -138,7 +148,7 @@ def test_equivalent_programs_pass_and_report_is_written(tmp_path):
     assert verdicts["Frame count and order (New software)"] == parity.PASS
     assert len(results["hhg"]["windows"]) == len(PEAKS_X)
     report = tmp_path / "report"
-    for name in ("report.md", "results.json", "harmonic_windows.json"):
+    for name in ("report.html", "report.md", "results.json", "harmonic_windows.json", "blocks_used.csv"):
         assert (report / name).is_file()
     assert (report / "figures" / "hhg_mean_spectra.png").is_file()
     stored = json.loads((report / "results.json").read_text(encoding="utf-8"))
@@ -244,13 +254,18 @@ def test_existing_report_folder_is_not_reused(tmp_path):
         _run(manifest, tmp_path)
 
 
-def test_cli_exit_codes_and_template(tmp_path):
+def _cli():
     import importlib.util
 
     script = Path(__file__).resolve().parents[1] / "scripts" / "compare_labview_and_new_software.py"
     spec = importlib.util.spec_from_file_location("compare_cli", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def test_cli_exit_codes_and_template(tmp_path):
+    module = _cli()
     template = tmp_path / "template.csv"
     assert module.main(["--write-template", str(template)]) == 0
     assert "order,software,kind,path,expected_frames,notes" in template.read_text()
@@ -400,3 +415,146 @@ def test_labview_image_kind_parsing():
     assert parity.LabviewImageKind.parse("Mean:10") == parity.LabviewImageKind("mean", 10)
     with pytest.raises(ValueError):
         parity.LabviewImageKind.parse("sum:1")
+
+
+def test_labview_sums_read_as_single_frames_give_a_hint(tmp_path):
+    results = _run(_session(tmp_path, labview_sum=4), tmp_path)
+    hint = next(check for check in results["checks"] if check["check"] == "LabVIEW image kind")
+    assert hint["verdict"] == parity.INFO and "sum:4" in hint["detail"]
+    assert results["overall"] == parity.DIFFERENT  # the hint explains the failure; it does not hide it
+
+
+def test_html_report_rendering():
+    page = parity.markdown_report_to_html(
+        "# Title\n\n| A | B |\n| --- | --- |\n| x<y | **DIFFERENT** |\n\n- item `code`\n\n![fig](figures/a.png)\n")
+    assert "x&lt;y" in page and '<td class="fail"><b>DIFFERENT</b></td>' in page
+    assert "<li>item <code>code</code></li>" in page and '<img src="figures/a.png"' in page
+
+
+# --- two-folder mode ----------------------------------------------------------
+
+def _folder_session(root: Path, *, interleaved: bool = True) -> tuple[Path, Path, list[tuple[str, str]]]:
+    """The 12 blocks saved as in the lab: LabVIEW/<block>/ and New software/<block>/, five minutes apart."""
+    labview, new = root / "LabVIEW", root / "New software"
+    plan = [(software, "dark") for software in DARK_ORDER] + [(software, "hhg") for software in HHG_ORDER]
+    if not interleaved:  # darks first, then all LabVIEW HHG blocks, then all new-software HHG blocks
+        plan = sorted(plan, key=lambda item: (item[1] != "dark", item[0] != "labview"))
+    start = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
+    used: dict[tuple[str, str], int] = {}
+    for order, (software, kind) in enumerate(plan, start=1):
+        recorded = start + timedelta(minutes=5 * order)
+        frames, counters = _frames(order, light=kind == "hhg")
+        used[(software, kind)] = count = used.get((software, kind), 0) + 1
+        if software == "new":
+            base = "dark" if kind == "dark" else "HHG Scan"  # the camera GUI's Header field
+            _write_new(new / (base if count == 1 else f"{base}_{count}"), frames, counters, order,
+                       started=recorded.isoformat(), num_frames=FRAMES)
+        else:
+            folder = labview / f"{kind}_{count}"
+            _write_labview(folder, frames)
+            for path in folder.iterdir():
+                os.utime(path, (recorded.timestamp(), recorded.timestamp()))
+    return labview, new, plan
+
+
+def test_two_folder_mode_finds_the_blocks_in_recording_order_and_passes(tmp_path):
+    labview, new, plan = _folder_session(tmp_path)
+    found = folders.find_blocks(labview, new)
+    assert [(block.software, block.kind) for block in found.blocks] == plan
+    assert found.notes == []
+    assert all(block.expected_frames == FRAMES for block in found.blocks if block.software == "new")
+    assert "start time in the .h5 file" in found.blocks[1].notes
+    results = folders.run_folder_comparison(labview, new, options=parity.ParityOptions(tolerances=dict(LOOSE)),
+                                            log=lambda *_: None)
+    assert results["overall"] == parity.PASS, [c for c in results["checks"] if c["verdict"] != parity.PASS]
+    output = Path(results["output_dir"])
+    assert output.parent == tmp_path and output.name.startswith("parity_report_")
+    page = (output / "report.html").read_text(encoding="utf-8")
+    assert '<img src="figures/hhg_mean_spectra.png"' in page and '<h2 class="pass">' in page
+    again = parity.read_manifest(output / "blocks_used.csv")
+    assert [(b.order, b.software, b.kind, b.path, b.expected_frames) for b in again] == \
+        [(b.order, b.software, b.kind, b.path, b.expected_frames) for b in found.blocks]
+
+
+def test_two_folder_mode_warns_when_the_programs_are_not_interleaved(tmp_path):
+    labview, new, plan = _folder_session(tmp_path, interleaved=False)
+    found = folders.find_blocks(labview, new)
+    assert [(block.software, block.kind) for block in found.blocks] == plan
+    assert any("not interleaved" in note for note in found.notes)
+
+
+def test_kind_comes_from_the_folder_name():
+    for name in ("dark", "dark_2", "Darks", "HHG_bg", "bg1", "background", "session/dark_1/scan"):
+        assert folders.kind_from_name(name) == parity.DARK, name
+    for name in ("hhg", "HHG Scan_2", "nobg", "bright", "hhg_05"):
+        assert folders.kind_from_name(name) == parity.HHG, name
+
+
+def test_two_folder_mode_splits_loose_files_and_falls_back_to_file_times(tmp_path):
+    labview, new = tmp_path / "LV", tmp_path / "NEW"
+    labview.mkdir()
+    base = datetime(2027, 1, 5, 12, 0, tzinfo=timezone.utc).timestamp()
+    for stem, minute in (("scan", 1), ("scan_2", 3)):  # two scans in one folder, names sharing a start
+        (labview / f"{stem}.txt").write_text(f"{WIDTH}_{HEIGHT}\n")
+        frames, _ = _frames(minute, light=True, frames=4)
+        for index, image in enumerate(frames):
+            path = labview / f"{stem}_{index}.bin"
+            image.astype(">u4").tofile(path)
+            os.utime(path, (base + 60 * minute, base + 60 * minute))
+    for name, run, minute in (("a.h5", "r1", 2), ("dark_b.h5", "r2", 4)):  # single-file runs, no start time
+        frames, counters = _frames(minute, light=False, frames=4)
+        _write_new(new, frames, counters, minute, file_name=name, run_id=run)
+        os.utime(new / name, (base + 60 * minute, base + 60 * minute))
+    found = folders.find_blocks(labview, new)
+    assert [(b.software, b.kind, b.path.name) for b in found.blocks] == [
+        ("labview", "hhg", "scan.txt"), ("new", "hhg", "a.h5"), ("labview", "hhg", "scan_2.txt"),
+        ("new", "dark", "dark_b.h5")]
+    assert "file modification time" in found.blocks[1].notes
+    assert len(parity.find_labview_images(labview / "scan.txt")[0]) == 4  # scan_2_*.bin not taken
+
+
+def test_two_folder_mode_refuses_ambiguous_layouts(tmp_path):
+    labview, new = tmp_path / "a", tmp_path / "b"
+    (labview / "inner").mkdir(parents=True)
+    new.mkdir()
+    with pytest.raises(ValueError, match="separate"):
+        folders.find_blocks(labview, labview)
+    with pytest.raises(ValueError, match="separate"):
+        folders.find_blocks(labview, labview / "inner")
+    with pytest.raises(FileNotFoundError, match="No LabVIEW"):
+        folders.find_blocks(labview, new)
+    frames, counters = _frames(1, light=False, frames=4)
+    _write_labview(labview / "hhg_1", frames)
+    with pytest.raises(FileNotFoundError, match="new-software"):
+        folders.find_blocks(labview, new)
+    for name, run in (("x_step_0000.h5", "r1"), ("x_step_0001.h5", "r1"), ("y_step_0000.h5", "r2")):
+        _write_new(new, frames, counters, 1, file_name=name, run_id=run)
+    with pytest.raises(ValueError, match="run_id"):
+        folders.find_blocks(labview, new)
+
+
+def test_two_folder_mode_notes_interrupted_files_and_keeps_reports_out_of_the_data(tmp_path):
+    labview, new, _ = _folder_session(tmp_path)
+    (new / "stopped").mkdir()
+    (new / "stopped" / "x_step_0000.h5.partial").write_bytes(b"")
+    found = folders.find_blocks(labview, new)
+    assert len(found.blocks) == 12 and any(".h5.partial" in note for note in found.notes)
+    with pytest.raises(ValueError, match="inside the data"):
+        folders.run_folder_comparison(labview, new, labview / "report", log=lambda *_: None)
+    assert not (labview / "report").exists()
+
+
+def test_cli_asks_for_the_two_folders_and_opens_the_report(tmp_path, capsys):
+    module = _cli()
+    labview, new, _ = _folder_session(tmp_path / "session")
+    tolerances = tmp_path / "tolerances.json"
+    tolerances.write_text(json.dumps({key: list(value) for key, value in LOOSE.items()}), encoding="utf-8")
+    answers = iter([labview, new])
+    shown: list[Path] = []
+    code = module.main(["--no-figures", "--tolerances", str(tolerances)],
+                       ask=lambda *_: next(answers), show=shown.append)
+    assert code == 0, capsys.readouterr()
+    assert len(shown) == 1 and shown[0].name == "report.html" and shown[0].is_file()
+    assert module.main([], ask=lambda *_: None, show=shown.append) == 1  # cancelled: nothing done
+    assert module.main([str(tmp_path / "m.csv"), "--labview", str(labview)]) == 1
+    assert len(shown) == 1

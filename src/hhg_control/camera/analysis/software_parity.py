@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import csv
 import glob
+import html
 import json
 import math
 import os
@@ -299,6 +300,9 @@ def _scan_images(header: Path) -> list[Path]:
     for path in header.parent.glob(f"{glob.escape(stem)}_*.bin"):
         suffix = path.name[len(stem) + 1:-4]
         if not _NUMBER.match(suffix):
+            owner = header.parent / f"{path.stem.rsplit('_', 1)[0]}.txt"
+            if owner != header and filesystem_path(owner).exists():
+                continue  # belongs to the longer-named scan, e.g. scan_2_1.bin to scan_2.txt
             raise ValueError(
                 f"{path.name}: the part after '{stem}_' is not a number, so the recording order is unknown."
             )
@@ -874,6 +878,25 @@ def _compare_metric(blocks: list[BlockSummary], values: list[float], key: str, l
     }
 
 
+def _labview_sum_hint(dark_mean_row: dict[str, Any], options: ParityOptions) -> str:
+    """A hint when LabVIEW's dark level is a whole multiple (>= 2) of the new one.
+
+    That usually means each LabVIEW image is a sum of N frames while the run
+    assumed single frames. Returns "" when nothing points that way.
+    """
+    if options.labview_image.mode != "single":
+        return ""
+    labview, new = dark_mean_row.get("labview_mean", math.nan), dark_mean_row.get("new_mean", math.nan)
+    if not (math.isfinite(labview) and math.isfinite(new)) or new <= 0:
+        return ""
+    ratio = labview / new
+    frames = round(ratio)
+    if frames < 2 or abs(ratio - frames) > 0.05 * frames:
+        return ""
+    return (f"the LabVIEW dark level is {ratio:.2f} times the new one: each LabVIEW image is probably the sum "
+            f"of {frames} frames. Rerun with --labview-image sum:{frames}.")
+
+
 def _pooled_mean_image(summaries: list[BlockSummary]) -> np.ndarray | None:
     if not summaries:
         return None
@@ -1176,6 +1199,9 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
             dark_values["dark_noise_adu"].append(float(np.nanmedian(noise)) if noise is not None else math.nan)
         for key, values in dark_values.items():
             metric_rows.append(_compare_metric(darks, values, key, "whole image", options))
+        hint = _labview_sum_hint(metric_rows[-2], options)
+        if hint:
+            add_check("LabVIEW image kind", INFO, hint)
         if LABVIEW in dark_entries and NEW in dark_entries:
             lv_map, new_map = _masked(dark_entries[LABVIEW]["image"]), _masked(dark_entries[NEW]["image"])
             if lv_map.shape == new_map.shape:
@@ -1575,11 +1601,11 @@ def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folde
 
 
 def _markdown(summaries: list[BlockSummary], results: dict[str, Any], options: ParityOptions,
-              manifest: Path, figures: list[str]) -> str:
+              source: list[str], figures: list[str], notes: list[str]) -> str:
     lines = [
         "# LabVIEW vs new software: plain-HHG parity report", "",
         f"- Created: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
-        f"- Manifest: `{manifest}`",
+        *[f"- {line}" for line in source],
         f"- LabVIEW images: {options.labview_image.describe()}",
         f"- Spectra sum rows: {'1 to the last row (row 0 holds the camera timestamp)' if options.rows is None else f'[{options.rows[0]}, {options.rows[1]})'}",
         f"- Drift model: {'linear drift over the session removed' if options.drift_model else 'off'}",
@@ -1588,17 +1614,19 @@ def _markdown(summaries: list[BlockSummary], results: dict[str, Any], options: P
         "PASS: every check passed. DIFFERENT: at least one check found a real difference, or failed outright. "
         "INCONCLUSIVE: nothing failed, but some differences could not be pinned down well enough "
         "(take more blocks, or check the tolerances).", "",
-        "| Check | Verdict | Detail |", "| --- | --- | --- |",
     ]
+    if notes:
+        lines += ["Notes on the blocks:", ""] + [f"- {note}" for note in notes] + [""]
+    lines += ["| Check | Verdict | Detail |", "| --- | --- | --- |"]
     for check in results["checks"]:
         lines.append(f"| {check['check']} | **{check['verdict']}** | {check['detail'].replace('|', '/')} |")
     lines += ["", "## Blocks", "",
-              "| Order | Program | Kind | Frames | Images compared | Size (rows x cols) | Max value | Path |",
-              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+              "| Order | Program | Kind | Frames | Images compared | Size (rows x cols) | Max value | Path | Notes |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for s in summaries:
         lines.append(f"| {s.block.order} | {SOFTWARE_NAMES[s.block.software]} | {s.block.kind} | "
                      f"{_fmt(s.native_frames)} | {s.images} | {s.image_shape[0]} x {s.image_shape[1]} | "
-                     f"{_fmt(s.max_value, 6)} | `{s.block.path}` |")
+                     f"{_fmt(s.max_value, 6)} | `{s.block.path}` | {s.block.notes.replace('|', '/')} |")
     block_warnings = [f"{s.block.name}: {w}" for s in summaries for w in s.warnings]
     if block_warnings:
         lines += ["", "Warnings:", ""] + [f"- {w}" for w in block_warnings]
@@ -1643,27 +1671,178 @@ def _markdown(summaries: list[BlockSummary], results: dict[str, Any], options: P
     return "\n".join(lines)
 
 
+_VERDICT_CLASSES = {PASS: "pass", FAIL: "fail", DIFFERENT: "fail", INCONCLUSIVE: "warn",
+                    NOT_CHECKED: "muted", INFO: "muted"}
+_HTML_STYLE = """
+body { font-family: Segoe UI, Arial, sans-serif; margin: 24px auto; max-width: 1200px; padding: 0 16px; color: #222; }
+table { border-collapse: collapse; margin: 8px 0 16px; font-size: 13px; }
+th, td { border: 1px solid #ccc; padding: 4px 8px; text-align: left; vertical-align: top; }
+th { background: #f0f0f0; }
+td.pass, h2.pass { background: #dff3e0; } td.fail, h2.fail { background: #f9d6d5; }
+td.warn, h2.warn { background: #fdf0c8; } td.muted { color: #666; }
+h2.pass, h2.fail, h2.warn { padding: 6px 10px; }
+code { background: #f4f4f4; padding: 0 3px; }
+pre { background: #f4f4f4; padding: 8px; overflow-x: auto; }
+figure { margin: 16px 0; } figure img { max-width: 100%; border: 1px solid #ddd; }
+"""
+
+
+def _inline_html(text: str) -> str:
+    """Escape ``text`` and turn the report's Markdown ``**bold**`` and ```code``` into HTML."""
+    escaped = html.escape(text, quote=False)
+    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+
+
+def markdown_report_to_html(markdown: str, title: str = "Parity report") -> str:
+    """Render the report's simple Markdown as one HTML page that shows the figures.
+
+    Handles only what :func:`_markdown` writes: headings, ``- `` lists, pipe
+    tables, ``![name](path)`` images and fenced code blocks. Table cells and
+    the overall-verdict heading are coloured by verdict.
+    """
+    body: list[str] = []
+    table: list[list[str]] = []
+    in_list = in_code = False
+
+    def flush() -> None:
+        nonlocal in_list, table
+        if in_list:
+            body.append("</ul>")
+            in_list = False
+        if table:
+            header, *rows = table
+            body.append("<table><tr>" + "".join(f"<th>{_inline_html(cell)}</th>" for cell in header) + "</tr>")
+            for row in rows:
+                cells = []
+                for cell in row:
+                    css = _VERDICT_CLASSES.get(cell.replace("**", "").strip())
+                    cells.append(f'<td class="{css}">' if css else "<td>")
+                    cells[-1] += _inline_html(cell) + "</td>"
+                body.append("<tr>" + "".join(cells) + "</tr>")
+            body.append("</table>")
+            table = []
+
+    for line in markdown.splitlines():
+        stripped = line.strip()
+        if in_code:
+            if stripped.startswith("```"):
+                body.append("</pre>")
+                in_code = False
+            else:
+                body.append(html.escape(line, quote=False))
+            continue
+        if stripped.startswith("```"):
+            flush()
+            body.append("<pre>")
+            in_code = True
+            continue
+        if stripped.startswith("|"):
+            if in_list:
+                flush()
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if not all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+                table.append(cells)
+            continue
+        if table:
+            flush()
+        heading = re.match(r"(#{1,6}) (.*)", stripped)
+        image = re.fullmatch(r"!\[([^\]]*)\]\(([^)]+)\)", stripped)
+        if heading:
+            flush()
+            level, text = len(heading.group(1)), heading.group(2)
+            verdict = next((v for v in (PASS, DIFFERENT, INCONCLUSIVE) if text.startswith("Overall verdict")
+                            and v in text), None)
+            css = f' class="{_VERDICT_CLASSES[verdict]}"' if verdict else ""
+            body.append(f"<h{level}{css}>{_inline_html(text)}</h{level}>")
+        elif image:
+            flush()
+            name, source = image.group(1), image.group(2)
+            caption = Path(name).stem.replace("_", " ")
+            body.append(f"<figure><figcaption><b>{html.escape(caption)}</b></figcaption>"
+                        f'<img src="{html.escape(source)}" alt="{html.escape(name)}"></figure>')
+        elif stripped.startswith("- "):
+            if not in_list:
+                body.append("<ul>")
+                in_list = True
+            body.append(f"<li>{_inline_html(stripped[2:])}</li>")
+        elif stripped:
+            flush()
+            body.append(f"<p>{_inline_html(stripped)}</p>")
+        else:
+            flush()
+    flush()
+    if in_code:
+        body.append("</pre>")
+    return ("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">"
+            f"<title>{html.escape(title)}</title><style>{_HTML_STYLE}</style></head><body>\n"
+            + "\n".join(body) + "\n</body></html>\n")
+
+
+def write_blocks_csv(blocks: list[Block], path: str | Path) -> Path:
+    """Write the blocks in manifest format, with absolute paths; never overwrites.
+
+    The file can be edited and passed back to the script as a manifest, for
+    example to correct a block's kind or order and rerun.
+    """
+    target = Path(path)
+    with open(filesystem_path(target), "x", encoding="utf-8", newline="") as handle:
+        handle.write("# Blocks used for this report, in recording order. To rerun with changes, edit this file\n"
+                     "# and give it to scripts/compare_labview_and_new_software.py as the manifest.\n")
+        writer = csv.writer(handle)
+        writer.writerow(MANIFEST_COLUMNS)
+        for block in blocks:
+            writer.writerow([block.order, block.software, block.kind, os.path.abspath(block.path),
+                             "" if block.expected_frames is None else block.expected_frames, block.notes])
+    return target
+
+
+def default_report_folder(parent: str | Path) -> Path:
+    """A new ``parity_report_<UTC time>`` folder name inside ``parent`` (not created here)."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return unique_output(Path(parent) / f"parity_report_{stamp}")
+
+
 def run_parity_comparison(manifest_path: str | Path, output_dir: str | Path | None = None,
                           options: ParityOptions | None = None, log=print) -> dict[str, Any]:
     """Read every block in the manifest, compare the programs and write the report.
 
-    Writes ``report.md``, ``results.json``, ``harmonic_windows.json`` and
-    ``figures/*.png`` into a new folder (default: ``parity_report_<UTC time>``
-    next to the manifest); an existing folder is never reused. Returns the
-    results dictionary, including ``overall`` and ``output_dir``.
+    The report folder defaults to ``parity_report_<UTC time>`` next to the
+    manifest; see :func:`run_parity_blocks` for what it holds.
     """
-    options = options or ParityOptions()
     manifest = Path(manifest_path)
     blocks = read_manifest(manifest)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    output = Path(output_dir) if output_dir is not None else unique_output(manifest.parent / f"parity_report_{stamp}")
+    output = Path(output_dir) if output_dir is not None else default_report_folder(manifest.parent)
+    return run_parity_blocks(blocks, output, options, source=[f"Manifest: `{manifest}`"], log=log)
+
+
+def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: ParityOptions | None = None, *,
+                      source: list[str] | None = None, notes: list[str] | None = None,
+                      protected: list[Path] | None = None, log=print) -> dict[str, Any]:
+    """Compare blocks (already in recording order) and write the report folder.
+
+    Writes ``report.html`` (open in a browser: tables and all figures),
+    ``report.md``, ``results.json``, ``harmonic_windows.json``,
+    ``blocks_used.csv`` and ``figures/*.png`` into ``output_dir``, which must
+    be new or empty and may not lie inside a block's data or inside a
+    ``protected`` folder. ``source`` lines say where the blocks came from and
+    ``notes`` are warnings about the block list; both go to the top of the
+    report. Returns the results dictionary, including ``overall``,
+    ``output_dir`` and ``report_html``.
+    """
+    options = options or ParityOptions()
+    source = list(source or [])
+    notes = list(notes or [])
+    output = Path(output_dir)
     if filesystem_path(output).exists() and any(filesystem_path(output).iterdir()):
         raise FileExistsError(f"Output folder {output} is not empty; choose a new one.")
     absolute_output = Path(os.path.abspath(output))
-    for block in blocks:
-        data_root = Path(os.path.abspath(block.path if block.path.is_dir() else block.path.parent))
+    roots = [(block.name, block.path if block.path.is_dir() else block.path.parent) for block in blocks]
+    roots += [(f"the folder {folder}", Path(folder)) for folder in protected or []]
+    for name, root in roots:
+        data_root = Path(os.path.abspath(root))
         if absolute_output == data_root or data_root in absolute_output.parents:
-            raise ValueError(f"Output folder {output} lies inside the data of {block.name}; "
+            raise ValueError(f"Output folder {output} lies inside the data of {name}; "
                              "put the report outside the data folders.")
     summaries = []
     for block in blocks:
@@ -1673,10 +1852,15 @@ def run_parity_comparison(manifest_path: str | Path, output_dir: str | Path | No
     results = compare_blocks(summaries, options)
     filesystem_path(output).mkdir(parents=True, exist_ok=True)
     figures = _write_figures(summaries, results, output / "figures") if options.make_figures else []
-    report = _markdown(summaries, results, options, manifest, figures)
+    report = _markdown(summaries, results, options, source, figures, notes)
     with open(filesystem_path(output / "report.md"), "x", encoding="utf-8") as handle:
         handle.write(report)
+    with open(filesystem_path(output / "report.html"), "x", encoding="utf-8") as handle:
+        handle.write(markdown_report_to_html(report, f"Parity report: {results['overall']}"))
+    write_blocks_csv(blocks, output / "blocks_used.csv")
     stored = {key: value for key, value in results.items() if key not in ("dark_histograms",)}
+    stored["source"] = source
+    stored["notes"] = notes
     stored["options"] = {"labview_image": options.labview_image.describe(), "rows": options.rows,
                          "saturation_adu": options.saturation_adu, "drift_model": options.drift_model,
                          "tolerances": options.tolerances,
@@ -1693,8 +1877,9 @@ def run_parity_comparison(manifest_path: str | Path, output_dir: str | Path | No
         json.dump(_json_ready({"source": results.get("hhg", {}).get("windows_source"),
                                "harmonics": results.get("hhg", {}).get("windows", [])}), handle, indent=2)
     results["output_dir"] = str(output)
+    results["report_html"] = str(output / "report.html")
     log(f"Overall verdict: {results['overall']}")
-    log(f"Report: {output / 'report.md'}")
+    log(f"Report: {output / 'report.html'}")
     return results
 
 
