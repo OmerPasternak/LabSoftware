@@ -19,7 +19,9 @@ def test_paced_pipeline_writes_consecutive_frames_and_retains_labelled_data(tmp_
     assert result["pipeline_fps"] > 0
     assert result["durable_s"] >= result["pipeline_s"]
     timing = result["stage_timing_s"]
-    assert timing["pipeline_total"] >= timing["ideal_paced_acquisition"]
+    # Paced by time.sleep, which on Windows can wake about 1 ms early (CI lesson):
+    # allow 2 ms instead of a strict elapsed >= sleep comparison.
+    assert timing["pipeline_total"] >= timing["ideal_paced_acquisition"] - 0.002
     assert timing["final_os_fsync"] >= 0
     assert timing["hdf5_batch_writes"] > 0
     assert timing["hdf5_batch_write_max"] >= timing["hdf5_batch_write_p50"]

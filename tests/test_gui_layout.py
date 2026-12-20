@@ -31,15 +31,27 @@ def test_live_metrics_do_not_repaint_right_control_panel(qtbot):
 
     window = CameraMainWindow()
     qtbot.addWidget(window)
-    window.show()
-    window._update_display(np.zeros((216, 256), dtype=np.uint16),
-                           {"roi": (0, 0, 2560, 2160)})
-    qtbot.wait(150)
     counter = PaintCounter()
     window.control_panel.installEventFilter(counter)
     window.btn_take_measurement.installEventFilter(counter)
     layout_counter = PaintCounter()
     window.centralWidget().installEventFilter(layout_counter)
+    window.show()
+    qtbot.waitExposed(window)
+    window._update_display(np.zeros((216, 256), dtype=np.uint16),
+                           {"roi": (0, 0, 2560, 2160)})
+    # Let the first paint and layout finish, however long this machine takes:
+    # settled once five checks in a row (about 10 ms apart) saw no new event.
+    seen = {"total": -1, "quiet": 0}
+
+    def settled():
+        total = counter.paints + layout_counter.layouts
+        seen["quiet"] = seen["quiet"] + 1 if total == seen["total"] else 0
+        seen["total"] = total
+        return seen["quiet"] >= 5
+    qtbot.waitUntil(settled, timeout=10000)
+    counter.paints = counter.layouts = 0
+    layout_counter.paints = layout_counter.layouts = 0
     for value in (10, 100, 65535, 20):
         for _ in range(5):
             window._update_display(np.full((216, 256), value, dtype=np.uint16),

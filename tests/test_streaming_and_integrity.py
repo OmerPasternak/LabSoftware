@@ -31,6 +31,37 @@ def _small_camera() -> MockPcoCamera:
     return camera
 
 
+def _hold_first_write_until_camera_ran_ahead(camera, manager_class, batches_ahead):
+    """Return a manager subclass whose first write waits for the camera to run ahead.
+
+    The producer records the queue depth after each put, and asks the camera for
+    the next batch only after the previous put. So once the camera has delivered
+    ``batches_ahead + 1`` batches while the writer holds the first one, at least
+    ``batches_ahead - 1`` batches were queued at once. An Event pins this on any
+    machine; a fixed sleep did not.
+    """
+    ran_ahead = threading.Event()
+    delivered = []
+    original_acquire = camera.acquire_frames
+
+    def counted_acquire(num_frames):
+        result = original_acquire(num_frames)
+        delivered.append(num_frames)
+        if len(delivered) >= batches_ahead + 1:
+            ran_ahead.set()
+        return result
+
+    camera.acquire_frames = counted_acquire
+
+    class HeldWriter(manager_class):
+        def _write_batch(self, image_dset, metadata_dset, start, images, metadata):
+            if start == 0 and not ran_ahead.wait(timeout=10):
+                raise TimeoutError("The camera did not run ahead of the held writer.")
+            super()._write_batch(image_dset, metadata_dset, start, images, metadata)
+
+    return HeldWriter
+
+
 def test_streaming_g2_matches_array_implementation():
     rng = np.random.default_rng(4)
     frames = rng.integers(1, 1000, size=(7, 12, 9), dtype=np.uint16)
@@ -161,15 +192,10 @@ def test_automatic_writer_queue_absorbs_finite_stall(tmp_path):
     """The default byte-bounded queue absorbs a finite writer pause."""
     from scripts.stress_camera_storage import ReplayCamera
 
-    class InitiallySlowWriter(CameraScanManager):
-        def _write_batch(self, image_dset, metadata_dset, start, images, metadata):
-            if start == 0:
-                time.sleep(0.2)
-            super()._write_batch(image_dset, metadata_dset, start, images, metadata)
-
     camera = ReplayCamera(width=960, height=128, batch_size=4, pattern="noise")
     camera.connect()
-    manager = InitiallySlowWriter(camera, tmp_path)
+    # The writer pauses (finitely) until six batches have arrived behind it.
+    manager = _hold_first_write_until_camera_ran_ahead(camera, CameraScanManager, 6)(camera, tmp_path)
     path, _ = manager.acquire_and_save_step(
         "finite_stall", 0, "delay_mm", 0.0, 80, batch_size=4,
     )
@@ -245,15 +271,10 @@ def test_large_queue_bridges_a_finite_writer_stall_for_unpausable_source(tmp_pat
         def can_pause_acquisition(self):
             return False
 
-    class InitiallyStalledWriter(CameraScanManager):
-        def _write_batch(self, image_dset, metadata_dset, start, images, metadata):
-            if start == 0:
-                time.sleep(0.2)
-            super()._write_batch(image_dset, metadata_dset, start, images, metadata)
-
     camera = UnpausableReplay(width=64, height=16, batch_size=1, pattern="noise")
     camera.connect()
-    manager = InitiallyStalledWriter(camera, tmp_path)
+    # The writer stalls (finitely) until eleven batches have arrived behind it.
+    manager = _hold_first_write_until_camera_ran_ahead(camera, CameraScanManager, 11)(camera, tmp_path)
     path, _ = manager.acquire_and_save_step(
         "ram_bridge", 0, "x", 0.0, 20, batch_size=1, queue_batches=20,
     )

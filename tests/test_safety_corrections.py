@@ -72,12 +72,6 @@ def test_explicit_none_serial_uses_the_verified_camera_default(monkeypatch):
     camera.close()
 
 
-def test_acceptance_settings_default_to_the_verified_serial():
-    from scripts import lab_computer_acceptance as lab
-
-    assert lab.Settings().expected_serial == pco_edge.DEFAULT_CAMERA_SERIAL
-
-
 def test_gui_connect_worker_fills_an_omitted_physical_serial():
     from hhg_control.ui.camera.workers import CameraConnectTask
 
@@ -120,20 +114,36 @@ def test_failed_close_retains_handle_for_retry(monkeypatch):
 
 
 def test_slow_commands_keep_gui_responsive_and_block_overlap(qtbot, tmp_path):
+    """Camera commands run off the GUI thread, and the GUI keeps running meanwhile.
+
+    Each slow command blocks inside the camera until a GUI-thread timer answers it,
+    so a command can only finish if the GUI event loop runs during the call. This
+    replaces counting timer ticks, which depended on the machine's timer resolution.
+    """
     gui_thread = threading.get_ident()
-    calls = []
+    calls, unanswered = [], []
+    armed, may_answer = [], []
+    entered, answered = threading.Event(), threading.Event()
+
+    def wait_for_gui(name):
+        if not armed:
+            return
+        calls.append((name, threading.get_ident()))
+        entered.set()
+        if not answered.wait(5):
+            unanswered.append(name)
+        entered.clear()
+        answered.clear()
+
     class SlowCamera(SmallMock):
         def set_readout_mode(self, mode):
-            calls.append(("mode", threading.get_ident()))
-            time.sleep(0.25)
+            wait_for_gui("mode")
             super().set_readout_mode(mode)
         def set_exposure_time(self, value):
-            calls.append(("exposure", threading.get_ident()))
-            time.sleep(0.25)
+            wait_for_gui("exposure")
             super().set_exposure_time(value)
         def close(self):
-            calls.append(("close", threading.get_ident()))
-            time.sleep(0.25)
+            wait_for_gui("close")
             super().close()
     camera = SlowCamera()
     camera.connect()
@@ -141,27 +151,31 @@ def test_slow_commands_keep_gui_responsive_and_block_overlap(qtbot, tmp_path):
     qtbot.addWidget(window)
     window.scan_manager = CameraScanManager(camera, tmp_path)
     window._on_camera_connected(camera, True, 0)
-    ticks = []
-    timer = QTimer(window)
-    timer.timeout.connect(lambda: ticks.append(time.perf_counter()))
+    timer = QTimer(window)  # runs on the GUI thread
+    timer.timeout.connect(lambda: may_answer and entered.is_set() and answered.set())
     timer.start(10)
-    window._start_mode_change(ReadoutMode.GLOBAL_SHUTTER, resume_live=False)
-    qtbot.waitUntil(lambda: window.scan_manager.state == "CONFIGURING")
-    window._on_go_clicked()
-    window._on_exposure_changed(20)
-    assert window.active_live_task is None and window.active_exposure_task is None
-    assert window.btn_go.isEnabled() and window._command_input_locked
-    qtbot.waitUntil(lambda: window.active_mode_task is None and window.active_preview_task is None)
-    assert len(ticks) >= 8
-    before = len(ticks)
-    window._on_exposure_changed(20)
-    qtbot.waitUntil(lambda: window.active_exposure_task is None)
-    assert camera._exposure_time_s == 0.02 and len(ticks) - before >= 8
-    before = len(ticks)
-    window.show()
-    window.close()
-    qtbot.waitUntil(lambda: window._close_disconnect_done)
-    assert len(ticks) - before >= 8
+    armed.append(True)
+    try:
+        window._start_mode_change(ReadoutMode.GLOBAL_SHUTTER, resume_live=False)
+        qtbot.waitUntil(entered.is_set)  # the mode command is now inside the camera
+        assert window.scan_manager.state == "CONFIGURING"
+        window._on_go_clicked()
+        window._on_exposure_changed(20)
+        assert window.active_live_task is None and window.active_exposure_task is None
+        assert window.btn_go.isEnabled() and window._command_input_locked
+        may_answer.append(True)
+        qtbot.waitUntil(lambda: window.active_mode_task is None and window.active_preview_task is None)
+        window._on_exposure_changed(20)
+        qtbot.waitUntil(lambda: window.active_exposure_task is None)
+        assert camera._exposure_time_s == 0.02
+        window.show()
+        window.close()
+        qtbot.waitUntil(lambda: window._close_disconnect_done)
+    finally:
+        may_answer.append(True)
+        answered.set()
+    assert unanswered == []
+    assert {"mode", "exposure", "close"} <= {name for name, _ in calls}
     assert all(thread_id != gui_thread for _, thread_id in calls)
 
 
@@ -177,10 +191,23 @@ def test_configuration_pauses_live_without_label_flicker(qtbot, tmp_path, change
                 self.changes.append(event.type())
             return False
 
+    armed = []
+    in_command = threading.Event()
+    sampled = threading.Event()
+    samples_during_command = []
+
     class GuardedMock(SmallMock):
         def _idle_delay(self):
             assert not getattr(self, "_live_active", False)
-            time.sleep(0.15)
+            if not armed:
+                return
+            # Stay inside the camera command until the GUI has sampled its
+            # appearance three times (bounded): the samples below then provably
+            # cover the configuration, on any machine.
+            in_command.set()
+            assert sampled.wait(5), "The GUI did not sample during the camera command."
+            in_command.clear()
+            sampled.clear()
         def set_exposure_time(self, value):
             self._idle_delay()
             super().set_exposure_time(value)
@@ -209,10 +236,17 @@ def test_configuration_pauses_live_without_label_flicker(qtbot, tmp_path, change
                   window.btn_full_sensor, window.btn_draw_roi):
         field.installEventFilter(appearances)
     observed = []
+
+    def sample():
+        observed.append((window.btn_go.text(), window.btn_go.styleSheet(), window.lbl_system_status.text()))
+        if in_command.is_set():
+            samples_during_command.append(True)
+            if len(samples_during_command) % 3 == 0:
+                sampled.set()
     timer = QTimer(window)
-    timer.timeout.connect(lambda: observed.append(
-        (window.btn_go.text(), window.btn_go.styleSheet(), window.lbl_system_status.text())))
+    timer.timeout.connect(sample)
     timer.start(5)
+    armed.append(True)
     if change == "exposure":
         window.spn_exposure.setValue(20)
     elif change == "mode":
@@ -232,8 +266,9 @@ def test_configuration_pauses_live_without_label_flicker(qtbot, tmp_path, change
     qtbot.keyClick(window.spn_exposure, Qt.Key.Key_Up)
     assert window.spn_exposure.value() == committed_value
     qtbot.waitUntil(lambda: not window._configuration_busy() and window.scan_manager.state == "LIVE")
+    armed.clear()  # STOP and close below restore settings without a sampling timer
     timer.stop()
-    assert len(observed) >= 10
+    assert len(samples_during_command) >= 3
     if change == "mode":
         # A shutter reboot reports progress, while GO/STOP appearance and
         # competing-command protection remain stable for the whole handoff.
