@@ -1,0 +1,402 @@
+"""Tests for the LabVIEW vs new-software parity comparison (synthetic data only)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+
+from hhg_control.camera.analysis import software_parity as parity
+from hhg_control.camera.drivers.pco_timestamp import encode_bcd_timestamp
+
+HEIGHT, WIDTH = 24, 160
+PEAKS_X = (20, 45, 70, 95, 120, 145)
+FRAMES = 60
+DARK_ORDER = ("labview", "new", "new", "labview")
+HHG_ORDER = ("labview", "new", "new", "labview", "labview", "new", "new", "labview")
+# The synthetic blocks are short, so shot-noise-limited quantities get loose limits;
+# the tests check the machinery, not the lab's acceptance values.
+LOOSE = dict(parity.DEFAULT_TOLERANCES, harmonic_rel_fluctuation=("rel", 0.6),
+             total_rel_fluctuation=("rel", 0.6), harmonic_lag1_autocorrelation=("abs", 0.5),
+             total_lag1_autocorrelation=("abs", 0.5), harmonic_yield_adu=("rel", 0.1),
+             total_yield_adu=("rel", 0.1), harmonic_width_y_px=("abs", 0.8),
+             harmonic_centroid_y_px=("abs", 0.8))
+
+
+def _sensor_pattern() -> np.ndarray:
+    """Fixed per-pixel offsets (about 100 ADU) and three hot pixels: the same sensor for both programs."""
+    rng = np.random.default_rng(7)
+    pattern = 100.0 + rng.normal(0.0, 2.0, (HEIGHT, WIDTH))
+    for y, x in ((5, 30), (17, 88), (9, 150)):
+        pattern[y, x] += 200.0
+    return pattern
+
+
+def _frames(order: int, *, light: bool, offset: float = 0.0, flip: bool = False,
+            skip_at: int | None = None, frames: int = FRAMES, timestamp: bool = True,
+            gain: float = 1.0) -> tuple[np.ndarray, list[int]]:
+    """Synthetic uint16 frames (slow drift over the session) and their camera counters.
+
+    With ``timestamp`` the counter and time are written into row 0 as the pco.edge's BCD timestamp.
+    """
+    rng = np.random.default_rng(1000 + order)
+    pattern = _sensor_pattern()
+    y = np.arange(HEIGHT)[:, None]
+    x = np.arange(WIDTH)[None, :]
+    common = rng.lognormal(0.0, 0.1, frames)
+    stack = []
+    for index in range(frames):
+        image = pattern + offset + rng.normal(0.0, 2.0, (HEIGHT, WIDTH))
+        if light:
+            for number, peak in enumerate(PEAKS_X):
+                amplitude = gain * 400.0 * (1 - 0.1 * number) * (1 + 0.01 * order) * common[index] * rng.lognormal(0, 0.05)
+                image += amplitude * np.exp(-((x - peak) ** 2) / (2 * 2.5 ** 2) - ((y - 12) ** 2) / (2 * 4.0 ** 2))
+        stack.append(image)
+    data = np.clip(np.rint(np.stack(stack)), 0, 65535).astype(np.uint16)
+    if flip:
+        data = data[:, :, ::-1].copy()
+    counters = [order * 10_000 + index for index in range(frames)]
+    if skip_at is not None:
+        counters = counters[:skip_at] + [value + 1 for value in counters[skip_at:]]
+    if timestamp:
+        for index, counter in enumerate(counters):
+            data[index, 0, :14] = encode_bcd_timestamp(counter, 800_000_000_000_000 + counter * 1000)
+    return data, counters
+
+
+def _write_new(folder: Path, frames: np.ndarray, counters: list[int], order: int, timestamp: bool = True) -> None:
+    folder.mkdir(parents=True)
+    with h5py.File(folder / "step_0000.h5", "w") as h5:
+        h5.create_dataset("images", data=frames)
+        h5.attrs.update(schema_version="2.0", complete=True, frames_written=len(frames), run_id=f"run{order}",
+                        scan_step_index=0, exposure_time_s=0.001, roi_bounds=[0, 0, WIDTH, HEIGHT],
+                        camera_timestamp_mode="binary" if timestamp else "off", readout_mode="ROLLING",
+                        camera_serial="SIM")
+        h5.create_dataset("frame_metadata/json", data=[json.dumps({"frame_id": c}) for c in counters],
+                          dtype=h5py.string_dtype("utf-8"))
+
+
+def _write_labview(folder: Path, images: np.ndarray, *, three_numbers: bool = False) -> None:
+    folder.mkdir(parents=True)
+    size = f"1_{WIDTH}_{HEIGHT}" if three_numbers else f"{WIDTH}_{HEIGHT}"
+    (folder / "scan.txt").write_text(f"HHG plain spectrum\nwidth_height\n{size}\n", encoding="latin-1")
+    for index, image in enumerate(images):
+        image.astype(">u4").tofile(folder / f"scan_{index}.bin")
+
+
+def _session(tmp_path: Path, *, new_offset: float = 0.0, new_flip: bool = False, labview_sum: int | None = None,
+             new_skip_block: int | None = None, expected: int | None = FRAMES, new_timestamp: bool = True,
+             labview_darks: bool = True, new_gain: float = 1.0) -> Path:
+    """Write a full interleaved session (4 dark + 8 HHG blocks) and its manifest."""
+    rows = ["order,software,kind,path,expected_frames,notes"]
+    plan = [(software, "dark") for software in DARK_ORDER] + [(software, "hhg") for software in HHG_ORDER]
+    for order, (software, kind) in enumerate(plan, start=1):
+        new = software == "new"
+        frames, counters = _frames(order, light=kind == "hhg", offset=new_offset if new else 0.0,
+                                   flip=new and new_flip, timestamp=new_timestamp or not new,
+                                   gain=new_gain if new else 1.0,
+                                   skip_at=FRAMES // 2 if new and order == new_skip_block else None)
+        if kind == "dark" and not new and not labview_darks:
+            continue
+        folder = tmp_path / f"{kind}_{order:02d}_{software}"
+        count = expected
+        if new:
+            _write_new(folder, frames, counters, order, timestamp=new_timestamp)
+        else:
+            images = frames
+            if labview_sum:
+                images = frames.astype(np.uint32).reshape(-1, labview_sum, HEIGHT, WIDTH).sum(axis=1)
+                count = None if expected is None else expected // labview_sum
+            _write_labview(folder, images, three_numbers=order % 2 == 0)
+        rows.append(f"{order},{software},{kind},{folder.name},{'' if count is None else count},")
+    manifest = tmp_path / "manifest.csv"
+    manifest.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return manifest
+
+
+def _verdicts(results: dict) -> dict[str, str]:
+    return {check["check"]: check["verdict"] for check in results["checks"]}
+
+
+def _run(manifest: Path, tmp_path: Path, **overrides):
+    options = parity.ParityOptions(tolerances=dict(LOOSE), **overrides)
+    return parity.run_parity_comparison(manifest, tmp_path / "report", options, log=lambda *_: None)
+
+
+# --- whole-session behaviour ------------------------------------------------
+
+def test_equivalent_programs_pass_and_report_is_written(tmp_path):
+    results = _run(_session(tmp_path), tmp_path)
+    verdicts = _verdicts(results)
+    assert results["overall"] == parity.PASS, [c for c in results["checks"] if c["verdict"] != parity.PASS]
+    assert verdicts["Image size"] == parity.PASS
+    assert verdicts["Orientation (dark fixed pattern)"] == parity.PASS
+    assert verdicts["Frame count and order (LabVIEW)"] == parity.PASS
+    assert verdicts["Frame count and order (New software)"] == parity.PASS
+    assert len(results["hhg"]["windows"]) == len(PEAKS_X)
+    report = tmp_path / "report"
+    for name in ("report.md", "results.json", "harmonic_windows.json"):
+        assert (report / name).is_file()
+    assert (report / "figures" / "hhg_mean_spectra.png").is_file()
+    stored = json.loads((report / "results.json").read_text(encoding="utf-8"))
+    assert stored["overall"] == parity.PASS
+    centroids = [row for row in stored["metrics"] if row["metric"] == "harmonic_centroid_x_px"]
+    assert [round(row["labview_mean"]) for row in centroids] == list(PEAKS_X)
+
+
+def test_flipped_new_software_images_are_reported(tmp_path):
+    results = _run(_session(tmp_path, new_flip=True), tmp_path)
+    verdicts = _verdicts(results)
+    assert verdicts["Orientation and position (HHG spectra)"] == parity.FAIL
+    assert verdicts["Orientation (dark fixed pattern)"] == parity.FAIL
+    assert results["geometry"]["x_alignment"]["flipped"] is True
+    assert results["overall"] == parity.DIFFERENT
+
+
+def test_dark_offset_in_new_software_is_different(tmp_path):
+    results = _run(_session(tmp_path, new_offset=3.0), tmp_path)
+    dark = [row for row in results["metrics"] if row["metric"] == "dark_mean_adu"][0]
+    assert dark["verdict"] == parity.DIFFERENT
+    assert dark["delta"] == pytest.approx(3.0, abs=0.2)
+    assert results["overall"] == parity.DIFFERENT
+
+
+def test_yield_difference_beyond_the_test_tolerance_is_different(tmp_path):
+    results = _run(_session(tmp_path, new_gain=1.3), tmp_path)
+    yields = [row for row in results["metrics"] if row["metric"] == "harmonic_yield_adu"]
+    assert yields and all(row["verdict"] == parity.DIFFERENT for row in yields)
+    for row in yields:
+        assert row["delta"] / row["labview_mean"] == pytest.approx(0.3, abs=0.05)
+    assert results["overall"] == parity.DIFFERENT
+
+
+def test_report_folder_inside_a_data_folder_is_refused(tmp_path):
+    manifest = _session(tmp_path)
+    options = parity.ParityOptions(tolerances=dict(LOOSE), make_figures=False)
+    with pytest.raises(ValueError, match="inside the data"):
+        parity.run_parity_comparison(manifest, tmp_path / "hhg_06_new" / "report", options, log=lambda *_: None)
+    assert not (tmp_path / "hhg_06_new" / "report").exists()
+
+
+def test_missing_frame_is_found_by_the_camera_counter(tmp_path):
+    results = _run(_session(tmp_path, new_skip_block=6), tmp_path)
+    check = [c for c in results["checks"] if c["check"] == "Frame count and order (New software)"][0]
+    assert check["verdict"] == parity.FAIL
+    assert "1 missing" in check["detail"]
+    # The saved frame_id metadata follows the camera counter, so it shows the same gap.
+    assert "irregular frame_id" in check["detail"]
+    other = [c for c in results["checks"] if c["check"] == "Frame count and order (LabVIEW)"][0]
+    assert other["verdict"] == parity.PASS
+
+
+def test_frame_ids_are_checked_when_the_camera_timestamp_is_off(tmp_path):
+    results = _run(_session(tmp_path / "ok", new_timestamp=False), tmp_path / "ok")
+    assert _verdicts(results)["Frame count and order (New software)"] == parity.PASS
+    results = _run(_session(tmp_path / "gap", new_timestamp=False, new_skip_block=7), tmp_path / "gap")
+    check = [c for c in results["checks"] if c["check"] == "Frame count and order (New software)"][0]
+    assert check["verdict"] == parity.FAIL and "irregular frame_id" in check["detail"]
+
+
+def test_hhg_yields_are_not_dark_subtracted_when_one_program_lacks_darks(tmp_path):
+    results = _run(_session(tmp_path, labview_darks=False), tmp_path)
+    assert _verdicts(results)["Dark subtraction of HHG data"] == parity.INFO
+    assert results["hhg"]["dark_subtracted"] is False
+    yields = [row for row in results["metrics"] if row["metric"] == "harmonic_yield_adu"]
+    assert yields and all(row["verdict"] == parity.PASS for row in yields)
+    assert _verdicts(results)["Dark frames"] == parity.NOT_CHECKED
+    assert not any(row["metric"].startswith("dark_") for row in results["metrics"])
+
+
+def test_wrong_expected_count_fails(tmp_path):
+    results = _run(_session(tmp_path, expected=FRAMES + 1), tmp_path)
+    assert _verdicts(results)["Frame count and order (LabVIEW)"] == parity.FAIL
+
+
+def test_labview_sums_are_compared_with_summed_new_frames(tmp_path):
+    results = _run(_session(tmp_path, labview_sum=4), tmp_path,
+                   labview_image=parity.LabviewImageKind.parse("sum:4"))
+    verdicts = _verdicts(results)
+    assert verdicts["Frame count and order (LabVIEW)"] == parity.NOT_CHECKED
+    assert verdicts["Frame count and order (New software)"] == parity.PASS
+    yields = [row for row in results["metrics"] if row["metric"] == "harmonic_yield_adu"]
+    assert yields and all(row["verdict"] == parity.PASS for row in yields)
+    assert not any(row["metric"] == "saturated_pixel_fraction" for row in results["metrics"])
+
+
+def test_reviewed_harmonic_windows_are_used(tmp_path):
+    manifest = _session(tmp_path)
+    windows = tmp_path / "windows.json"
+    windows.write_text(json.dumps({"schema_version": "1.0", "image_shape_yx": [HEIGHT, WIDTH], "harmonics": [
+        {"label": "H11", "x_start": 15, "x_stop": 26}, {"label": "H13", "x_start": 40, "x_stop": 51}]}))
+    results = _run(manifest, tmp_path, harmonics_path=windows)
+    labels = {row["label"] for row in results["metrics"] if row["metric"] == "harmonic_yield_adu"}
+    assert labels == {"H11", "H13"}
+
+
+def test_existing_report_folder_is_not_reused(tmp_path):
+    manifest = _session(tmp_path)
+    (tmp_path / "report").mkdir()
+    (tmp_path / "report" / "old.txt").write_text("keep")
+    with pytest.raises(FileExistsError):
+        _run(manifest, tmp_path)
+
+
+def test_cli_exit_codes_and_template(tmp_path):
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "compare_labview_and_new_software.py"
+    spec = importlib.util.spec_from_file_location("compare_cli", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    template = tmp_path / "template.csv"
+    assert module.main(["--write-template", str(template)]) == 0
+    assert "order,software,kind,path,expected_frames,notes" in template.read_text()
+    manifest = _session(tmp_path / "session", new_offset=3.0)
+    assert module.main([str(manifest), "--output", str(tmp_path / "out"), "--no-figures"]) == 2
+    assert module.main([str(tmp_path / "missing.csv")]) == 1
+
+
+# --- readers ------------------------------------------------------------------
+
+def test_labview_header_parsing(tmp_path):
+    two = tmp_path / "a.txt"
+    two.write_text("Scan header\n1392_1040\n")
+    assert parity.parse_labview_shape(two) == (1392, 1040)
+    three = tmp_path / "b.txt"
+    three.write_text("Scan header\n5_640_480\n")
+    assert parity.parse_labview_shape(three) == (640, 480)
+    ambiguous = tmp_path / "c.txt"
+    ambiguous.write_text("2026_12_20\n640_480\n")
+    with pytest.raises(ValueError, match="labview-shape"):
+        parity.parse_labview_shape(ambiguous)
+
+
+def test_labview_files_are_ordered_numerically_and_read_unchanged(tmp_path):
+    (tmp_path / "run.txt").write_text("4_2\n")
+    values = {}
+    for number in (10, 2, 1):
+        image = np.full((2, 4), number, dtype=np.uint32)
+        image[1, 3] = 70000 + number  # above 16 bits: kept, not saturated
+        image.astype(">u4").tofile(tmp_path / f"run_{number}.bin")
+        values[number] = image
+    images, headers = parity.find_labview_images(tmp_path)
+    assert [path.name for path in images] == ["run_1.bin", "run_2.bin", "run_10.bin"]
+    assert headers == [tmp_path / "run.txt"]
+    read = parity.read_labview_file(images[2], 4, 2)
+    assert read.shape == (1, 2, 4) and read.dtype == np.uint32
+    np.testing.assert_array_equal(read[0], values[10])
+    # Row-major x-fastest layout, as MATLAB fread(fid, [width height]) reads it.
+    (tmp_path / "order.bin").write_bytes(np.arange(8, dtype=">u4").tobytes())
+    np.testing.assert_array_equal(parity.read_labview_file(tmp_path / "order.bin", 4, 2)[0],
+                                  [[0, 1, 2, 3], [4, 5, 6, 7]])
+    (tmp_path / "short.bin").write_bytes(b"\x00" * 16)
+    with pytest.raises(ValueError, match="uint16"):
+        parity.read_labview_file(tmp_path / "short.bin", 4, 2)
+
+
+def test_labview_non_numeric_suffix_is_refused(tmp_path):
+    (tmp_path / "run.txt").write_text("4_2\n")
+    np.zeros((2, 4), dtype=">u4").tofile(tmp_path / "run_final.bin")
+    with pytest.raises(ValueError, match="not a number"):
+        parity.find_labview_images(tmp_path / "run.txt")
+
+
+def test_manifest_validation(tmp_path):
+    (tmp_path / "a").mkdir()
+    bad = tmp_path / "bad.csv"
+    bad.write_text("order,software,kind,path\n1,labview,dark,a\n2,matlab,dark,a\n")
+    with pytest.raises(ValueError, match="software"):
+        parity.read_manifest(bad)
+    one_sided = tmp_path / "one.csv"
+    one_sided.write_text("# comment\norder,software,kind,path\n1,labview,dark,a\n")
+    with pytest.raises(ValueError, match="one LabVIEW block and one new"):
+        parity.read_manifest(one_sided)
+    missing = tmp_path / "missing.csv"
+    missing.write_text("order,software,kind,path\n1,labview,dark,nowhere\n2,new,dark,a\n")
+    with pytest.raises(FileNotFoundError):
+        parity.read_manifest(missing)
+
+
+def test_new_software_file_from_the_mock_camera_is_read(tmp_path, monkeypatch):
+    from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+    from hhg_control.camera.sequencer.scan_manager import CameraScanManager
+
+    camera = MockPcoCamera()
+    camera.connect()
+    camera.set_roi((1200, 1064, 1264, 1096))  # 64 x 32 pixels
+    try:
+        path, _ = CameraScanManager(camera=camera, storage_dir=tmp_path).acquire_and_save_step(
+            experiment_name="parity", step_index=0, param_name="none", param_value=0.0,
+            num_frames=5, run_id="parity")
+    finally:
+        camera.close()
+    block = parity.Block(1, parity.NEW, parity.DARK, Path(path), expected_frames=5)
+    summary = parity.summarize_block(block, parity.ParityOptions())
+    with h5py.File(path, "r") as h5:
+        saved = h5["images"][:]
+    assert summary.native_frames == 5 and summary.integrity["count_matches_expected"] is True
+    np.testing.assert_allclose(summary.mean_image, saved.astype(float).mean(axis=0))
+    np.testing.assert_allclose(summary.spectra, saved[:, 1:, :].astype(float).sum(axis=1))
+    # The same pixels written in the LabVIEW format give the same summary.
+    _write_labview(tmp_path / "lv", saved.astype(np.uint32))
+    (tmp_path / "lv" / "scan.txt").write_text("64_32\n")
+    lv = parity.summarize_block(parity.Block(2, parity.LABVIEW, parity.DARK, tmp_path / "lv"), parity.ParityOptions())
+    np.testing.assert_array_equal(lv.mean_image, summary.mean_image)
+    np.testing.assert_array_equal(lv.spectra, summary.spectra)
+    # Splitting reads into one-frame pieces (as for full-sensor frames) changes nothing.
+    monkeypatch.setattr(parity, "_WORKING_PIXELS", 1)
+    pieces = parity.summarize_block(block, parity.ParityOptions())
+    np.testing.assert_allclose(pieces.mean_image, summary.mean_image)
+    np.testing.assert_allclose(pieces.variance_image, summary.variance_image)
+    np.testing.assert_array_equal(pieces.spectra, summary.spectra)
+
+
+# --- statistics ---------------------------------------------------------------
+
+def test_drift_model_recovers_the_difference_under_a_linear_drift():
+    orders = np.arange(1, 9)
+    is_new = np.array([0, 1, 1, 0, 0, 1, 1, 0])
+    noise = np.array([0.01, -0.02, 0.015, 0.0, -0.01, 0.02, -0.005, 0.01])
+    values = 10.0 + 0.5 * orders + 0.3 * is_new + noise
+    drift = parity.estimate_difference(orders, is_new, values, drift_model=True)
+    plain = parity.estimate_difference(orders, is_new, values, drift_model=False)
+    assert drift["model"] == "linear drift" and drift["delta"] == pytest.approx(0.3, abs=0.05)
+    assert drift["se"] < plain["se"]
+
+
+def test_judge_difference_verdicts():
+    assert parity.judge_difference(0.01, 0.01, 6, 0.1)[0] == parity.PASS
+    assert parity.judge_difference(0.5, 0.01, 6, 0.1)[0] == parity.DIFFERENT
+    assert parity.judge_difference(0.05, 0.2, 6, 0.1)[0] == parity.INCONCLUSIVE
+    assert parity.judge_difference(0.0, float("nan"), 0, 0.1)[0] == parity.INCONCLUSIVE
+    assert parity.judge_difference(0.0, 0.0, 3, 0.1)[0] == parity.PASS
+
+
+def test_align_profiles_finds_flip_and_shift():
+    x = np.arange(200, dtype=float)
+    reference = np.exp(-((x - 60) / 4) ** 2) + 0.5 * np.exp(-((x - 130) / 6) ** 2)
+    shifted = np.roll(reference, -7)
+    found = parity.align_profiles(reference, shifted)
+    assert (found["flipped"], found["shift"]) == (False, 7)
+    found = parity.align_profiles(reference, reference[::-1])
+    assert (found["flipped"], found["shift"]) == (True, 0)
+
+
+def test_detect_harmonic_windows_separates_peaks():
+    x = np.arange(WIDTH, dtype=float)
+    spectrum = sum(np.exp(-((x - p) ** 2) / (2 * 2.5 ** 2)) for p in PEAKS_X)
+    windows = parity.detect_harmonic_windows(100 * spectrum + 3)
+    assert [w["peak_x"] for w in windows] == list(PEAKS_X)
+    for window, peak in zip(windows, PEAKS_X):
+        assert window["x_start"] < peak < window["x_stop"]
+    assert all(a["x_stop"] <= b["x_start"] for a, b in zip(windows, windows[1:]))
+
+
+def test_labview_image_kind_parsing():
+    assert parity.LabviewImageKind.parse("single") == parity.LabviewImageKind("single", 1)
+    assert parity.LabviewImageKind.parse("Mean:10") == parity.LabviewImageKind("mean", 10)
+    with pytest.raises(ValueError):
+        parity.LabviewImageKind.parse("sum:1")

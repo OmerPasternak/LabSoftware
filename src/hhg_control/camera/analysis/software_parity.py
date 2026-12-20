@@ -1,0 +1,1717 @@
+"""Compare plain-HHG output of the legacy LabVIEW program with the new software.
+
+Before the new acquisition software replaces LabVIEW for plain HHG, the same
+light is recorded with both programs in interleaved blocks (LabVIEW, new, new,
+LabVIEW, ...). This module reads both file formats and checks that the outputs
+agree to within the block-to-block scatter of the source. The lab procedure,
+the manifest format and how to read the verdicts are in
+``docs/software_parity_verification.md``.
+
+Everything here is read-only analysis. Saved files are only read; all
+arithmetic (dark subtraction, sums over harmonic windows, flips used to line
+the two programs up) happens on float64 copies, never on the raw data.
+
+Inputs
+------
+* New software: completed schema-2.0 ``.h5`` step files (``/images`` uint16
+  ``[frame, y, x]``), one block = one file or one measurement folder.
+* LabVIEW: the legacy formats the lab-PC ShowScanGUI reads: a ``<name>.txt``
+  header with ``<name>_<number>.bin`` images, or ``.pic`` images each with a
+  ``.txt`` header of the same name. Pixels are big-endian uint32, x fastest
+  (MATLAB ``fread(fid, [width height], 'uint32', 0, 'b')``). The values are
+  kept as uint32 here; values above 65535, which ShowScanGUI would saturate,
+  are counted and reported.
+
+Units: pixel values in ADU (camera counts), positions and widths in pixels
+(zero-based, new-software image coordinates), fluctuation fractions and
+correlations dimensionless, frame intervals in microseconds.
+"""
+
+from __future__ import annotations
+
+import csv
+import glob
+import json
+import math
+import os
+import re
+import warnings
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+import h5py
+import numpy as np
+
+from ...safe_io import filesystem_path, unique_output
+from ..drivers.pco_timestamp import TIMESTAMP_PIXELS, decode_bcd_timestamp
+from .hdf5_io import get_scan_metadata, iter_scan_step_frames
+from .spectral import load_harmonic_regions
+
+LABVIEW = "labview"
+NEW = "new"
+SOFTWARE_NAMES = {LABVIEW: "LabVIEW", NEW: "New software"}
+DARK = "dark"
+HHG = "hhg"
+
+PASS = "PASS"
+DIFFERENT = "DIFFERENT"
+FAIL = "FAIL"
+INCONCLUSIVE = "INCONCLUSIVE"
+NOT_CHECKED = "NOT CHECKED"
+INFO = "INFO"
+
+_SOFTWARE_ALIASES = {"labview": LABVIEW, "lv": LABVIEW, "old": LABVIEW, "new": NEW, "python": NEW}
+_KIND_ALIASES = {"dark": DARK, "background": DARK, "bg": DARK, "hhg": HHG, "signal": HHG}
+MANIFEST_COLUMNS = ("order", "software", "kind", "path", "expected_frames", "notes")
+
+# Suggested acceptance limits. They are scientific choices: agree on them
+# before the measurement and override them with --tolerances (JSON).
+#   ("abs", v): the 95 % interval of new - LabVIEW must lie within +-v (metric units)
+#   ("rel", v): the same, with v times the LabVIEW mean
+#   ("max", v) / ("min", v): a ratio or overlap that must stay below / above v
+DEFAULT_TOLERANCES: dict[str, tuple[str, float]] = {
+    "dark_mean_adu": ("abs", 0.5),
+    "dark_noise_adu": ("rel", 0.05),
+    "harmonic_yield_adu": ("rel", 0.05),
+    "total_yield_adu": ("rel", 0.05),
+    "harmonic_centroid_x_px": ("abs", 0.2),
+    "harmonic_width_x_px": ("abs", 0.3),
+    "harmonic_centroid_y_px": ("abs", 0.5),
+    "harmonic_width_y_px": ("abs", 0.5),
+    "harmonic_rel_fluctuation": ("rel", 0.10),
+    "total_rel_fluctuation": ("rel", 0.10),
+    "harmonic_lag1_autocorrelation": ("abs", 0.05),
+    "total_lag1_autocorrelation": ("abs", 0.05),
+    "harmonics_above_noise": ("abs", 1.0),
+    "saturated_pixel_fraction": ("abs", 1e-4),
+    "dark_map_rms_ratio": ("max", 1.5),
+    "pearson_matrix_ratio": ("max", 1.5),
+    "hot_pixel_jaccard": ("min", 0.5),
+    "lsb_fraction_difference": ("max", 0.1),
+}
+
+METRIC_UNITS = {
+    "dark_mean_adu": "ADU",
+    "dark_noise_adu": "ADU",
+    "harmonic_yield_adu": "ADU/image",
+    "total_yield_adu": "ADU/image",
+    "harmonic_centroid_x_px": "px",
+    "harmonic_width_x_px": "px",
+    "harmonic_centroid_y_px": "px",
+    "harmonic_width_y_px": "px",
+    "harmonic_rel_fluctuation": "std/mean",
+    "total_rel_fluctuation": "std/mean",
+    "harmonic_lag1_autocorrelation": "r",
+    "total_lag1_autocorrelation": "r",
+    "harmonics_above_noise": "count",
+    "saturated_pixel_fraction": "fraction",
+}
+
+# Two-sided 95 % Student-t quantiles; a degree of freedom between table
+# entries uses the next smaller one (a slightly wider, conservative interval).
+_T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306,
+         9: 2.262, 10: 2.228, 12: 2.179, 15: 2.131, 20: 2.086, 25: 2.060, 30: 2.042,
+         40: 2.021, 60: 2.000, 120: 1.980}
+
+
+# --------------------------------------------------------------------------
+# Options and manifest
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class LabviewImageKind:
+    """What one LabVIEW image holds: one camera frame, or the sum or mean of N.
+
+    For ``sum``/``mean`` the new-software frames are summed/averaged in
+    consecutive groups of N (on copies) so that like is compared with like.
+    """
+
+    mode: str = "single"
+    frames: int = 1
+
+    @classmethod
+    def parse(cls, text: str) -> "LabviewImageKind":
+        """Parse ``single``, ``sum:N`` or ``mean:N`` (N >= 2)."""
+        value = str(text).strip().lower()
+        if value == "single":
+            return cls("single", 1)
+        match = re.fullmatch(r"(sum|mean):(\d+)", value)
+        if not match or int(match.group(2)) < 2:
+            raise ValueError("LabVIEW image kind must be 'single', 'sum:N' or 'mean:N' with N >= 2.")
+        return cls(match.group(1), int(match.group(2)))
+
+    def describe(self) -> str:
+        if self.mode == "single":
+            return "one camera frame per LabVIEW image"
+        return f"each LabVIEW image is the {self.mode} of {self.frames} frames"
+
+
+@dataclass(frozen=True)
+class ParityOptions:
+    """Settings of one comparison run (see the CLI help for each)."""
+
+    labview_image: LabviewImageKind = LabviewImageKind()
+    labview_shape: tuple[int, int] | None = None  # (width, height) override
+    rows: tuple[int, int] | None = None  # zero-based half-open y range for spectra
+    harmonics_path: Path | None = None
+    saturation_adu: float = 65535.0
+    tolerances: dict[str, tuple[str, float]] = field(default_factory=lambda: dict(DEFAULT_TOLERANCES))
+    drift_model: bool = True
+    batch_size: int = 16
+    make_figures: bool = True
+
+
+@dataclass(frozen=True)
+class Block:
+    """One measurement block: a single recording made with one program."""
+
+    order: int
+    software: str
+    kind: str
+    path: Path
+    expected_frames: int | None = None
+    notes: str = ""
+
+    @property
+    def name(self) -> str:
+        return f"#{self.order} {SOFTWARE_NAMES[self.software]} {self.kind}"
+
+
+def read_manifest(manifest_path: str | Path) -> list[Block]:
+    """Read the block list (CSV) and return the blocks in recording order.
+
+    Columns: ``order, software, kind, path`` and optionally ``expected_frames``
+    and ``notes``. Lines starting with ``#`` are comments. Relative paths start
+    at the manifest's folder. At least one block of each program is required.
+    """
+    manifest = Path(manifest_path)
+    with open(filesystem_path(manifest), newline="", encoding="utf-8-sig") as handle:
+        lines = [line for line in handle if line.strip() and not line.lstrip().startswith("#")]
+    reader = csv.DictReader(lines)
+    columns = {str(name).strip().lower() for name in (reader.fieldnames or [])}
+    missing = [name for name in ("order", "software", "kind", "path") if name not in columns]
+    if missing:
+        raise ValueError(f"Manifest {manifest} lacks the column(s): {', '.join(missing)}.")
+    blocks: list[Block] = []
+    for line_number, raw in enumerate(reader, start=2):
+        row = {str(key).strip().lower(): (value or "").strip() for key, value in raw.items() if key}
+        where = f"{manifest.name}, data row {line_number - 1}"
+        try:
+            order = int(row["order"])
+        except ValueError:
+            raise ValueError(f"{where}: order must be an integer, got {row['order']!r}.") from None
+        software = _SOFTWARE_ALIASES.get(row["software"].lower())
+        if software is None:
+            raise ValueError(f"{where}: software must be 'labview' or 'new', got {row['software']!r}.")
+        kind = _KIND_ALIASES.get(row["kind"].lower())
+        if kind is None:
+            raise ValueError(f"{where}: kind must be 'dark' or 'hhg', got {row['kind']!r}.")
+        if not row["path"]:
+            raise ValueError(f"{where}: path is empty.")
+        path = Path(row["path"])
+        if not path.is_absolute():
+            path = manifest.parent / path
+        if not filesystem_path(path).exists():
+            raise FileNotFoundError(f"{where}: {path} does not exist.")
+        expected_text = row.get("expected_frames", "")
+        expected = None
+        if expected_text:
+            try:
+                expected = int(expected_text)
+            except ValueError:
+                raise ValueError(f"{where}: expected_frames must be an integer.") from None
+        blocks.append(Block(order, software, kind, path, expected, row.get("notes", "")))
+    orders = [block.order for block in blocks]
+    if len(set(orders)) != len(orders):
+        raise ValueError(f"Manifest {manifest}: every block needs its own order number.")
+    if not any(b.software == LABVIEW for b in blocks) or not any(b.software == NEW for b in blocks):
+        raise ValueError("The manifest needs at least one LabVIEW block and one new-software block.")
+    return sorted(blocks, key=lambda block: block.order)
+
+
+def write_manifest_template(path: str | Path) -> Path:
+    """Write an example manifest (never overwrites); return its path."""
+    target = unique_output(Path(path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rows = [("1", "labview", "dark"), ("2", "new", "dark"), ("3", "new", "dark"), ("4", "labview", "dark")]
+    software_cycle = ["labview", "new", "new", "labview"]
+    for index in range(8):
+        rows.append((str(5 + index), software_cycle[index % 4], "hhg"))
+    text = [
+        "# Software parity manifest: one row per block, in the order the blocks were recorded.",
+        "# software: labview or new.  kind: dark (laser blocked) or hhg (plain HHG).",
+        "# path: the block's folder (LabVIEW: a folder, .txt header or .pic; new software: a",
+        "#   measurement folder or .h5 file). Relative paths start at this file's folder.",
+        "# expected_frames: images you asked the program to save (optional; checked exactly).",
+        ",".join(MANIFEST_COLUMNS),
+    ]
+    for order, software, kind in rows:
+        text.append(f"{order},{software},{kind},{kind}_{int(order):02d}_{software},3000,")
+    with open(filesystem_path(target), "x", encoding="utf-8", newline="") as handle:
+        handle.write("\n".join(text) + "\n")
+    return target
+
+
+# --------------------------------------------------------------------------
+# LabVIEW legacy files
+# --------------------------------------------------------------------------
+
+_NUMBER = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
+
+
+def parse_labview_shape(text_path: str | Path) -> tuple[int, int]:
+    """Return ``(width, height)`` in pixels from a LabVIEW ``.txt`` header.
+
+    Follows ShowScanGUI (``importdata(file, '_')``): the one line made only of
+    2 or 3 numbers separated by ``_``; with 2 numbers they are width and
+    height, with 3 the last two are. Anything ambiguous is an error, so pass
+    ``labview_shape`` explicitly in that case.
+    """
+    path = Path(text_path)
+    with open(filesystem_path(path), encoding="latin-1") as handle:
+        lines = handle.read().splitlines()
+    candidates = []
+    for line in lines:
+        fields = [item.strip() for item in line.strip().split("_")]
+        if len(fields) in (2, 3) and all(_NUMBER.match(item) for item in fields):
+            candidates.append(fields)
+    if len(candidates) != 1:
+        raise ValueError(
+            f"{path.name}: expected exactly one 'width_height' line, found {len(candidates)}; "
+            "give the image size with --labview-shape WIDTH HEIGHT."
+        )
+    width, height = (float(item) for item in candidates[0][-2:])
+    if width != int(width) or height != int(height) or width < 1 or height < 1:
+        raise ValueError(f"{path.name}: image size {width} x {height} is not two positive integers.")
+    return int(width), int(height)
+
+
+def _natural_key(path: Path) -> list[Any]:
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", path.name)]
+
+
+def _scan_images(header: Path) -> list[Path]:
+    """The ``<stem>_<number>.bin`` files of one LabVIEW scan, sorted by number."""
+    stem = header.stem
+    found = []
+    for path in header.parent.glob(f"{glob.escape(stem)}_*.bin"):
+        suffix = path.name[len(stem) + 1:-4]
+        if not _NUMBER.match(suffix):
+            raise ValueError(
+                f"{path.name}: the part after '{stem}_' is not a number, so the recording order is unknown."
+            )
+        found.append((float(suffix), path))
+    values = [value for value, _ in found]
+    if len(set(values)) != len(values):
+        raise ValueError(f"{header.name}: two .bin files carry the same number; the order is ambiguous.")
+    return [path for _, path in sorted(found, key=lambda item: item[0])]
+
+
+def find_labview_images(path: str | Path) -> tuple[list[Path], list[Path]]:
+    """Return ``(image files in recording order, their .txt headers)`` for a LabVIEW block.
+
+    ``path`` may be a scan header (``.txt``), a single ``.pic`` image, or a
+    folder holding exactly one scan (``.txt`` + ``.bin``) or only ``.pic``
+    images (ordered by natural name order: ``img2`` before ``img10``).
+    """
+    target = Path(path)
+    if target.is_file():
+        suffix = target.suffix.lower()
+        if suffix == ".txt":
+            images = _scan_images(target)
+            if not images:
+                raise FileNotFoundError(f"No {target.stem}_*.bin images next to {target}.")
+            return images, [target]
+        if suffix == ".pic":
+            return [target], [target.with_suffix(".txt")]
+        raise ValueError(f"{target}: give a LabVIEW folder, a scan .txt header or a .pic image.")
+    scans = []
+    for header in sorted(target.glob("*.txt")):
+        images = _scan_images(header)
+        if images:
+            scans.append((header, images))
+    pictures = sorted(target.glob("*.pic"), key=_natural_key)
+    if len(scans) == 1 and not pictures:
+        return scans[0][1], [scans[0][0]]
+    if pictures and not scans:
+        return pictures, [picture.with_suffix(".txt") for picture in pictures]
+    if not scans and not pictures:
+        raise FileNotFoundError(f"No LabVIEW images (.txt + .bin scan or .pic files) in {target}.")
+    raise ValueError(
+        f"{target} holds {len(scans)} scans and {len(pictures)} .pic files; "
+        "point the manifest at one scan's .txt header instead."
+    )
+
+
+def read_labview_file(path: str | Path, width: int, height: int) -> np.ndarray:
+    """Read one LabVIEW image file as uint32 ``[image, y, x]`` (values unchanged).
+
+    A file normally holds one image; a whole multiple of the image size is read
+    as that many images in file order. Any other size is an error.
+    """
+    source = Path(path)
+    image_bytes = int(width) * int(height) * 4
+    size = os.path.getsize(filesystem_path(source))
+    if size == 0 or size % image_bytes:
+        hint = " (that matches uint16 pixels)" if size == image_bytes // 2 else ""
+        raise ValueError(
+            f"{source.name}: {size} bytes is not a whole number of {width} x {height} "
+            f"big-endian uint32 images ({image_bytes} bytes each){hint}."
+        )
+    raw = np.fromfile(filesystem_path(source), dtype=">u4")
+    return raw.reshape(-1, int(height), int(width)).astype(np.uint32)
+
+
+# --------------------------------------------------------------------------
+# Reading one block
+# --------------------------------------------------------------------------
+
+@dataclass
+class _Source:
+    batches: Iterator[np.ndarray]
+    native_single: bool
+    settings: dict[str, Any]
+    header_text: str
+    files: list[str]
+    frame_ids: list[int] | None
+    problems: list[str]
+    warnings: list[str]
+
+
+_NEW_SETTINGS = ("exposure_time_s", "exposure_time_requested_s", "roi_bounds", "readout_mode",
+                 "trigger_mode", "camera_model", "camera_serial", "camera_pixel_rate_hz",
+                 "camera_timestamp_mode", "camera_noise_filter", "storage_compression")
+
+
+def _plain(value: Any) -> Any:
+    """JSON-friendly copy of an HDF5 attribute or numpy value."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    if isinstance(value, np.ndarray):
+        return [_plain(item) for item in value.tolist()]
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _open_new_block(block: Block, batch_size: int) -> _Source:
+    folder = block.path if block.path.is_dir() else block.path.parent
+    files = [block.path] if block.path.is_file() else sorted(block.path.glob("*.h5"))
+    if not files:
+        raise FileNotFoundError(f"{block.name}: no completed .h5 files in {block.path}.")
+    problems: list[str] = []
+    partials = sorted(folder.glob("*.h5.partial")) if block.path.is_dir() else []
+    if partials:
+        problems.append(f"{len(partials)} interrupted .h5.partial file(s) in the folder")
+    metas = [(path, get_scan_metadata(path)) for path in files]
+    metas.sort(key=lambda item: (int(item[1].get("scan_step_index", 0)), item[0].name))
+    settings: dict[str, Any] = {}
+    frame_ids: list[int] = []
+    ids_complete = True
+    for path, meta in metas:
+        shape = tuple(meta.get("dataset_shape", ()))
+        if len(shape) != 3:
+            raise ValueError(f"{path.name}: /images is not [frame, y, x].")
+        if meta.get("dataset_dtype") != "uint16":
+            problems.append(f"{path.name}: /images dtype is {meta.get('dataset_dtype')}, not uint16")
+        if "complete" in meta and not bool(meta["complete"]):
+            problems.append(f"{path.name}: marked incomplete")
+        if "frames_written" in meta and int(meta["frames_written"]) != shape[0]:
+            problems.append(f"{path.name}: frames_written {int(meta['frames_written'])} != {shape[0]} saved")
+        for key in _NEW_SETTINGS:
+            if key in meta:
+                value = _plain(meta[key])
+                if key in settings and settings[key] != value:
+                    problems.append(f"setting {key} differs between the block's files")
+                settings.setdefault(key, value)
+        with h5py.File(filesystem_path(path), "r") as h5:
+            records = h5["frame_metadata/json"][:] if "frame_metadata/json" in h5 else []
+        if len(records) != shape[0]:
+            ids_complete = False
+            continue
+        for record in records:
+            text = record.decode("utf-8") if isinstance(record, bytes) else str(record)
+            try:
+                frame_ids.append(int(json.loads(text)["frame_id"]))
+            except (ValueError, KeyError, TypeError):
+                ids_complete = False
+    ordered = [path for path, _ in metas]
+
+    def batches() -> Iterator[np.ndarray]:
+        for path in ordered:
+            yield from iter_scan_step_frames(path, batch_size=batch_size)
+
+    return _Source(batches(), True, settings, "", [str(path) for path in ordered],
+                   frame_ids if ids_complete else None, problems, [])
+
+
+def _open_labview_block(block: Block, options: ParityOptions) -> _Source:
+    images, headers = find_labview_images(block.path)
+    if options.labview_shape is not None:
+        width, height = options.labview_shape
+    else:
+        shapes = {parse_labview_shape(header) for header in headers}
+        if len(shapes) != 1:
+            raise ValueError(f"{block.name}: the .txt headers give different image sizes {sorted(shapes)}.")
+        width, height = shapes.pop()
+    header_text = ""
+    if filesystem_path(headers[0]).exists():
+        with open(filesystem_path(headers[0]), encoding="latin-1") as handle:
+            header_text = "\n".join(handle.read().splitlines()[:40])
+    settings = {"image_width_px": width, "image_height_px": height,
+                "header_file": str(headers[0]), "image_files": len(images)}
+
+    def batches() -> Iterator[np.ndarray]:
+        for image in images:
+            yield read_labview_file(image, width, height)
+
+    return _Source(batches(), options.labview_image.mode == "single", settings, header_text,
+                   [str(image) for image in images], None, [], [])
+
+
+class _Moments:
+    """Per-pixel mean and sample variance, accumulated around the first image."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.shift: np.ndarray | None = None
+        self.s1: np.ndarray | None = None
+        self.s2: np.ndarray | None = None
+
+    def add(self, images: np.ndarray) -> None:
+        if not len(images):
+            return
+        if self.shift is None:
+            self.shift = images[0].copy()
+            self.s1 = np.zeros_like(self.shift)
+            self.s2 = np.zeros_like(self.shift)
+        delta = images - self.shift
+        self.s1 += delta.sum(axis=0)
+        self.s2 += np.square(delta).sum(axis=0)
+        self.count += len(images)
+
+    def mean(self) -> np.ndarray:
+        return self.shift + self.s1 / self.count
+
+    def variance(self) -> np.ndarray | None:
+        if self.count < 2:
+            return None
+        return np.maximum((self.s2 - np.square(self.s1) / self.count) / (self.count - 1), 0.0)
+
+
+@dataclass
+class BlockSummary:
+    """What one block contributes to the comparison (all values derived copies)."""
+
+    block: Block
+    native_frames: int | None
+    images: int
+    image_shape: tuple[int, int]
+    rows: tuple[int, int]
+    mean_image: np.ndarray
+    variance_image: np.ndarray | None
+    spectra: np.ndarray
+    max_value: float
+    values_above_uint16: int
+    saturated_fraction: float | None
+    histogram: np.ndarray | None
+    integrity: dict[str, Any]
+    settings: dict[str, Any]
+    header_text: str
+    files: list[str]
+    problems: list[str]
+    warnings: list[str]
+
+
+def _resolve_rows(rows: tuple[int, int] | None, height: int) -> tuple[int, int]:
+    if rows is None:
+        return (1, height) if height > 1 else (0, height)
+    start, stop = int(rows[0]), int(rows[1])
+    if not 0 <= start < stop <= height:
+        raise ValueError(f"Rows [{start}, {stop}) do not fit an image {height} rows high.")
+    return start, stop
+
+
+def _frame_integrity(counters: list[int], times_us: list[int], frames: int,
+                     frame_ids: list[int] | None) -> dict[str, Any]:
+    result: dict[str, Any] = {"frames": frames, "timestamps_decoded": len(counters)}
+    result["timestamps_available"] = frames > 0 and len(counters) == frames
+    if result["timestamps_available"] and frames > 1:
+        steps = np.diff(np.asarray(counters, dtype=np.int64))
+        result["counter_gaps"] = int(np.sum(steps > 1))
+        result["missing_frames"] = int(np.sum(steps[steps > 1] - 1))
+        result["duplicated_frames"] = int(np.sum(steps == 0))
+        result["backward_steps"] = int(np.sum(steps < 0))
+        intervals = np.diff(np.asarray(times_us, dtype=np.int64)).astype(float)
+        median = float(np.median(intervals))
+        result["interval_median_us"] = median
+        result["interval_max_us"] = float(np.max(intervals))
+        result["interval_min_us"] = float(np.min(intervals))
+        result["long_intervals"] = int(np.sum(intervals > 1.5 * median)) if median > 0 else None
+        result["intervals_us"] = intervals
+    if frame_ids is not None and len(frame_ids) == frames and frames > 1:
+        id_steps = np.diff(np.asarray(frame_ids, dtype=np.int64))
+        result["metadata_frame_id_irregular_steps"] = int(np.sum(id_steps != 1))
+        if result["timestamps_available"]:
+            offsets = np.asarray(frame_ids, dtype=np.int64) - np.asarray(counters, dtype=np.int64)
+            result["metadata_matches_image_counter"] = bool(np.all(offsets == offsets[0]))
+    return result
+
+
+_WORKING_PIXELS = 8_000_000  # float64 working copy of at most about 64 MB at a time
+
+
+def _working_chunks(batches: Iterator[np.ndarray]) -> Iterator[np.ndarray]:
+    """Split read batches so a float64 copy of one piece stays small (full-sensor frames)."""
+    for batch in batches:
+        step = max(1, _WORKING_PIXELS // max(1, int(batch.shape[1]) * int(batch.shape[2])))
+        for start in range(0, len(batch), step):
+            yield batch[start:start + step]
+
+
+def summarize_block(block: Block, options: ParityOptions) -> BlockSummary:
+    """Read one block once and keep the derived quantities the comparison needs.
+
+    Per-image x spectra (rows summed over ``options.rows``), the per-pixel mean
+    and variance, value histogram, saturation and the camera timestamps of
+    every frame are collected from copies of the saved data.
+    """
+    source = _open_new_block(block, options.batch_size) if block.software == NEW \
+        else _open_labview_block(block, options)
+    group = options.labview_image if block.software == NEW and options.labview_image.mode != "single" else None
+    moments = _Moments()
+    spectra: list[np.ndarray] = []
+    counters: list[int] = []
+    times_us: list[int] = []
+    histogram = np.zeros(0, dtype=np.int64)
+    histogram_ok = source.native_single
+    native = 0
+    saturated = 0
+    native_pixels = 0
+    above_uint16 = 0
+    max_value = -math.inf
+    shape: tuple[int, int] | None = None
+    rows: tuple[int, int] | None = None
+    accumulator: np.ndarray | None = None
+    in_group = 0
+
+    def add_images(images: np.ndarray) -> None:
+        moments.add(images)
+        spectra.append(images[:, rows[0]:rows[1], :].sum(axis=1).astype(np.float32))
+
+    for batch in _working_chunks(source.batches):
+        if shape is None:
+            shape = (int(batch.shape[1]), int(batch.shape[2]))
+            rows = _resolve_rows(options.rows, shape[0])
+        elif (int(batch.shape[1]), int(batch.shape[2])) != shape:
+            raise ValueError(f"{block.name}: image size changes inside the block.")
+        max_value = max(max_value, float(batch.max()))
+        above_uint16 += int(np.count_nonzero(batch > 65535))
+        if source.native_single:
+            native += len(batch)
+            native_pixels += batch.size
+            saturated += int(np.count_nonzero(batch >= options.saturation_adu))
+            if shape[1] >= TIMESTAMP_PIXELS:
+                for frame in batch:
+                    decoded = decode_bcd_timestamp(frame[0, :TIMESTAMP_PIXELS])
+                    if decoded is not None:
+                        counters.append(decoded[0])
+                        times_us.append(decoded[1])
+            if histogram_ok:
+                top = int(batch.max())
+                if top >= 2 ** 20:
+                    histogram_ok = False
+                else:
+                    counts = np.bincount(batch.ravel(), minlength=top + 1)
+                    if len(counts) > len(histogram):
+                        counts[:len(histogram)] += histogram
+                        histogram = counts
+                    else:
+                        histogram[:len(counts)] += counts
+        frames = batch.astype(np.float64)
+        if group is None:
+            add_images(frames)
+            continue
+        for frame in frames:
+            accumulator = frame.copy() if accumulator is None else accumulator + frame
+            in_group += 1
+            if in_group == group.frames:
+                image = accumulator / group.frames if group.mode == "mean" else accumulator
+                add_images(image[np.newaxis])
+                accumulator, in_group = None, 0
+    if shape is None or moments.count == 0:
+        raise ValueError(f"{block.name}: no complete images to analyse.")
+    notes = list(source.warnings)
+    if in_group:
+        notes.append(f"{in_group} trailing frame(s) did not fill a group of {group.frames} and were "
+                        "left out of the image comparison (they are still in the saved file)")
+    if above_uint16:
+        notes.append(f"{above_uint16} pixel value(s) above 65535 (ShowScanGUI's reader would saturate them)")
+    integrity = _frame_integrity(counters, times_us, native, source.frame_ids) if source.native_single \
+        else {"frames": None, "timestamps_available": False,
+              "note": "LabVIEW images are sums/means; single-frame checks do not apply"}
+    expected = block.expected_frames
+    counted = native if source.native_single else moments.count
+    integrity["expected_frames"] = expected
+    integrity["count_matches_expected"] = None if expected is None else counted == expected
+    return BlockSummary(
+        block=block, native_frames=native if source.native_single else None, images=moments.count,
+        image_shape=shape, rows=rows, mean_image=moments.mean(), variance_image=moments.variance(),
+        spectra=np.concatenate(spectra, axis=0), max_value=max_value, values_above_uint16=above_uint16,
+        saturated_fraction=(saturated / native_pixels) if source.native_single and native_pixels else None,
+        histogram=histogram if histogram_ok and len(histogram) else None, integrity=integrity,
+        settings=source.settings, header_text=source.header_text, files=source.files,
+        problems=source.problems, warnings=notes,
+    )
+
+
+# --------------------------------------------------------------------------
+# Statistics helpers
+# --------------------------------------------------------------------------
+
+def t_quantile_975(dof: int) -> float:
+    """Two-sided 95 % Student-t quantile, conservative between table entries."""
+    if dof < 1:
+        return math.inf
+    keys = [key for key in _T975 if key <= dof]
+    return _T975[max(keys)] if dof <= 120 else 1.96
+
+
+def estimate_difference(orders: np.ndarray, is_new: np.ndarray, values: np.ndarray,
+                        drift_model: bool = True) -> dict[str, Any]:
+    """Estimate new - LabVIEW for a per-block value, removing a linear drift.
+
+    Model (least squares over blocks): ``value = a + b * order + delta * is_new``.
+    The drift term ``b`` absorbs slow laser or gas drift during the session; it
+    needs at least 4 blocks. With fewer, or with ``drift_model=False``, the
+    model is ``value = a + delta * is_new``. Returns delta, its standard error,
+    the degrees of freedom and the model used. NaN values are left out.
+    """
+    orders, is_new, values = (np.asarray(item, dtype=float) for item in (orders, is_new, values))
+    keep = np.isfinite(values)
+    orders, is_new, values = orders[keep], is_new[keep], values[keep]
+    result = {"delta": math.nan, "se": math.nan, "dof": 0, "model": "none",
+              "n_labview": int(np.sum(is_new == 0)), "n_new": int(np.sum(is_new == 1))}
+    if result["n_labview"] < 1 or result["n_new"] < 1:
+        return result
+    designs = []
+    if drift_model and len(values) >= 4:
+        designs.append(("linear drift", np.column_stack([np.ones_like(values), orders - orders.mean(), is_new])))
+    designs.append(("no drift", np.column_stack([np.ones_like(values), is_new])))
+    for name, design in designs:
+        if np.linalg.matrix_rank(design) < design.shape[1]:
+            continue
+        coefficients, _, _, _ = np.linalg.lstsq(design, values, rcond=None)
+        dof = len(values) - design.shape[1]
+        result.update(delta=float(coefficients[-1]), model=name, dof=int(dof))
+        if dof >= 1:
+            residual = values - design @ coefficients
+            sigma2 = float(residual @ residual) / dof
+            covariance = sigma2 * np.linalg.inv(design.T @ design)
+            result["se"] = float(math.sqrt(max(covariance[-1, -1], 0.0)))
+        return result
+    return result
+
+
+def judge_difference(delta: float, se: float, dof: int, tolerance: float) -> tuple[str, float, float]:
+    """Verdict for a difference: PASS, DIFFERENT or INCONCLUSIVE, plus its 95 % interval.
+
+    PASS: the whole 95 % interval lies inside +-tolerance (equivalence).
+    DIFFERENT: the interval excludes zero and the estimate exceeds the tolerance.
+    INCONCLUSIVE: anything else (too few blocks, or too much scatter to decide).
+    """
+    if not math.isfinite(delta) or dof < 1 or not math.isfinite(se) or not math.isfinite(tolerance):
+        return INCONCLUSIVE, math.nan, math.nan
+    half = t_quantile_975(dof) * se
+    low, high = delta - half, delta + half
+    if -tolerance <= low and high <= tolerance:
+        return PASS, low, high
+    if (low > 0 or high < 0) and abs(delta) > tolerance:
+        return DIFFERENT, low, high
+    return INCONCLUSIVE, low, high
+
+
+def _quiet_nanmean(arrays: list[np.ndarray]) -> np.ndarray:
+    """Element-wise mean ignoring NaN; all-NaN elements stay NaN without a warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmean(np.stack(arrays), axis=0)
+
+
+def _lag1(series: np.ndarray) -> float:
+    series = np.asarray(series, dtype=float)
+    if len(series) < 3 or np.std(series) == 0:
+        return math.nan
+    centred = series - series.mean()
+    return float(np.dot(centred[:-1], centred[1:]) / np.dot(centred, centred))
+
+
+def _pearson(a: np.ndarray, b: np.ndarray) -> float:
+    a, b = np.ravel(a).astype(float), np.ravel(b).astype(float)
+    keep = np.isfinite(a) & np.isfinite(b)
+    a, b = a[keep], b[keep]
+    if len(a) < 3 or np.std(a) == 0 or np.std(b) == 0:
+        return math.nan
+    return float(np.corrcoef(a, b)[0, 1])
+
+
+def align_profiles(reference: np.ndarray, other: np.ndarray, min_overlap: float = 0.5) -> dict[str, Any]:
+    """Find the flip and integer shift that best line ``other`` up with ``reference``.
+
+    ``other`` (reversed if ``flipped``) at index j corresponds to
+    ``reference`` at j + shift. The match is the Pearson correlation over the
+    overlap, which must cover ``min_overlap`` of the shorter profile.
+    ``identity_r`` is the correlation without flip or shift (NaN if lengths differ).
+    """
+    reference = np.asarray(reference, dtype=float)
+    other = np.asarray(other, dtype=float)
+    need = max(3, int(math.ceil(min_overlap * min(len(reference), len(other)))))
+    best = {"flipped": False, "shift": 0, "r": -math.inf}
+    for flipped in (False, True):
+        candidate = other[::-1] if flipped else other
+        for shift in range(-(len(candidate) - 1), len(reference)):
+            start = max(0, shift)
+            stop = min(len(reference), shift + len(candidate))
+            if stop - start < need:
+                continue
+            r = _pearson(reference[start:stop], candidate[start - shift:stop - shift])
+            if math.isfinite(r) and r > best["r"] + 1e-12:
+                best = {"flipped": flipped, "shift": shift, "r": r}
+    identity = _pearson(reference, other) if len(reference) == len(other) else math.nan
+    best["identity_r"] = identity
+    if not math.isfinite(best["r"]):
+        best["r"] = math.nan
+    return best
+
+
+def detect_harmonic_windows(spectrum: np.ndarray, *, min_separation_px: int = 8,
+                            max_harmonics: int = 40, threshold_fraction: float = 0.05) -> list[dict[str, Any]]:
+    """Find harmonic peaks in a mean x spectrum and return ``[x_start, x_stop)`` windows.
+
+    A convenience for a first look: a 5-pixel moving average (on a copy) is
+    searched for local maxima above the baseline by more than 5 robust noise
+    widths and ``threshold_fraction`` of the tallest peak. Windows end at the
+    minimum between neighbouring peaks. For the final verification, use
+    windows reviewed with ``scripts/mark_harmonic_limits.py`` instead.
+    """
+    values = np.asarray(spectrum, dtype=float)
+    width = len(values)
+    if width < 5:
+        return []
+    smooth = np.convolve(values, np.ones(5) / 5.0, mode="same")
+    baseline = float(np.median(smooth))
+    noise = 1.4826 * float(np.median(np.abs(smooth - baseline)))
+    height = float(smooth.max()) - baseline
+    if height <= 0:
+        return []
+    threshold = baseline + max(5.0 * noise, threshold_fraction * height)
+    candidates = [i for i in range(1, width - 1)
+                  if smooth[i] >= smooth[i - 1] and smooth[i] > smooth[i + 1] and smooth[i] > threshold]
+    chosen: list[int] = []
+    for index in sorted(candidates, key=lambda i: smooth[i], reverse=True):
+        if all(abs(index - other) >= min_separation_px for other in chosen):
+            chosen.append(index)
+        if len(chosen) == max_harmonics:
+            break
+    peaks = sorted(chosen)
+    if not peaks:
+        return []
+    bounds = [int(peaks[i] + np.argmin(smooth[peaks[i]:peaks[i + 1] + 1])) for i in range(len(peaks) - 1)]
+    windows = []
+    for number, peak in enumerate(peaks):
+        left = bounds[number - 1] if number > 0 else None
+        right = bounds[number] if number < len(bounds) else None  # the minimum starts the next window
+        if left is None or right is None:
+            level = baseline + 0.05 * (smooth[peak] - baseline)
+            reach = (right - peak) if right is not None else (peak - left if left is not None else 25)
+            reach = max(int(reach), 3)
+            if left is None:
+                left = peak
+                while left > 0 and peak - left < reach and smooth[left - 1] > level:
+                    left -= 1
+            if right is None:
+                right = peak + 1
+                while right < width and right - 1 - peak < reach and smooth[right] > level:
+                    right += 1
+        windows.append({"label": f"P{number + 1:02d}", "x_start": int(left), "x_stop": int(right),
+                        "peak_x": int(peak)})
+    return windows
+
+
+# --------------------------------------------------------------------------
+# Comparison
+# --------------------------------------------------------------------------
+
+def _tolerance_value(options: ParityOptions, key: str, labview_mean: float) -> float:
+    kind, value = options.tolerances[key]
+    if kind == "rel":
+        return abs(value * labview_mean) if math.isfinite(labview_mean) else math.nan
+    return float(value)
+
+
+def _compare_metric(blocks: list[BlockSummary], values: list[float], key: str, label: str,
+                    options: ParityOptions) -> dict[str, Any]:
+    orders = np.array([summary.block.order for summary in blocks], dtype=float)
+    is_new = np.array([summary.block.software == NEW for summary in blocks], dtype=float)
+    array = np.asarray(values, dtype=float)
+    estimate = estimate_difference(orders, is_new, array, options.drift_model)
+    lv_values = array[(is_new == 0) & np.isfinite(array)]
+    new_values = array[(is_new == 1) & np.isfinite(array)]
+    lv_mean = float(lv_values.mean()) if len(lv_values) else math.nan
+    tolerance = _tolerance_value(options, key, lv_mean)
+    verdict, low, high = judge_difference(estimate["delta"], estimate["se"], estimate["dof"], tolerance)
+    return {
+        "metric": key, "label": label, "unit": METRIC_UNITS.get(key, ""),
+        "labview_mean": lv_mean, "new_mean": float(new_values.mean()) if len(new_values) else math.nan,
+        "delta": estimate["delta"], "ci95_low": low, "ci95_high": high, "tolerance": tolerance,
+        "model": estimate["model"], "dof": estimate["dof"], "n_labview": estimate["n_labview"],
+        "n_new": estimate["n_new"], "verdict": verdict,
+        "per_block": {str(summary.block.order): float(value) for summary, value in zip(blocks, array)},
+    }
+
+
+def _pooled_mean_image(summaries: list[BlockSummary]) -> np.ndarray | None:
+    if not summaries:
+        return None
+    if len({summary.image_shape for summary in summaries}) != 1:
+        return None
+    weights = np.array([summary.images for summary in summaries], dtype=float)
+    stack = np.stack([summary.mean_image for summary in summaries])
+    return np.tensordot(weights / weights.sum(), stack, axes=1)
+
+
+def _masked(image: np.ndarray) -> np.ndarray:
+    """Copy with the camera timestamp pixels (row 0, columns 0-13) set to NaN."""
+    copy = np.array(image, dtype=float, copy=True)
+    copy[0, :TIMESTAMP_PIXELS] = np.nan
+    return copy
+
+
+def _rms(image: np.ndarray) -> float:
+    return float(np.sqrt(np.nanmean(np.square(image))))
+
+
+def _pair_ratio(items: list[tuple[str, Any]], distance) -> dict[str, Any]:
+    """Median distance between blocks of different programs over that of the same program."""
+    between, within = [], []
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+            value = distance(items[i][1], items[j][1])
+            if not math.isfinite(value):
+                continue
+            (between if items[i][0] != items[j][0] else within).append(value)
+    result = {"between_median": float(np.median(between)) if between else math.nan,
+              "within_median": float(np.median(within)) if within else math.nan,
+              "between_pairs": len(between), "within_pairs": len(within)}
+    if within and between and result["within_median"] > 0:
+        result["ratio"] = result["between_median"] / result["within_median"]
+    elif within and between and result["between_median"] == 0:
+        result["ratio"] = 1.0
+    else:
+        result["ratio"] = math.nan
+    return result
+
+
+def _limit_verdict(value: float, options: ParityOptions, key: str) -> str:
+    kind, limit = options.tolerances[key]
+    if not math.isfinite(value):
+        return INCONCLUSIVE
+    if kind == "max":
+        return PASS if value <= limit else DIFFERENT
+    return PASS if value >= limit else DIFFERENT
+
+
+def _hot_pixels(image: np.ndarray) -> set[tuple[int, int]]:
+    finite = image[np.isfinite(image)]
+    median = float(np.median(finite))
+    sigma = 1.4826 * float(np.median(np.abs(finite - median)))
+    limit = median + max(10.0 * sigma, 1.0)
+    ys, xs = np.nonzero(np.nan_to_num(image, nan=-math.inf) > limit)
+    return set(zip(ys.tolist(), xs.tolist()))
+
+
+def _histogram_traits(histogram: np.ndarray) -> dict[str, float]:
+    counts = np.asarray(histogram, dtype=float)
+    total = counts.sum()
+    cumulative = np.cumsum(counts) / total
+    low = int(np.searchsorted(cumulative, 0.01))
+    high = int(np.searchsorted(cumulative, 0.99))
+    window = counts[low:high + 1]
+    odd = counts[1::2].sum() / total
+    return {"odd_value_fraction": float(odd), "p1_adu": low, "p99_adu": high,
+            "unused_code_fraction": float(np.mean(window == 0)) if len(window) else math.nan}
+
+
+def _apply_x_alignment(summary: BlockSummary, alignment: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, int]:
+    """LabVIEW spectra and mean image flipped as found; returns (spectra, image, shift)."""
+    spectra, image = summary.spectra.astype(np.float64), summary.mean_image
+    if summary.block.software == LABVIEW and alignment.get("flipped"):
+        spectra, image = spectra[:, ::-1], image[:, ::-1]
+    shift = int(alignment.get("shift", 0)) if summary.block.software == LABVIEW else 0
+    return spectra, image, shift
+
+
+def _harmonic_block_metrics(summary: BlockSummary, windows: list[dict[str, Any]], dark: dict[str, Any],
+                            alignment: dict[str, Any]) -> tuple[dict[tuple[str, str], float], np.ndarray]:
+    spectra, image, shift = _apply_x_alignment(summary, alignment)
+    flipped = summary.block.software == LABVIEW and bool(alignment.get("flipped"))
+    dark_entry = dark.get(summary.block.software)
+    if dark_entry is not None and dark_entry["image"].shape == summary.mean_image.shape:
+        dark_image = dark_entry["image"][:, ::-1] if flipped else dark_entry["image"]
+        dark_spectrum = dark_image[summary.rows[0]:summary.rows[1]].sum(axis=0)
+        spectra = spectra - dark_spectrum
+        image = image - dark_image
+    mean_spectrum = spectra.mean(axis=0)
+    width = spectra.shape[1]
+    metrics: dict[tuple[str, str], float] = {}
+    yields = np.full((len(spectra), len(windows)), np.nan)
+    rows = slice(summary.rows[0], summary.rows[1])
+    for column, window in enumerate(windows):
+        start, stop = window["x_start"] - shift, window["x_stop"] - shift
+        label = window["label"]
+        if start < 0 or stop > width:
+            for key in ("harmonic_yield_adu", "harmonic_centroid_x_px", "harmonic_width_x_px",
+                        "harmonic_centroid_y_px", "harmonic_width_y_px", "harmonic_rel_fluctuation",
+                        "harmonic_lag1_autocorrelation"):
+                metrics[(key, label)] = math.nan
+            continue
+        per_image = spectra[:, start:stop].sum(axis=1)
+        yields[:, column] = per_image
+        mean_yield = float(per_image.mean())
+        x = np.arange(start, stop, dtype=float)
+        weight_x = np.clip(mean_spectrum[start:stop], 0, None)
+        profile_y = np.clip(image[rows, start:stop].sum(axis=1), 0, None)
+        y = np.arange(summary.rows[0], summary.rows[1], dtype=float)
+        for prefix, axis_values, weights, offset in (("x", x, weight_x, shift), ("y", y, profile_y, 0)):
+            total = weights.sum()
+            if total > 0:
+                centre = float((axis_values * weights).sum() / total)
+                spread = float(math.sqrt(max((np.square(axis_values - centre) * weights).sum() / total, 0.0)))
+                metrics[(f"harmonic_centroid_{prefix}_px", label)] = centre + offset
+                metrics[(f"harmonic_width_{prefix}_px", label)] = spread
+            else:
+                metrics[(f"harmonic_centroid_{prefix}_px", label)] = math.nan
+                metrics[(f"harmonic_width_{prefix}_px", label)] = math.nan
+        metrics[("harmonic_yield_adu", label)] = mean_yield
+        std = float(per_image.std(ddof=1)) if len(per_image) > 1 else math.nan
+        metrics[("harmonic_rel_fluctuation", label)] = std / mean_yield if mean_yield > 0 else math.nan
+        metrics[("harmonic_lag1_autocorrelation", label)] = _lag1(per_image)
+    usable = np.all(np.isfinite(yields), axis=0)
+    total_series = yields[:, usable].sum(axis=1) if usable.any() else np.full(len(spectra), np.nan)
+    total_mean = float(np.mean(total_series))
+    metrics[("total_yield_adu", "all windows")] = total_mean
+    total_std = float(np.std(total_series, ddof=1)) if len(total_series) > 1 else math.nan
+    metrics[("total_rel_fluctuation", "all windows")] = total_std / total_mean if total_mean > 0 else math.nan
+    metrics[("total_lag1_autocorrelation", "all windows")] = _lag1(total_series)
+    noise = dark_entry["window_noise"] if dark_entry is not None else None
+    if noise is not None:
+        count = 0
+        for column, window in enumerate(windows):
+            value = metrics.get(("harmonic_yield_adu", window["label"]), math.nan)
+            sigma = noise.get(window["label"], math.nan)
+            if math.isfinite(value) and math.isfinite(sigma) and value > 5 * max(sigma, 1e-12):
+                count += 1
+        metrics[("harmonics_above_noise", "count")] = float(count)
+    metrics[("saturated_pixel_fraction", "all pixels")] = (
+        summary.saturated_fraction if summary.saturated_fraction is not None else math.nan)
+    return metrics, yields
+
+
+def _psd(series: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Averaged periodogram of a per-image series, frequency in cycles per image."""
+    values = np.asarray(series, dtype=float)
+    values = values[np.isfinite(values)]
+    if len(values) < 16:
+        return None
+    length = min(256, (len(values) // 2) // 2 * 2)
+    if length < 8:
+        return None
+    window = np.hanning(length)
+    powers = []
+    for start in range(0, len(values) - length + 1, length // 2):
+        segment = values[start:start + length]
+        segment = (segment - segment.mean()) * window
+        powers.append(np.abs(np.fft.rfft(segment)) ** 2)
+    power = np.mean(powers, axis=0)
+    total = power[1:].sum()
+    if total > 0:
+        power = power / total
+    return np.fft.rfftfreq(length), power
+
+
+def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dict[str, Any]:
+    """Run every comparison on summarized blocks; return a JSON-friendly result."""
+    checks: list[dict[str, Any]] = []
+    results: dict[str, Any] = {"checks": checks}
+    by_kind = {kind: [s for s in summaries if s.block.kind == kind] for kind in (DARK, HHG)}
+
+    def add_check(name: str, verdict: str, detail: str) -> None:
+        checks.append({"check": name, "verdict": verdict, "detail": detail})
+
+    # 1. Geometry --------------------------------------------------------
+    shapes = {software: sorted({s.image_shape for s in summaries if s.block.software == software})
+              for software in (LABVIEW, NEW)}
+    geometry: dict[str, Any] = {"shapes_yx": {k: [list(v) for v in vals] for k, vals in shapes.items()}}
+    same_shape = len(shapes[LABVIEW]) == 1 and shapes[LABVIEW] == shapes[NEW]
+    if same_shape:
+        add_check("Image size", PASS, f"both programs saved {shapes[NEW][0][0]} x {shapes[NEW][0][1]} (rows x columns)")
+    else:
+        add_check("Image size", FAIL, f"LabVIEW {shapes[LABVIEW]} vs new {shapes[NEW]} (rows x columns); "
+                                      "set the same ROI in both programs")
+    alignment = {"flipped": False, "shift": 0}
+    hhg_new = [s for s in by_kind[HHG] if s.block.software == NEW]
+    hhg_lv = [s for s in by_kind[HHG] if s.block.software == LABVIEW]
+    if hhg_new and hhg_lv:
+        profile = {}
+        for software, group in ((NEW, hhg_new), (LABVIEW, hhg_lv)):
+            stacks = [s.spectra.mean(axis=0) for s in group]
+            profile[software] = np.mean(stacks, axis=0) if len({len(p) for p in stacks}) == 1 else stacks[0]
+        found_x = align_profiles(profile[NEW], profile[LABVIEW])
+        y_profiles = {}
+        for software, group in ((NEW, hhg_new), (LABVIEW, hhg_lv)):
+            y_profiles[software] = group[0].mean_image.sum(axis=1)
+        found_y = align_profiles(y_profiles[NEW], y_profiles[LABVIEW])
+        geometry["x_alignment"] = found_x
+        geometry["y_alignment"] = found_y
+        identity_x = (not found_x["flipped"] and found_x["shift"] == 0) or (
+            math.isfinite(found_x["identity_r"]) and found_x["identity_r"] >= found_x["r"] - 0.01)
+        identity_y = (not found_y["flipped"] and found_y["shift"] == 0) or (
+            math.isfinite(found_y["identity_r"]) and found_y["identity_r"] >= found_y["r"] - 0.01)
+        if identity_x:
+            alignment = {"flipped": False, "shift": 0}
+        else:
+            alignment = {"flipped": bool(found_x["flipped"]), "shift": int(found_x["shift"])}
+        if identity_x and identity_y and same_shape:
+            add_check("Orientation and position (HHG spectra)", PASS,
+                      f"spectra line up without flip or shift (x r = {found_x['identity_r']:.4f})")
+        else:
+            add_check("Orientation and position (HHG spectra)", FAIL,
+                      f"best x match: flipped={found_x['flipped']}, shift={found_x['shift']} px "
+                      f"(r = {found_x['r']:.4f}); best y match: flipped={found_y['flipped']}, "
+                      f"shift={found_y['shift']} px. The harmonic comparisons below use the x match.")
+    else:
+        add_check("Orientation and position (HHG spectra)", NOT_CHECKED, "needs HHG blocks from both programs")
+    geometry["applied_x_alignment"] = alignment
+    results["geometry"] = geometry
+
+    # 2. Frame counts and integrity ----------------------------------------
+    integrity_rows = []
+    for software in (LABVIEW, NEW):
+        group = [s for s in summaries if s.block.software == software]
+        problems = []
+        checked = 0
+        for s in group:
+            info = s.integrity
+            integrity_rows.append({"block": s.block.name, **{k: v for k, v in info.items() if k != "intervals_us"}})
+            if info.get("count_matches_expected") is False:
+                counted = s.native_frames if s.native_frames is not None else s.images
+                problems.append(f"{s.block.name}: {counted} images saved, {info['expected_frames']} expected")
+            problems.extend(f"{s.block.name}: {p}" for p in s.problems)
+            if info.get("timestamps_available"):
+                checked += 1
+                bad = info.get("missing_frames", 0) + info.get("duplicated_frames", 0) + info.get("backward_steps", 0)
+                if bad:
+                    problems.append(f"{s.block.name}: {info.get('missing_frames', 0)} missing, "
+                                    f"{info.get('duplicated_frames', 0)} duplicated, "
+                                    f"{info.get('backward_steps', 0)} out-of-order frame(s) by camera counter")
+            elif info.get("metadata_frame_id_irregular_steps") is not None:
+                checked += 1  # timestamp off: the saved frame_id sequence is still checked
+            if info.get("metadata_frame_id_irregular_steps"):
+                problems.append(f"{s.block.name}: {info['metadata_frame_id_irregular_steps']} irregular "
+                                "frame_id step(s) in the frame metadata")
+            if info.get("metadata_matches_image_counter") is False:
+                problems.append(f"{s.block.name}: frame metadata ids disagree with the in-image counter")
+        name = f"Frame count and order ({SOFTWARE_NAMES[software]})"
+        if problems:
+            add_check(name, FAIL, "; ".join(problems))
+        elif checked == len(group):
+            add_check(name, PASS, f"all {len(group)} block(s): counts as expected, frame counter steps by 1")
+        else:
+            add_check(name, NOT_CHECKED if checked == 0 else PASS,
+                      f"frame counter (camera timestamp or frame_id) available in {checked} of {len(group)} block(s); "
+                      "without them missing or repeated frames cannot be seen"
+                      + ("" if checked == 0 else "; no problem in the decoded ones"))
+    results["integrity"] = integrity_rows
+
+    # 3. Settings of the new software --------------------------------------
+    new_settings = [s.settings for s in summaries if s.block.software == NEW]
+    differing = sorted({key for settings in new_settings for key in settings
+                        if any(other.get(key) != settings.get(key) for other in new_settings)})
+    results["settings"] = {
+        "new": {s.block.name: s.settings for s in summaries if s.block.software == NEW},
+        "labview": {s.block.name: {**s.settings, "header_text": s.header_text}
+                    for s in summaries if s.block.software == LABVIEW},
+    }
+    if differing:
+        add_check("New-software settings constant", FAIL, "differ between blocks: " + ", ".join(differing))
+    else:
+        add_check("New-software settings constant", PASS, "exposure, ROI, readout and timestamp mode identical in every block")
+    above = sum(s.values_above_uint16 for s in summaries if s.block.software == LABVIEW)
+    if above:
+        add_check("LabVIEW values fit 16 bits", INFO, f"{above} value(s) above 65535 (sums?); "
+                  "ShowScanGUI's reader saturates them, this tool keeps them")
+
+    # 4. Dark frames --------------------------------------------------------
+    metric_rows: list[dict[str, Any]] = []
+    dark_info: dict[str, Any] = {}
+    darks = by_kind[DARK]
+    dark_entries: dict[str, Any] = {}
+    for software in (LABVIEW, NEW):
+        group = [s for s in darks if s.block.software == software]
+        pooled = _pooled_mean_image(group)
+        if pooled is None:
+            continue
+        noise_by_label: dict[str, float] = {}
+        dark_entries[software] = {"image": pooled, "blocks": group, "window_noise": noise_by_label}
+    if {s.block.software for s in darks} == {LABVIEW, NEW}:
+        dark_values = {"dark_mean_adu": [], "dark_noise_adu": []}
+        for s in darks:
+            masked = _masked(s.mean_image)
+            dark_values["dark_mean_adu"].append(float(np.nanmean(masked)))
+            noise = _masked(np.sqrt(s.variance_image)) if s.variance_image is not None else None
+            dark_values["dark_noise_adu"].append(float(np.nanmedian(noise)) if noise is not None else math.nan)
+        for key, values in dark_values.items():
+            metric_rows.append(_compare_metric(darks, values, key, "whole image", options))
+        if LABVIEW in dark_entries and NEW in dark_entries:
+            lv_map, new_map = _masked(dark_entries[LABVIEW]["image"]), _masked(dark_entries[NEW]["image"])
+            if lv_map.shape == new_map.shape:
+                orientations = {"as saved": lv_map, "flip x": lv_map[:, ::-1], "flip y": lv_map[::-1, :],
+                                "rotate 180": lv_map[::-1, ::-1]}
+                correlations = {name: _pearson(new_map, image) for name, image in orientations.items()}
+                dark_info["fixed_pattern_r"] = correlations
+                identity = correlations["as saved"]
+                others = [v for k, v in correlations.items() if k != "as saved" and math.isfinite(v)]
+                best_other = max(others) if others else math.nan
+                if math.isfinite(identity) and (not others or identity >= best_other + 0.05):
+                    add_check("Orientation (dark fixed pattern)", PASS,
+                              f"pixel pattern matches as saved (r = {identity:.3f}; best other {best_other:.3f})")
+                elif math.isfinite(identity) and others and best_other >= identity + 0.05:
+                    winner = max((k for k in correlations if k != "as saved"), key=lambda k: correlations[k])
+                    add_check("Orientation (dark fixed pattern)", FAIL,
+                              f"the LabVIEW pattern matches best after '{winner}' (r = {best_other:.3f} vs {identity:.3f})")
+                else:
+                    add_check("Orientation (dark fixed pattern)", INCONCLUSIVE,
+                              "the dark pixel pattern is too weak to tell orientations apart")
+                hot = {software: _hot_pixels(_masked(dark_entries[software]["image"])) for software in (LABVIEW, NEW)}
+                union = hot[LABVIEW] | hot[NEW]
+                jaccard = len(hot[LABVIEW] & hot[NEW]) / len(union) if union else math.nan
+                dark_info["hot_pixels"] = {"labview": len(hot[LABVIEW]), "new": len(hot[NEW]), "jaccard": jaccard}
+                if union:
+                    add_check("Hot pixels at the same places", _limit_verdict(jaccard, options, "hot_pixel_jaccard"),
+                              f"LabVIEW {len(hot[LABVIEW])}, new {len(hot[NEW])}, overlap (Jaccard) {jaccard:.2f}")
+                else:
+                    add_check("Hot pixels at the same places", INFO, "no hot pixels found in either program")
+                same = [(s.block.software, _masked(s.mean_image)) for s in darks if s.image_shape == lv_map.shape]
+                ratio = _pair_ratio(same, lambda a, b: _rms(a - b))
+                dark_info["map_rms"] = ratio
+                add_check("Dark map, pixel by pixel", _limit_verdict(ratio["ratio"], options, "dark_map_rms_ratio"),
+                          f"RMS difference between programs {ratio['between_median']:.3f} ADU vs within one "
+                          f"program {ratio['within_median']:.3f} ADU (ratio {ratio['ratio']:.2f})")
+            histograms = {}
+            for software in (LABVIEW, NEW):
+                group = [s.histogram for s in darks if s.block.software == software]
+                if group and all(h is not None for h in group):
+                    size = max(len(h) for h in group)
+                    total = np.zeros(size, dtype=np.int64)
+                    for h in group:
+                        total[:len(h)] += h
+                    histograms[software] = total
+            if len(histograms) == 2:
+                traits = {software: _histogram_traits(h) for software, h in histograms.items()}
+                dark_info["histogram_traits"] = traits
+                difference = max(abs(traits[LABVIEW]["odd_value_fraction"] - traits[NEW]["odd_value_fraction"]),
+                                 abs(traits[LABVIEW]["unused_code_fraction"] - traits[NEW]["unused_code_fraction"]))
+                add_check("Bit depth (dark value histogram)", _limit_verdict(difference, options, "lsb_fraction_difference"),
+                          f"odd values {traits[LABVIEW]['odd_value_fraction']:.3f} vs {traits[NEW]['odd_value_fraction']:.3f}, "
+                          f"unused codes {traits[LABVIEW]['unused_code_fraction']:.3f} vs "
+                          f"{traits[NEW]['unused_code_fraction']:.3f} (LabVIEW vs new)")
+            else:
+                add_check("Bit depth (dark value histogram)", NOT_CHECKED, "needs single-frame dark blocks from both programs")
+            results["dark_histograms"] = {k: v for k, v in histograms.items()}
+    else:
+        add_check("Dark frames", NOT_CHECKED, "needs dark blocks from both programs")
+    results["dark"] = dark_info
+
+    # 5. HHG ----------------------------------------------------------------
+    hhg = by_kind[HHG]
+    windows: list[dict[str, Any]] = []
+    hhg_info: dict[str, Any] = {}
+    if hhg_new and hhg_lv:
+        reference_shape = hhg_new[0].image_shape
+        reference = np.mean([s.spectra.mean(axis=0) for s in hhg_new if s.image_shape == reference_shape], axis=0)
+        if NEW in dark_entries and dark_entries[NEW]["image"].shape == reference_shape:
+            rows = hhg_new[0].rows
+            reference = reference - dark_entries[NEW]["image"][rows[0]:rows[1]].sum(axis=0)
+        if options.harmonics_path is not None:
+            payload = load_harmonic_regions(options.harmonics_path, image_shape_yx=reference_shape)
+            windows = [{"label": w["label"], "x_start": w["x_start"], "x_stop": w["x_stop"]}
+                       for w in payload["harmonics"]]
+            hhg_info["windows_source"] = str(options.harmonics_path)
+        else:
+            windows = detect_harmonic_windows(reference)
+            hhg_info["windows_source"] = "detected automatically on the new-software mean spectrum"
+        hhg_info["windows"] = windows
+        hhg_info["reference_spectrum"] = reference
+        # Subtract darks from both programs or from neither, so yields compare like with like.
+        hhg_darks = dark_entries if set(dark_entries) == {LABVIEW, NEW} else {}
+        hhg_info["dark_subtracted"] = bool(hhg_darks)
+        if not hhg_darks:
+            add_check("Dark subtraction of HHG data", INFO,
+                      "not applied: dark blocks are missing for one or both programs, so yields include the dark level")
+        for software, entry in hhg_darks.items():
+            # Noise of each window sum in single dark images, for "above noise".
+            spectra = []
+            for s in entry["blocks"]:
+                aligned, _, shift = _apply_x_alignment(s, alignment)
+                spectra.append((aligned, shift))
+            for window in windows:
+                sums = []
+                for aligned, shift in spectra:
+                    start, stop = window["x_start"] - shift, window["x_stop"] - shift
+                    if 0 <= start and stop <= aligned.shape[1]:
+                        sums.append(aligned[:, start:stop].sum(axis=1) - aligned[:, start:stop].sum(axis=1).mean())
+                values = np.concatenate(sums) if sums else np.array([])
+                entry["window_noise"][window["label"]] = float(np.std(values, ddof=1)) if len(values) > 1 else math.nan
+        if windows:
+            per_block: list[dict[tuple[str, str], float]] = []
+            yields_by_block: list[np.ndarray] = []
+            for s in hhg:
+                metrics, yields = _harmonic_block_metrics(s, windows, hhg_darks, alignment)
+                per_block.append(metrics)
+                yields_by_block.append(yields)
+            keys = sorted({key for metrics in per_block for key in metrics},
+                          key=lambda item: (item[0], [w["label"] for w in windows].index(item[1])
+                                            if item[1] in [w["label"] for w in windows] else -1))
+            for key, label in keys:
+                values = [metrics.get((key, label), math.nan) for metrics in per_block]
+                measured = {s.block.software for s, v in zip(hhg, values) if math.isfinite(v)}
+                if measured != {LABVIEW, NEW}:
+                    continue  # e.g. saturation, unknown for LabVIEW sums
+                metric_rows.append(_compare_metric(hhg, values, key, label, options))
+            matrices = []
+            for s, yields in zip(hhg, yields_by_block):
+                usable = np.all(np.isfinite(yields), axis=0)
+                if usable.sum() >= 2 and len(yields) >= 3:
+                    with np.errstate(invalid="ignore", divide="ignore"):
+                        matrix = np.full((len(windows), len(windows)), np.nan)
+                        sub = np.corrcoef(yields[:, usable].T)
+                        index = np.flatnonzero(usable)
+                        matrix[np.ix_(index, index)] = sub
+                    matrices.append((s.block.software, matrix))
+            if matrices:
+                def matrix_distance(a, b):
+                    off = ~np.eye(a.shape[0], dtype=bool)
+                    return float(np.nanmean(np.abs(a[off] - b[off])))
+                ratio = _pair_ratio(matrices, matrix_distance)
+                hhg_info["pearson_matrix"] = ratio
+                hhg_info["pearson_mean"] = {
+                    software: _quiet_nanmean([m for sw, m in matrices if sw == software])
+                    for software in (LABVIEW, NEW) if any(sw == software for sw, _ in matrices)}
+                add_check("Harmonic-harmonic correlations", _limit_verdict(ratio["ratio"], options, "pearson_matrix_ratio"),
+                          f"mean |r difference| between programs {ratio['between_median']:.4f} vs within one "
+                          f"program {ratio['within_median']:.4f} (ratio {ratio['ratio']:.2f})")
+            psd = {}
+            for software in (LABVIEW, NEW):
+                curves = []
+                for s, yields in zip(hhg, yields_by_block):
+                    if s.block.software != software:
+                        continue
+                    usable = np.all(np.isfinite(yields), axis=0)
+                    if usable.any():
+                        found = _psd(yields[:, usable].sum(axis=1))
+                        if found is not None:
+                            curves.append(found)
+                lengths = {len(f) for f, _ in curves}
+                if curves and len(lengths) == 1:
+                    frequency = curves[0][0]
+                    power = np.mean([p for _, p in curves], axis=0)
+                    peak = int(np.argmax(power[1:]) + 1) if len(power) > 1 else 0
+                    psd[software] = {"frequency_cycles_per_image": frequency, "power": power,
+                                     "peak_frequency": float(frequency[peak])}
+            hhg_info["psd"] = psd
+            if len(psd) == 2:
+                add_check("Fluctuation spectrum (total yield)", INFO,
+                          f"strongest component at {psd[LABVIEW]['peak_frequency']:.4f} (LabVIEW) and "
+                          f"{psd[NEW]['peak_frequency']:.4f} (new) cycles per image. Compare the curves in psd.png: "
+                          "a sharp line in only one program points to a timing or frame-order problem")
+            hhg_info["block_metrics"] = [
+                {"block": s.block.name, **{f"{k}|{label}": v for (k, label), v in metrics.items()}}
+                for s, metrics in zip(hhg, per_block)]
+        else:
+            add_check("Harmonic windows", FAIL, "no harmonics found; pass reviewed windows with --harmonics")
+    else:
+        add_check("HHG comparison", NOT_CHECKED, "needs HHG blocks from both programs")
+    results["hhg"] = hhg_info
+
+    # Metric verdicts -------------------------------------------------------
+    results["metrics"] = metric_rows
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in metric_rows:
+        groups.setdefault(row["metric"], []).append(row)
+    for metric, rows in groups.items():
+        verdicts = [row["verdict"] for row in rows]
+        if DIFFERENT in verdicts:
+            verdict = DIFFERENT
+        elif all(v == PASS for v in verdicts):
+            verdict = PASS
+        else:
+            verdict = INCONCLUSIVE
+        labels = [f"{row['label']} ({row['verdict']})" for row in rows if row["verdict"] != PASS]
+        detail = f"{len(rows)} value(s); " + ("all within tolerance" if verdict == PASS else "not passing: " + ", ".join(labels[:8]))
+        add_check(f"Metric {metric}", verdict, detail)
+
+    verdicts = [check["verdict"] for check in checks]
+    if FAIL in verdicts or DIFFERENT in verdicts:
+        overall = DIFFERENT
+    elif INCONCLUSIVE in verdicts:
+        overall = INCONCLUSIVE
+    else:
+        overall = PASS
+    results["overall"] = overall
+    return results
+
+
+# --------------------------------------------------------------------------
+# Report
+# --------------------------------------------------------------------------
+
+def _json_ready(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _json_ready(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_ready(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return _json_ready(value.tolist())
+    if isinstance(value, np.generic):
+        return _json_ready(value.item())
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def _fmt(value: Any, digits: int = 4) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return "-"
+        return f"{value:.{digits}g}"
+    return str(value)
+
+
+def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folder: Path) -> list[str]:
+    from matplotlib.figure import Figure  # no pyplot: works without a display
+
+    folder.mkdir(parents=True, exist_ok=True)
+    colors = {LABVIEW: "tab:orange", NEW: "tab:blue"}
+    written: list[str] = []
+
+    def save(figure, name):
+        path = folder / name
+        figure.savefig(filesystem_path(path), dpi=120)
+        written.append(name)
+
+    darks = [s for s in summaries if s.block.kind == DARK]
+    maps = {software: _pooled_mean_image([s for s in darks if s.block.software == software]) for software in (LABVIEW, NEW)}
+    if maps[LABVIEW] is not None and maps[NEW] is not None and maps[LABVIEW].shape == maps[NEW].shape:
+        figure = Figure(figsize=(14, 4), constrained_layout=True)
+        axes = figure.subplots(1, 3)
+        lv, new = _masked(maps[LABVIEW]), _masked(maps[NEW])
+        low, high = np.nanpercentile(np.concatenate([lv.ravel(), new.ravel()]), [1, 99])
+        for axis, image, title in ((axes[0], lv, "LabVIEW dark mean"), (axes[1], new, "New dark mean")):
+            shown = axis.imshow(image, origin="upper", aspect="auto", vmin=low, vmax=high, interpolation="nearest")
+            axis.set_title(title)
+            figure.colorbar(shown, ax=axis, label="ADU")
+        difference = new - lv
+        limit = float(np.nanpercentile(np.abs(difference), 99)) or 1.0
+        shown = axes[2].imshow(difference, origin="upper", aspect="auto", cmap="coolwarm", vmin=-limit, vmax=limit,
+                               interpolation="nearest")
+        axes[2].set_title("New - LabVIEW")
+        figure.colorbar(shown, ax=axes[2], label="ADU")
+        for axis in axes:
+            axis.set_xlabel("x (px)")
+            axis.set_ylabel("y (px)")
+        save(figure, "dark_maps.png")
+    histograms = results.get("dark_histograms", {})
+    if histograms:
+        figure = Figure(figsize=(8, 4), constrained_layout=True)
+        axis = figure.subplots()
+        for software, histogram in histograms.items():
+            counts = np.asarray(histogram, dtype=float)
+            traits = _histogram_traits(counts)
+            low, high = max(0, traits["p1_adu"] - 10), traits["p99_adu"] + 10
+            axis.step(np.arange(low, min(high, len(counts))), counts[low:min(high, len(counts))] / counts.sum(),
+                      where="mid", color=colors[software], label=SOFTWARE_NAMES[software])
+        axis.set_xlabel("pixel value (ADU)")
+        axis.set_ylabel("fraction of pixels")
+        axis.set_title("Dark value histogram")
+        axis.legend()
+        save(figure, "dark_histograms.png")
+    hhg = results.get("hhg", {})
+    windows = hhg.get("windows", [])
+    hhg_blocks = [s for s in summaries if s.block.kind == HHG]
+    alignment = results.get("geometry", {}).get("applied_x_alignment", {})
+    if hhg_blocks:
+        figure = Figure(figsize=(11, 4.5), constrained_layout=True)
+        axis = figure.subplots()
+        for s in hhg_blocks:
+            spectra, _, shift = _apply_x_alignment(s, alignment)
+            mean = spectra.mean(axis=0)
+            dark_map = maps.get(s.block.software)
+            if dark_map is not None and dark_map.shape == s.mean_image.shape:
+                if s.block.software == LABVIEW and alignment.get("flipped"):
+                    dark_map = dark_map[:, ::-1]
+                mean = mean - dark_map[s.rows[0]:s.rows[1]].sum(axis=0)
+            scale = np.abs(mean).sum() or 1.0
+            axis.plot(np.arange(len(mean)) + shift, mean / scale, color=colors[s.block.software], lw=0.8, alpha=0.7)
+        for number, window in enumerate(windows):
+            axis.axvspan(window["x_start"] - 0.5, window["x_stop"] - 0.5, color="0.85" if number % 2 else "0.93",
+                         zorder=0)
+            axis.text((window["x_start"] + window["x_stop"] - 1) / 2, 1.0, window["label"], fontsize=7,
+                      ha="center", va="bottom", transform=axis.get_xaxis_transform())
+        axis.plot([], [], color=colors[LABVIEW], label="LabVIEW blocks")
+        axis.plot([], [], color=colors[NEW], label="New-software blocks")
+        axis.set_xlabel("x (px, new-software coordinates)")
+        axis.set_ylabel("mean spectrum - dark, / its sum")
+        axis.set_title("Mean x spectra per block (shaded: harmonic windows)", pad=14)
+        axis.legend()
+        save(figure, "hhg_mean_spectra.png")
+    rows = [row for row in results.get("metrics", []) if row["metric"] == "harmonic_yield_adu"]
+    if rows:
+        strongest = sorted(rows, key=lambda row: -(row["labview_mean"] if math.isfinite(row["labview_mean"]) else 0))[:6]
+        figure = Figure(figsize=(11, 4.5), constrained_layout=True)
+        axis = figure.subplots()
+        order_to_software = {str(s.block.order): s.block.software for s in summaries}
+        for number, row in enumerate(strongest):
+            orders = sorted(row["per_block"], key=int)
+            values = np.array([row["per_block"][o] for o in orders], dtype=float)
+            reference = np.nanmean(values) or 1.0
+            axis.plot([int(o) for o in orders], values / reference, color="0.6", lw=0.8)
+            for o, v in zip(orders, values):
+                axis.plot(int(o), v / reference, "o", color=colors[order_to_software[o]], ms=5)
+            axis.annotate(row["label"], (int(orders[-1]), values[-1] / reference), fontsize=8)
+        axis.plot([], [], "o", color=colors[LABVIEW], label="LabVIEW")
+        axis.plot([], [], "o", color=colors[NEW], label="New software")
+        axis.set_xlabel("block order (recording sequence)")
+        axis.set_ylabel("yield / its session mean")
+        axis.set_title("Harmonic yield per block: drift and program differences")
+        axis.legend()
+        save(figure, "harmonic_yields_vs_order.png")
+    metric_names = ["harmonic_centroid_x_px", "harmonic_yield_adu", "harmonic_rel_fluctuation", "harmonic_width_y_px"]
+    present = [name for name in metric_names if any(row["metric"] == name for row in results.get("metrics", []))]
+    if present:
+        figure = Figure(figsize=(12, 3 * len(present)), constrained_layout=True)
+        axes = np.atleast_1d(figure.subplots(len(present), 1))
+        for axis, name in zip(axes, present):
+            rows = [row for row in results["metrics"] if row["metric"] == name]
+            x = np.arange(len(rows))
+            delta = np.array([row["delta"] for row in rows], dtype=float)
+            low = np.array([row["ci95_low"] for row in rows], dtype=float)
+            high = np.array([row["ci95_high"] for row in rows], dtype=float)
+            tolerance = np.array([row["tolerance"] for row in rows], dtype=float)
+            if name == "harmonic_yield_adu":
+                base = np.array([abs(row["labview_mean"]) or 1.0 for row in rows], dtype=float)
+                delta, low, high, tolerance = delta / base, low / base, high / base, tolerance / base
+                axis.set_ylabel("(new - LabVIEW) / LabVIEW")
+            else:
+                axis.set_ylabel(f"new - LabVIEW ({METRIC_UNITS.get(name, '')})")
+            axis.errorbar(x, delta, yerr=[np.nan_to_num(delta - low), np.nan_to_num(high - delta)], fmt="o", capsize=3)
+            axis.fill_between(x, -tolerance, tolerance, color="tab:green", alpha=0.15, step="mid", label="tolerance")
+            axis.axhline(0, color="0.5", lw=0.8)
+            axis.set_xticks(x)
+            axis.set_xticklabels([row["label"] for row in rows], rotation=90, fontsize=7)
+            axis.set_title(f"{name}: difference with 95 % interval")
+        save(figure, "harmonic_differences.png")
+    means = hhg.get("pearson_mean", {})
+    if len(means) == 2:
+        figure = Figure(figsize=(14, 4.5), constrained_layout=True)
+        axes = figure.subplots(1, 3)
+        for axis, (title, matrix, cmap, limits) in zip(axes, (
+                ("LabVIEW", means[LABVIEW], "coolwarm", (-1, 1)), ("New software", means[NEW], "coolwarm", (-1, 1)),
+                ("New - LabVIEW", means[NEW] - means[LABVIEW], "coolwarm", (-0.2, 0.2)))):
+            shown = axis.imshow(matrix, cmap=cmap, vmin=limits[0], vmax=limits[1], interpolation="nearest")
+            axis.set_title(f"{title}: harmonic Pearson r")
+            labels = [w["label"] for w in windows]
+            axis.set_xticks(range(len(labels)))
+            axis.set_xticklabels(labels, rotation=90, fontsize=6)
+            axis.set_yticks(range(len(labels)))
+            axis.set_yticklabels(labels, fontsize=6)
+            figure.colorbar(shown, ax=axis)
+        save(figure, "harmonic_correlations.png")
+    psd = hhg.get("psd", {})
+    if psd:
+        figure = Figure(figsize=(9, 4), constrained_layout=True)
+        axis = figure.subplots()
+        for software, entry in psd.items():
+            axis.semilogy(entry["frequency_cycles_per_image"][1:], entry["power"][1:], color=colors[software],
+                          label=SOFTWARE_NAMES[software])
+        axis.set_xlabel("frequency (cycles per image)")
+        axis.set_ylabel("normalized power")
+        axis.set_title("Fluctuation spectrum of the total harmonic yield")
+        axis.legend()
+        save(figure, "psd.png")
+    intervals = {software: np.concatenate([s.integrity["intervals_us"] for s in summaries
+                                           if s.block.software == software and "intervals_us" in s.integrity])
+                 for software in (LABVIEW, NEW)
+                 if any(s.block.software == software and "intervals_us" in s.integrity for s in summaries)}
+    if intervals:
+        figure = Figure(figsize=(9, 4), constrained_layout=True)
+        axis = figure.subplots()
+        for software, values in intervals.items():
+            axis.hist(values, bins=100, histtype="step", color=colors[software], label=SOFTWARE_NAMES[software])
+        axis.set_yscale("log")
+        axis.set_xlabel("interval between frames (µs, camera clock)")
+        axis.set_ylabel("count")
+        axis.set_title("Frame intervals from the in-image camera timestamp")
+        axis.legend()
+        save(figure, "frame_intervals.png")
+    return written
+
+
+def _markdown(summaries: list[BlockSummary], results: dict[str, Any], options: ParityOptions,
+              manifest: Path, figures: list[str]) -> str:
+    lines = [
+        "# LabVIEW vs new software: plain-HHG parity report", "",
+        f"- Created: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+        f"- Manifest: `{manifest}`",
+        f"- LabVIEW images: {options.labview_image.describe()}",
+        f"- Spectra sum rows: {'1 to the last row (row 0 holds the camera timestamp)' if options.rows is None else f'[{options.rows[0]}, {options.rows[1]})'}",
+        f"- Drift model: {'linear drift over the session removed' if options.drift_model else 'off'}",
+        f"- Saturation level: {options.saturation_adu:g} ADU", "",
+        f"## Overall verdict: **{results['overall']}**", "",
+        "PASS: every check passed. DIFFERENT: at least one check found a real difference, or failed outright. "
+        "INCONCLUSIVE: nothing failed, but some differences could not be pinned down well enough "
+        "(take more blocks, or check the tolerances).", "",
+        "| Check | Verdict | Detail |", "| --- | --- | --- |",
+    ]
+    for check in results["checks"]:
+        lines.append(f"| {check['check']} | **{check['verdict']}** | {check['detail'].replace('|', '/')} |")
+    lines += ["", "## Blocks", "",
+              "| Order | Program | Kind | Frames | Images compared | Size (rows x cols) | Max value | Path |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for s in summaries:
+        lines.append(f"| {s.block.order} | {SOFTWARE_NAMES[s.block.software]} | {s.block.kind} | "
+                     f"{_fmt(s.native_frames)} | {s.images} | {s.image_shape[0]} x {s.image_shape[1]} | "
+                     f"{_fmt(s.max_value, 6)} | `{s.block.path}` |")
+    block_warnings = [f"{s.block.name}: {w}" for s in summaries for w in s.warnings]
+    if block_warnings:
+        lines += ["", "Warnings:", ""] + [f"- {w}" for w in block_warnings]
+    lines += ["", "## Frame integrity", "",
+              "| Block | Frames | Expected | Timestamps decoded | Missing | Duplicated | Out of order | Median interval (µs) | Max interval (µs) |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for row in results["integrity"]:
+        lines.append(f"| {row['block']} | {_fmt(row.get('frames'))} | {_fmt(row.get('expected_frames'))} | "
+                     f"{_fmt(row.get('timestamps_decoded'))} | {_fmt(row.get('missing_frames'))} | "
+                     f"{_fmt(row.get('duplicated_frames'))} | {_fmt(row.get('backward_steps'))} | "
+                     f"{_fmt(row.get('interval_median_us'), 6)} | {_fmt(row.get('interval_max_us'), 6)} |")
+    lines += ["", "## Camera settings", "", "New software (read back from the camera, per block):", ""]
+    for name, settings in results["settings"]["new"].items():
+        lines.append(f"- {name}: " + ", ".join(f"{k} = {v}" for k, v in settings.items()))
+    lines += ["", "LabVIEW (from the .txt header; compare by eye with the values above):", ""]
+    for name, settings in results["settings"]["labview"].items():
+        lines.append(f"- {name}: {settings['image_width_px']} x {settings['image_height_px']} px, "
+                     f"{settings['image_files']} file(s), header `{settings['header_file']}`")
+    first_header = next((s.header_text for s in summaries if s.block.software == LABVIEW and s.header_text), "")
+    if first_header:
+        lines += ["", "First LabVIEW header (up to 40 lines):", "", "```text", first_header, "```"]
+    hhg = results.get("hhg", {})
+    if hhg.get("windows"):
+        lines += ["", "## Harmonic windows", "", f"Source: {hhg['windows_source']}. Zero-based, half-open, "
+                  "new-software x pixels.", "", "| Label | x_start | x_stop |", "| --- | --- | --- |"]
+        lines += [f"| {w['label']} | {w['x_start']} | {w['x_stop']} |" for w in hhg["windows"]]
+    lines += ["", "## Metrics (new - LabVIEW)", "",
+              "Each value is measured per block, then compared with a fit that removes a linear drift over the "
+              "session. The 95 % interval must lie inside the tolerance for PASS.", "",
+              "| Metric | Label | Unit | LabVIEW mean | New mean | Difference | 95 % interval | Tolerance | Blocks (LV/new) | Verdict |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for row in results["metrics"]:
+        lines.append(f"| {row['metric']} | {row['label']} | {row['unit']} | {_fmt(row['labview_mean'])} | "
+                     f"{_fmt(row['new_mean'])} | {_fmt(row['delta'])} | [{_fmt(row['ci95_low'])}, "
+                     f"{_fmt(row['ci95_high'])}] | ±{_fmt(row['tolerance'])} | {row['n_labview']}/{row['n_new']} | "
+                     f"{row['verdict']} |")
+    if figures:
+        lines += ["", "## Figures", ""] + [f"![{name}](figures/{name})" for name in figures]
+    lines += ["", "## Not covered by this report", "",
+              "- The analysis chain (old vs new ShowScanGUI on the same files): see the checklist, part D.",
+              "- Two-colour scans and motor steps.", ""]
+    return "\n".join(lines)
+
+
+def run_parity_comparison(manifest_path: str | Path, output_dir: str | Path | None = None,
+                          options: ParityOptions | None = None, log=print) -> dict[str, Any]:
+    """Read every block in the manifest, compare the programs and write the report.
+
+    Writes ``report.md``, ``results.json``, ``harmonic_windows.json`` and
+    ``figures/*.png`` into a new folder (default: ``parity_report_<UTC time>``
+    next to the manifest); an existing folder is never reused. Returns the
+    results dictionary, including ``overall`` and ``output_dir``.
+    """
+    options = options or ParityOptions()
+    manifest = Path(manifest_path)
+    blocks = read_manifest(manifest)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    output = Path(output_dir) if output_dir is not None else unique_output(manifest.parent / f"parity_report_{stamp}")
+    if filesystem_path(output).exists() and any(filesystem_path(output).iterdir()):
+        raise FileExistsError(f"Output folder {output} is not empty; choose a new one.")
+    absolute_output = Path(os.path.abspath(output))
+    for block in blocks:
+        data_root = Path(os.path.abspath(block.path if block.path.is_dir() else block.path.parent))
+        if absolute_output == data_root or data_root in absolute_output.parents:
+            raise ValueError(f"Output folder {output} lies inside the data of {block.name}; "
+                             "put the report outside the data folders.")
+    summaries = []
+    for block in blocks:
+        log(f"Reading {block.name}: {block.path}")
+        summaries.append(summarize_block(block, options))
+    log("Comparing ...")
+    results = compare_blocks(summaries, options)
+    filesystem_path(output).mkdir(parents=True, exist_ok=True)
+    figures = _write_figures(summaries, results, output / "figures") if options.make_figures else []
+    report = _markdown(summaries, results, options, manifest, figures)
+    with open(filesystem_path(output / "report.md"), "x", encoding="utf-8") as handle:
+        handle.write(report)
+    stored = {key: value for key, value in results.items() if key not in ("dark_histograms",)}
+    stored["options"] = {"labview_image": options.labview_image.describe(), "rows": options.rows,
+                         "saturation_adu": options.saturation_adu, "drift_model": options.drift_model,
+                         "tolerances": options.tolerances,
+                         "harmonics_path": str(options.harmonics_path) if options.harmonics_path else None}
+    stored["blocks"] = [{"order": s.block.order, "software": s.block.software, "kind": s.block.kind,
+                         "path": str(s.block.path), "notes": s.block.notes, "native_frames": s.native_frames,
+                         "images": s.images, "image_shape_yx": list(s.image_shape), "files": s.files,
+                         "problems": s.problems, "warnings": s.warnings} for s in summaries]
+    for row in stored.get("integrity", []):
+        row.pop("intervals_us", None)
+    with open(filesystem_path(output / "results.json"), "x", encoding="utf-8") as handle:
+        json.dump(_json_ready(stored), handle, indent=2, ensure_ascii=False)
+    with open(filesystem_path(output / "harmonic_windows.json"), "x", encoding="utf-8") as handle:
+        json.dump(_json_ready({"source": results.get("hhg", {}).get("windows_source"),
+                               "harmonics": results.get("hhg", {}).get("windows", [])}), handle, indent=2)
+    results["output_dir"] = str(output)
+    log(f"Overall verdict: {results['overall']}")
+    log(f"Report: {output / 'report.md'}")
+    return results
+
+
+def load_tolerances(path: str | Path | None) -> dict[str, tuple[str, float]]:
+    """Defaults updated from a JSON file: ``{"name": value}`` or ``{"name": ["abs"|"rel"|"max"|"min", value]}``."""
+    tolerances = dict(DEFAULT_TOLERANCES)
+    if path is None:
+        return tolerances
+    with open(filesystem_path(Path(path)), encoding="utf-8") as handle:
+        payload = json.load(handle)
+    for key, value in payload.items():
+        if key not in tolerances:
+            raise ValueError(f"Unknown tolerance {key!r}; known: {', '.join(sorted(tolerances))}.")
+        if isinstance(value, (int, float)):
+            tolerances[key] = (tolerances[key][0], float(value))
+        elif isinstance(value, list) and len(value) == 2 and value[0] in ("abs", "rel", "max", "min"):
+            tolerances[key] = (str(value[0]), float(value[1]))
+        else:
+            raise ValueError(f"Tolerance {key!r} must be a number or [kind, value].")
+    return tolerances
