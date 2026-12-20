@@ -5,10 +5,14 @@ from hhg_control.drivers.mock_camera import MockPcoCamera
 from hhg_control.drivers.base_camera import TriggerMode
 from hhg_control.sequencer.scan_manager import CameraScanManager
 
+# 64 x 32 pixels: every check here is about files and attributes, not image size.
+SMALL_ROI = (1200, 1064, 1264, 1096)
+
 
 def test_scan_step_hdf5_output(tmp_path):
     cam = MockPcoCamera()
     cam.connect()
+    cam.set_roi(SMALL_ROI)
     cam.set_exposure_time(0.005)
     cam.set_trigger_mode(TriggerMode.EXTERNAL_EXPOSURE_START)
 
@@ -23,13 +27,13 @@ def test_scan_step_hdf5_output(tmp_path):
 
     assert h5_path.exists()
     assert isinstance(latest_frame, np.ndarray)
-    assert latest_frame.shape == (2160, 2560)
+    assert latest_frame.shape == (32, 64)
     assert latest_frame.dtype == np.uint16
 
     with h5py.File(h5_path, "r") as h5f:
         assert "images" in h5f
         dset = h5f["images"]
-        assert dset.shape == (4, 2160, 2560)
+        assert dset.shape == (4, 32, 64)
         assert dset.dtype == np.uint16
         assert dset.attrs["physical_units"] == "16-bit digital counts (ADU)"
         assert dset.attrs["data_dimension_ordering"] == "[frame_index, sensor_height_y, sensor_width_x]"
@@ -59,6 +63,7 @@ def test_execute_scan_full_sequence(tmp_path):
     """Test full multi-step automated scan sequence execution."""
     cam = MockPcoCamera()
     cam.connect()
+    cam.set_roi(SMALL_ROI)
     scan_mgr = CameraScanManager(camera=cam, storage_dir=tmp_path)
 
     results = list(
@@ -77,12 +82,12 @@ def test_execute_scan_full_sequence(tmp_path):
         assert step == idx
         assert pytest.approx(val, 1e-4) == 10.0 + idx * 0.5
         assert filepath.exists()
-        assert frame.shape == (2160, 2560)
+        assert frame.shape == (32, 64)
 
         with h5py.File(filepath, "r") as h5f:
             assert h5f.attrs["scan_step_index"] == idx
             assert pytest.approx(h5f.attrs["scan_parameter_setpoint_value"], 1e-4) == 10.0 + idx * 0.5
-            assert h5f["images"].shape == (2, 2160, 2560)
+            assert h5f["images"].shape == (2, 32, 64)
 
     cam.close()
 
@@ -91,6 +96,7 @@ def test_execute_scan_resume_and_callbacks(tmp_path):
     """Test resuming an experiment scan from a given step index and callback invocations."""
     cam = MockPcoCamera()
     cam.connect()
+    cam.set_roi(SMALL_ROI)
     scan_mgr = CameraScanManager(camera=cam, storage_dir=tmp_path)
 
     started_steps = []

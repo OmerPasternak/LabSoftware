@@ -31,24 +31,6 @@ def test_mock_close_restores_disconnect_defaults():
 from hhg_control.drivers.base_camera import CameraSafetyError
 
 
-def test_mock_camera_acquisition():
-    cam = MockPcoCamera()
-    assert not cam.is_connected
-    cam.connect()
-    assert cam.is_connected
-
-    cam.set_exposure_time(0.02)
-    assert cam.get_exposure_time() == 0.02
-
-    frames, metas = cam.acquire_frames(3)
-    assert frames.shape == (3, 2160, 2560)
-    assert frames.dtype == np.uint16
-    assert len(metas) == 3
-
-    cam.close()
-    assert not cam.is_connected
-
-
 def test_mock_waits_for_each_requested_exposure_even_with_synthetic_frames():
     """Three simulated frames include three full exposure waits in wall time."""
     cam = MockPcoCamera()

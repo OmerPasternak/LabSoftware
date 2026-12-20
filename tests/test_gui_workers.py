@@ -587,26 +587,6 @@ def test_x_end_edit_updates_start_only_after_complete_number(qtbot):
     window.camera.validate_roi((1052, 0, 1116, 2160))
 
 
-def test_mock_gui_live_start_stop_keeps_camera_idle(qtbot, tmp_path):
-    """Exercise the complete worker-to-display flow without physical hardware."""
-    window = CameraMainWindow()
-    qtbot.addWidget(window)
-    window.camera = MockPcoCamera()
-    window.camera.connect()
-    window.camera.set_roi((800, 980, 1056, 1180))
-    window.scan_manager = CameraScanManager(window.camera, tmp_path)
-
-    window._on_go_clicked()
-    qtbot.waitUntil(lambda: window._frame_count >= 3, timeout=3000)
-    assert window.scan_manager.state == "LIVE"
-    assert window._image_artist is not None
-
-    window._on_stop_clicked()
-    qtbot.waitUntil(lambda: window.active_live_task is None, timeout=3000)
-    assert window.scan_manager.state == "IDLE"
-    window.close()
-
-
 def test_applying_roi_preserves_off_center_y_bounds(qtbot, monkeypatch):
     """Applying an entered ROI does not recenter its Y bounds."""
     window = CameraMainWindow()
@@ -739,6 +719,7 @@ def test_running_button_is_status_only_and_stop_ends_live(qtbot, tmp_path):
     window.btn_stop.click()
     qtbot.waitUntil(lambda: window.active_live_task is None, timeout=4000)
     assert not window._is_live_active
+    assert window.scan_manager.state == "IDLE"
     assert window.cmb_camera_source.isEnabled()
     window.close()
 

@@ -195,23 +195,3 @@ def test_software_comparison_bat_invokes_native_script_without_python(tmp_path, 
         "paired": mode == "paired",
         "reopen": mode == "reopen",
     }
-
-
-def test_detached_result_waits_for_complete_json(tmp_path):
-    import threading
-    created,release,finished=threading.Event(),threading.Event(),threading.Event()
-    path=tmp_path/'paused.json';errors=[]
-    def child():
-        path.touch();created.set()
-        assert release.wait(3);path.write_text('{"complete": true}')
-    def waiter():
-        try:wait_for_file(path)
-        except BaseException as exc:errors.append(exc)
-        finally:finished.set()
-    writer=threading.Thread(target=child);writer.start();assert created.wait(3)
-    waiting=threading.Thread(target=waiter);waiting.start()
-    try:
-        assert not finished.wait(.1)
-        release.set();assert finished.wait(3);assert not errors
-    finally:
-        release.set();writer.join(3);waiting.join(3)

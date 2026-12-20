@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from hhg_control.camera.payload import CameraPayload
 from hhg_control.camera.sequencer.capture_pipeline import BufferedCamera
 from hhg_control.camera.sequencer.measurement_preview import MeasurementPreview
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
@@ -34,9 +35,8 @@ def test_reader_finishes_without_display_acknowledgement(tmp_path):
         camera.close()
     assert source.pending.qsize() == 3
     payload = source.pending.get_nowait()
-    # Support both the established tuple and the pending payload-ledger update.
-    images, metadata = ((payload.images, payload.metadata)
-                        if hasattr(payload, "images") else payload)
+    assert isinstance(payload, CameraPayload)
+    images, metadata = payload.images, payload.metadata
     original = images.copy()
     original_metadata = [dict(item) for item in metadata]
     preview.offer(images, metadata)
