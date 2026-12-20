@@ -10,6 +10,6 @@ if isappdata(fig,'hhg_apply_background')&&getappdata(fig,'hhg_apply_background')
     processing.background_enabled=true; bg=getappdata(fig,'hhg_background');
     processing.background=rmfield(bg,'pixels');
     processing.background.scale=0.95;
-    processing.arithmetic='sample - reference * 0.95; MATLAB native-class arithmetic (uint16 saturation for raw frames, double for step means)';
+    processing.arithmetic='original ShowScanGUI: sample - 0.95*bg (workspace bg at load), negatives set to 0; uint16 saturation for raw frames, double for step means';
 end
 end

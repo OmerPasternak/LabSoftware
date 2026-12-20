@@ -24,8 +24,6 @@ uimenu(menu,'Label','Load current HDF5 scan (one mean per metadata step)...','Ca
 uimenu(menu,'Label','Compute total / ROI trace (batched)','Callback',@(~,~)safe(@()hhg_analysis_trace(fig)));
 uimenu(menu,'Label','Confirm loaded scan positions as TC mechanical mm...', ...
     'Callback',@(~,~)safe(@()confirm_tc(fig)));
-uimenu(menu,'Label','Apply captured background to derived HDF5 reads (0.95x)', ...
-    'Callback',@(src,~)safe(@()toggle_background(fig,src)));
 uimenu(menu,'Label','Export complete source to MAT in batches...', ...
     'Callback',@(~,~)safe(@()hhg_analysis_export_mat(fig)));
 uimenu(menu,'Label','Configure spatial/spectral ranges...','Callback',@(~,~)safe(@()hhg_analysis_configure(fig)));
@@ -105,9 +103,9 @@ uimenu(compatibility,'Label','PIC + TXT image...', ...
     'Callback',@(~,~)safe(@()legacy(fig,findall(fig,'Tag','pushbutton13'),[])));
 uimenu(compatibility,'Label','TCS + BIN scan...', ...
     'Callback',@(~,~)safe(@()legacy(fig,findall(fig,'Tag','pushbutton22'),[])));
-fprintf(['HHG analysis ready. Original legacy loaders may replace the first scan pixel,\n' ...
-    'crop 1392x1040 images and subtract 0.95*bg with uint16 saturation.\n' ...
-    'HDF5 import does none of these. See the feature guide before comparing estimators.\n']);
+fprintf(['HHG analysis ready. Every loader subtracts 0.95*bg when a workspace variable\n' ...
+    'bg exists, as the original did (Use/Discard background set it).\n' ...
+    'Legacy binary loaders also replace the first scan pixel and crop 1392x1040 images.\n']);
 if nargin>=1&&~isempty(inputPath), hhg_analysis_load_hdf5(fig,inputPath); end
 if nargin>=2&&~isempty(action), hhg_analysis_workflow(fig,action); end
 end
@@ -129,6 +127,8 @@ if h.loaded
     set([h.radiobutton1 h.radiobutton2],'Enable','on');
     if ismember(tag,{'pushbutton1','pushbutton13','pushbutton22'})&&isfield(h,'hhg_load_serial')&&h.hhg_load_serial~=serial
         if isappdata(fig,'hhg_hdf5_source'), rmappdata(fig,'hhg_hdf5_source'); end
+        % The legacy loader applied any bg itself; drop the previous HDF5 record.
+        setappdata(fig,'hhg_apply_background',false);
         set(h.pushbutton15,'String','Export data to workspace');
         if strcmp(tag,'pushbutton22'), label='TC position (mm)'; else, label='Piezo position (um)'; end
         hhg_analysis_reset_context(fig,label);
@@ -151,14 +151,6 @@ h=guidata(fig); assert(h.loaded,'HHG:NoData','Load a scan first.');
 answer=questdlg('Do the loaded metadata setpoints represent mechanical TC positions in mm, one sample per delay?', ...
     'Verify TC axis','Yes','No','No');
 if strcmp(answer,'Yes'), hhg_analysis_set_tc_axis(fig,h.delay); end
-end
-
-function toggle_background(fig,control)
-assert(isappdata(fig,'hhg_background'),'HHG:Reference','Use as background on a reference frame first.');
-enabled=~strcmp(get(control,'Checked'),'on');
-setappdata(fig,'hhg_apply_background',enabled);
-if enabled, set(control,'Checked','on'); else, set(control,'Checked','off'); end
-label=getappdata(fig,'hhg_delay_label'); hhg_analysis_reset_context(fig,label); hhg_analysis_render(fig);
 end
 
 function load_hdf5(fig)

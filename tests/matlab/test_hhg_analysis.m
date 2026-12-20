@@ -113,16 +113,18 @@ assert(max(abs(r.values-expectedPearson(4,:)))<1e-10);
 cache.spectra=[]; setappdata(fig,'hhg_reduced',cache);
 r=hhg_analysis_workflow(fig,'pca_space',opts,false); assert(~isempty(r.values));
 expect_error(@()hhg_analysis_workflow(fig,'pca_frequency',opts,false),'HHG:Memory');
-% Replacing an enabled reference invalidates all derived caches, preserving axis.
-h=guidata(fig); h.nsel=1; guidata(fig,h);
-hhg_analysis_current_action(fig,h.pushbutton19,[]); setappdata(fig,'hhg_apply_background',true);
-setappdata(fig,'hhg_xW',1:10); setappdata(fig,'hhg_axis_source','synthetic calibration');
-hhg_analysis_workflow(fig,'covariance',opts,false); hhg_analysis_workflow(fig,'dc',opts,false);
+% Original background method: Use as background puts the shown frame in the
+% workspace bg; it changes nothing until the next load, which subtracts
+% 0.95*bg with the original uint16 arithmetic.
 h=guidata(fig); h.nsel=2; guidata(fig,h);
 hhg_analysis_current_action(fig,h.pushbutton19,[]);
+assert(isequal(evalin('base','bg'),original(:,:,2)));
+assert(isequal(hhg_analysis_read(fig,1,frameCount),original));
+assert(isappdata(fig,'hhg_reduced'));
+hhg_analysis_load_hdf5(fig,fullfile(out,'synthetic.h5'));
 assert(~isappdata(fig,'hhg_reduced')&&~isappdata(fig,'hhg_image_reduced')&&~isappdata(fig,'hhg_last_result'));
-assert(isequal(getappdata(fig,'hhg_xW'),1:10));
 corrected=original-original(:,:,2)*.95;
+assert(isa(corrected,'uint16')&&isequal(hhg_analysis_read(fig,1,frameCount),corrected));
 r=hhg_analysis_workflow(fig,'dc',opts,false);
 assert(max(abs(r.values-mean(corrected,3)'),[],'all')<1e-10);
 r=hhg_analysis_workflow(fig,'covariance',opts,false);
@@ -137,15 +139,28 @@ assert(fftCorrected.processing.background_enabled&&fftCorrected.processing.bin_s
 provenanceCsv=hhg_analysis_write_csv(fullfile(out,'corrected_trace.csv'),[1 2;3 4],maskCorrected.processing);
 provenance=jsondecode(fileread([provenanceCsv '.processing.json'])); assert(provenance.background_enabled);
 assert(correctedSaved.processing.background_enabled&&correctedSaved.processing.background.scale==.95);
+scaledBg=double(original(:,:,2)*.95);
+assert(isequal(correctedSaved.processing.background.size,[10 6]) && ...
+    correctedSaved.processing.background.scaled_mean==mean(scaledBg(:)));
 assert(isequal(correctedSaved.data,corrected)&&~saved.processing.background_enabled);
-% Failed source loading leaves the entire prior source/navigation/context intact.
+% Failed source loading (a bg that does not match the image) leaves the entire
+% prior source/navigation/context/background intact.
+setappdata(fig,'hhg_xW',1:10);
 priorH=guidata(fig); priorSource=getappdata(fig,'hhg_hdf5_source'); priorCache=getappdata(fig,'hhg_reduced');
+priorBackground=getappdata(fig,'hhg_background');
 priorLabel=get(priorH.text2,'String'); priorSlider=get(priorH.slider1,'Max');
-expect_error(@()hhg_analysis_load_hdf5(fig,fullfile(out,'other_exposure.h5')),'HHG:Reference');
+assignin('base','bg',zeros(3,3,'uint16')+7);
+expect_error(@()hhg_analysis_load_hdf5(fig,fullfile(out,'other_exposure.h5')),'HHG:Background');
 assert(isequal(guidata(fig),priorH)&&isequal(getappdata(fig,'hhg_hdf5_source'),priorSource));
 assert(isequal(getappdata(fig,'hhg_reduced'),priorCache)&&isequal(getappdata(fig,'hhg_xW'),1:10));
+assert(isequal(getappdata(fig,'hhg_background'),priorBackground)&&getappdata(fig,'hhg_apply_background'));
 assert(isequal(get(priorH.text2,'String'),priorLabel)&&get(priorH.slider1,'Max')==priorSlider);
-setappdata(fig,'hhg_apply_background',false);
+% Discard background sets bg=0: the next load is raw again.
+hhg_analysis_current_action(fig,priorH.pushbutton20,[]);
+assert(isequal(evalin('base','bg'),0));
+hhg_analysis_load_hdf5(fig,fullfile(out,'synthetic.h5'));
+assert(~getappdata(fig,'hhg_apply_background')&&isequal(hhg_analysis_read(fig,1,frameCount),original));
+rawProcessing=hhg_analysis_processing(fig); assert(~rawProcessing.background_enabled);
 % A failed harmonic FFT export leaves the complete prior workspace bundle.
 hhg_analysis_load_hdf5(fig,{fullfile(out,'nonuniform0.h5'),fullfile(out,'nonuniform1.h5'),fullfile(out,'nonuniform2.h5')},'step_means');
 h=guidata(fig); set(h.edit2,'String','transaction');
@@ -167,6 +182,12 @@ scanSource=getappdata(fig,'hhg_hdf5_source'); assert(isequal(scanSource.step_ind
 mean0=mean(h5read(fullfile(out,'step0.h5'),'/images'),3);
 mean1=mean(h5read(fullfile(out,'step1.h5'),'/images'),3);
 assert(isequal(hhg_analysis_read(fig,1,2),cat(3,mean0,mean1)));
+% A step is the mean of its frames; a scalar bg is subtracted from it in
+% double precision and negatives become 0, as in the original loader.
+assignin('base','bg',100);
+hhg_analysis_load_hdf5(fig,{fullfile(out,'step1.h5'),fullfile(out,'step0.h5')},'step_means');
+assert(isequal(hhg_analysis_read(fig,1,2),max(cat(3,mean0,mean1)-95,0)));
+assignin('base','bg',0);
 expect_error(@()hhg_analysis_load_hdf5(fig,{fullfile(out,'step0.h5'),fullfile(out,'wrong_camera.h5')},'step_means'),'HHG:Metadata');
 colors=hhg_analysis_devon(); assert(isequal(size(colors),[256 3]));
 csv=hhg_analysis_write_csv(fullfile(out,'derived.csv'),[1 2;3 4]);

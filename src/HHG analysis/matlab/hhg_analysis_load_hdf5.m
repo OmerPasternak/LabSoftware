@@ -14,22 +14,25 @@ end
 h.data=[]; h.nsel=1; h.loaded=2; h.filename=strjoin(source.paths,'; ');
 h.x=(1:h.width)'; h.y=h.height:-1:1;
 h.roi=0; h.roix=1; h.roiy=1; h.roiwidth=min(50,h.width); h.roiheight=min(50,h.height);
-h.bg=0; h.minval=0.1; h.maxval=1;
+h.minval=0.1; h.maxval=1;
 if nargin>=4
     assert(strcmp(mode,'frames')&&isscalar(imageFrame)&&imageFrame==fix(imageFrame)&&imageFrame>=1&&imageFrame<=h.flength, ...
         'HHG:Frame','Select a recorded frame within this file.');
     source.frame_offset=imageFrame-1; h.flength=1; h.delay=0; h.loaded=1;
 end
+background=workspace_background(h.width,h.height); h.bg=background.pixels;
 % Validate the first candidate read under the actual correction policy before
 % publishing any source, controls, ROI, calibration or cache changes.
 candidate=figure('Visible','off','HandleVisibility','off');
 cleanup=onCleanup(@()close(candidate));
 guidata(candidate,h); setappdata(candidate,'hhg_hdf5_source',source);
-if isappdata(fig,'hhg_apply_background'), setappdata(candidate,'hhg_apply_background',getappdata(fig,'hhg_apply_background')); end
-if isappdata(fig,'hhg_background'), setappdata(candidate,'hhg_background',getappdata(fig,'hhg_background')); end
+setappdata(candidate,'hhg_apply_background',background.enabled);
+setappdata(candidate,'hhg_background',background);
 frame=hhg_analysis_read(candidate,1,1);
 clear cleanup;
 guidata(fig,h); setappdata(fig,'hhg_hdf5_source',source);
+setappdata(fig,'hhg_apply_background',background.enabled);
+setappdata(fig,'hhg_background',background);
 hhg_analysis_reset_context(fig,axisLabel);
 h.minval=double(min(frame,[],'all'))+31; h.maxval=double(max(frame,[],'all')); guidata(fig,h);
 set(h.slider1,'Min',1,'Max',max(2,h.flength),'Value',1, ...
@@ -42,4 +45,33 @@ if strcmp(mode,'frames'), label=[name extension]; else, label=sprintf('%d HDF5 s
 set(h.text2,'String',label,'TooltipString',h.filename);
 set(h.text15,'String','HDF5 v2.0','TooltipString','Raw pixels stay on disk; completed schema-2.0 input, read in bounded batches.');
 hhg_analysis_trace(fig);
+end
+
+function background=workspace_background(width,height)
+% The original ShowScanGUI loaders: take 0.95*bg from the base workspace at
+% load time (0 when bg is absent). It applies to this load only; later
+% Use/Discard background changes the workspace bg for the next load.
+pixels=0;
+if evalin('base','exist(''bg'',''var'')')
+    try
+        pixels=evalin('base','bg')*0.95;
+    catch e
+        fprintf('Workspace bg ignored (%s).\n',e.message); pixels=0;
+    end
+end
+enabled=~all(pixels(:)==0);
+if enabled
+    assert(isnumeric(pixels)&&(isscalar(pixels)||isequal(size(pixels),[width height])), 'HHG:Background', ...
+        'Workspace bg is %s but the data are %dx%d [x,y]. Press Discard background or make a matching bg.', ...
+        mat2str(size(pixels)),width,height);
+    disp('Loaded background data (name: bg) from workspace.');
+else
+    disp('No background data (name: bg) in workspace.');
+end
+% Provenance identifies which bg was subtracted (pixels themselves are not
+% copied into exported processing records).
+values=double(pixels(:));
+background=struct('pixels',pixels,'enabled',enabled,'source','workspace variable bg at load', ...
+    'scale',0.95,'class',class(pixels),'size',size(pixels), ...
+    'scaled_min',min(values),'scaled_max',max(values),'scaled_mean',mean(values));
 end

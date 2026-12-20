@@ -26,16 +26,11 @@ else
     data=h.data(:,:,first:first+count-1);
 end
 if isappdata(fig,'hhg_hdf5_source')&&isappdata(fig,'hhg_apply_background')&&getappdata(fig,'hhg_apply_background')
-    reference=getappdata(fig,'hhg_background');
-    assert(isequal(size(reference.pixels),[h.width h.height]),'HHG:Reference','Background geometry differs.');
-    if isfield(reference,'source')
-        keys={'roi_bounds','exposure_time_s','readout_mode','camera_serial'};
-        source=getappdata(fig,'hhg_hdf5_source');
-        for k=1:numel(keys)
-            assert(isequal(h5readatt(reference.source,'/',keys{k}),h5readatt(source.paths{1},'/',keys{k})), ...
-                'HHG:Reference','Background %s metadata differs.',keys{k});
-        end
-    end
-    data=data-reference.pixels*0.95;
+    % Original ShowScanGUI arithmetic on this derived copy: O = O - 0.95*bg;
+    % O(O<0) = 0. Raw uint16 frames saturate at 0 exactly as the original;
+    % step means stay double, so their background is subtracted in double.
+    bg=getappdata(fig,'hhg_background'); bg=bg.pixels;
+    if ~isinteger(data), bg=double(bg); end
+    data=data-bg; data(data<0)=0;
 end
 end

@@ -58,7 +58,7 @@ INACTIVE_FEATURES.txt; making scripts active does not invent those helpers.
 | Zoom and data cursor | Original controls |
 | Figure PNG | Original PNG button; current MATLAB `exportapp` replaces unsupported legacy `print` |
 | Workspace / disk exports | Full original data/delay/filename/ROI contract in workspace; separate batched MAT export also available; original legacy workspace exporter retained |
-| Use / discard background | Original controls for legacy inputs. Current HDF5 correction is an explicit derived-read toggle using a captured matching reference. TC coherent-only subtraction uses its own frozen reference. |
+| Use / discard background | Original method for every input: each load subtracts 0.95 × the workspace variable `bg` (if present and non-zero) from the loaded copy and sets negatives to 0. Use background copies the shown image into `bg`; Discard sets `bg = 0`. Both affect the next load only. TC coherent-only subtraction uses its own frozen reference. |
 | Harmonic masks, yields, delay traces | Original `.msk` controls and CSV export; mask `[H,x,y,width,height]`, bottom-origin, one-based |
 | Harmonic pixel arrays / prefixes / stored masks | Original exports; fractional harmonic variable names are made valid consistently |
 | Full-image, user ROI, fixed relevant ROI, harmonic-mask per-pixel Fourier | Recreated per-pixel views from original exported data; explicit method below |
@@ -147,9 +147,12 @@ Legacy loaders deliberately retain the source analysis behavior: big-endian
 uint32 reading into uint16, first-pixel replacement in scans, a fixed crop for
 1392×1040 data, and optional `0.95*bg` subtraction with uint16 saturation. These
 are **derived legacy analysis operations**. Startup prints that behavior.
-The default HDF5 import reads raw values. The separate opt-in HDF5 background
-toggle uses a captured reference and the 0.95 scale. Check the recorded
-processing settings when comparing corrected exports across sample modes.
+HDF5 import reads raw values unless a workspace `bg` exists; then it applies
+the same `0.95*bg` subtraction to the loaded copy. Raw uint16 frames saturate at
+0 exactly as the original; step means stay double, with negatives set to 0. A
+`bg` whose size differs from the data stops the load with a message. The files
+on disk are never changed. Check the recorded processing settings when comparing
+corrected exports across sample modes.
 
 Current HDF5 inputs remain on disk. The viewer reads one selected frame, and
 trace calculation is explicit so opening a large recording does not scan its

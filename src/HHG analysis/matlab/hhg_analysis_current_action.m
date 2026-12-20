@@ -18,27 +18,13 @@ switch tag
     case 'pushbutton15'
         hhg_analysis_export_workspace(fig);
     case 'pushbutton19'
-        source=getappdata(fig,'hhg_hdf5_source');
-        % Capture the underlying raw frame, never a recursively corrected one.
-        enabled=isappdata(fig,'hhg_apply_background')&&getappdata(fig,'hhg_apply_background');
-        restore=onCleanup(@()setappdata(fig,'hhg_apply_background',enabled));
-        setappdata(fig,'hhg_apply_background',false);
-        index=1; if strcmp(source.mode,'step_means'), index=h.nsel; end
-        reference=struct('pixels',hhg_analysis_read(fig,h.nsel,1),'source',source.paths{index}, ...
-            'frame',h.nsel,'scale',.95,'sample_mode',source.mode,'aggregation','single raw frame');
-        if strcmp(source.mode,'step_means')
-            reference.aggregation='mean of all raw frames in the selected step';
-            reference.frame_range=[1 source.frame_counts(index)];
-        end
-        clear restore;
-        assignin('base','bg',reference.pixels);
-        setappdata(fig,'hhg_background',reference); hhg_analysis_invalidate_derived(fig);
-        fprintf('Background captured. Enable the explicit 0.95x background menu option to use it for derived reads.\n');
+        % Original Use as background: the image as loaded (already corrected if
+        % a bg was applied, as in the original) becomes workspace bg; the next
+        % load subtracts 0.95*bg.
+        assignin('base','bg',hhg_analysis_read(fig,h.nsel,1));
     case 'pushbutton20'
+        % Original Discard background: bg=0, so the next load subtracts nothing.
         assignin('base','bg',0);
-        if isappdata(fig,'hhg_background'), rmappdata(fig,'hhg_background'); end
-        setappdata(fig,'hhg_apply_background',false);
-        hhg_analysis_reset_context(fig,getappdata(fig,'hhg_delay_label')); hhg_analysis_render(fig);
     case 'pushbutton17'
         hhg_analysis_current_fourier(fig,'full');
     case 'pushbutton23'
