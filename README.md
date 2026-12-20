@@ -64,12 +64,14 @@ checkout's folder, as the `.vbs`/`.bat` do. After pulling a change to
 programs once from the checkout folder:
 `.\.venv\Scripts\python.exe -m pip install -e . --no-deps`.
 
-**Data acquisition.exe.** To get the camera GUI as `Data acquisition.exe` in
-this folder (next to `run_camera_gui.vbs`), run once per PC after the command
+**Data acquisition.exe and Data Analysis.exe.** To get the camera GUI as
+`Data acquisition.exe` and the MATLAB analysis as `Data Analysis.exe` in this
+folder (next to `run_camera_gui.vbs`), run once per PC after the command
 above: `.\.venv\Scripts\python.exe scripts\create_data_acquisition_exe.py`.
-It is a copy of `hhg-camera.exe` and does exactly what `run_camera_gui.vbs`
-does. It contains this PC's `.venv` path, so it is not in git; run the script
-again if `.venv` is recreated or moved.
+They are copies of `hhg-camera.exe` and `hhg-analysis.exe` and do exactly what
+`run_camera_gui.vbs` and `run_hhg_analysis.vbs` do. They contain this PC's
+`.venv` path, so they are not in git; run the script again if `.venv` is
+recreated or moved.
 
 `run_camera_gui.vbs` also opens this checkout without a Command Prompt window,
 but Windows is removing VBScript. Keep `run_camera_gui.bat` for
@@ -77,10 +79,10 @@ troubleshooting: it leaves a console open when startup fails.
 
 ## HHG analysis
 
-Double-click `.venv\Scripts\hhg-analysis.exe` or `run_hhg_analysis.vbs` (or
-`.bat`) to open a MATLAB window with the Data Analysis window, ShowScanGUI
-(R2025a when installed). The camera GUI's **Data Analysis** button does the
-same. The
+Double-click `Data Analysis.exe` (see [Windows launchers](#windows-launchers)),
+`.venv\Scripts\hhg-analysis.exe` or `run_hhg_analysis.vbs` (or `.bat`) to open
+a MATLAB window with the Data Analysis window, ShowScanGUI (R2025a when
+installed). The camera GUI's **Data Analysis** button does the same. The
 self-contained feature lives in [`src/HHG analysis`](src/HHG%20analysis/).
 
 - Choose a workflow for saved scans, covariance, harmonic windows or intensity

@@ -1,17 +1,22 @@
-"""Create "Data acquisition.exe" in the LabSoftware folder: the camera GUI, without a console.
+"""Create "Data acquisition.exe" and "Data Analysis.exe" in the LabSoftware folder.
 
-It is a copy of ``.venv\\Scripts\\hhg-camera.exe``, the windowless launcher pip
-builds from ``[project.gui-scripts]`` in pyproject.toml. Double-clicking it
-does exactly what ``run_camera_gui.vbs`` does (see hhg_control/app_launch.py):
-the camera GUI opens in the simulated-camera mode, starts in this folder and
-saves data to ``data`` here by default.
+They are copies of ``.venv\\Scripts\\hhg-camera.exe`` and
+``.venv\\Scripts\\hhg-analysis.exe``, the windowless launchers pip builds from
+``[project.gui-scripts]`` in pyproject.toml (see hhg_control/app_launch.py).
+Double-clicking one does exactly what its ``.vbs`` does:
+
+* Data acquisition.exe = ``run_camera_gui.vbs``: the camera GUI opens in the
+  simulated-camera mode, starts in this folder and saves data to ``data`` here
+  by default.
+* Data Analysis.exe = ``run_hhg_analysis.vbs``: a visible MATLAB window opens
+  with the Data Analysis window (ShowScanGUI).
 
 Run once per PC, from the LabSoftware folder, after installing the checkout:
 
     .\\.venv\\Scripts\\python.exe -m pip install -e . --no-deps
     .\\.venv\\Scripts\\python.exe scripts\\create_data_acquisition_exe.py
 
-The .exe contains the full path of this PC's .venv, so it is not kept in git
+Each .exe contains the full path of this PC's .venv, so neither is kept in git
 (.gitignore); run this again if .venv is recreated or moved. It never touches
 hardware, the venv or any data.
 """
@@ -23,6 +28,10 @@ import struct
 import sys
 
 TARGET_NAME = "Data acquisition.exe"
+LAUNCHERS = {  # program made in the checkout folder -> windowless launcher it copies
+    "Data acquisition.exe": "hhg-camera.exe",
+    "Data Analysis.exe": "hhg-analysis.exe",
+}
 WINDOWS_GUI = 2  # PE "subsystem": 2 = windowless program, 3 = console program
 
 
@@ -35,35 +44,39 @@ def exe_subsystem(path: Path) -> int:
     return struct.unpack_from("<H", data, pe + 24 + 68)[0]
 
 
-def create(root: Path) -> Path:
-    """Copy root/.venv/Scripts/hhg-camera.exe to root/"Data acquisition.exe"; return the new path.
+def create(root: Path, target_name: str = TARGET_NAME) -> Path:
+    """Copy the launcher for target_name (see LAUNCHERS) from root/.venv/Scripts to root; return the new path.
 
     Raises RuntimeError with instructions when the launcher is missing or is
     still the console version (pyproject change not installed yet).
     """
-    source = root / ".venv" / "Scripts" / "hhg-camera.exe"
+    source = root / ".venv" / "Scripts" / LAUNCHERS[target_name]
     install = r".\.venv\Scripts\python.exe -m pip install -e . --no-deps"
     if not source.is_file():
         raise RuntimeError(f"{source} does not exist. Install this checkout first:\n  {install}")
     if exe_subsystem(source) != WINDOWS_GUI:
         raise RuntimeError(f"{source} is still the console version. Refresh it first:\n  {install}")
-    target = root / TARGET_NAME
+    target = root / target_name
     try:
         shutil.copyfile(source, target)
     except PermissionError as exc:
-        raise RuntimeError(f"Could not replace {target}; close Data acquisition and run this again.") from exc
+        raise RuntimeError(f"Could not replace {target}; close {target.stem} and run this again.") from exc
     return target
 
 
-def main() -> int:
-    root = Path(__file__).resolve().parents[1]
-    try:
-        target = create(root)
-    except RuntimeError as exc:
-        print(exc, file=sys.stderr)
-        return 1
-    print(f"Created {target}")
-    return 0
+def main(root: Path | None = None) -> int:
+    """Create every program in LAUNCHERS; return 1 if any could not be made."""
+    root = Path(__file__).resolve().parents[1] if root is None else root
+    status = 0
+    for name in LAUNCHERS:
+        try:
+            target = create(root, name)
+        except RuntimeError as exc:
+            print(exc, file=sys.stderr)
+            status = 1
+            continue
+        print(f"Created {target}")
+    return status
 
 
 if __name__ == "__main__":

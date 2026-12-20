@@ -1,9 +1,12 @@
 # ShowScanGUI analysis
 
-Double-click `.venv\Scripts\hhg-analysis.exe` or `run_hhg_analysis.vbs` at the
-repository root, or press **Data Analysis** in the camera GUI. Each opens a
-normal, visible MATLAB window with ShowScanGUI ready, as on the lab PC. The
-window is titled **Data Analysis**; its command is still `ShowScanGUI`.
+Double-click `Data Analysis.exe` in the repository root (or
+`.venv\Scripts\hhg-analysis.exe`, `run_hhg_analysis.vbs`), or press
+**Data Analysis** in the camera GUI. Each opens a normal, visible MATLAB window
+with ShowScanGUI ready, as on the lab PC. The window is titled
+**Data Analysis**; its command is still `ShowScanGUI`. `Data Analysis.exe` is a
+per-PC copy of `.venv\Scripts\hhg-analysis.exe`, not kept in git: make it once
+with `scripts\create_data_acquisition_exe.py` (README, "Windows launchers").
 MATLAB R2025a is used whenever it is installed (`PREFERRED_RELEASE` in
 `matlab_bridge.py`), because it has the toolboxes the original scripts call.
 Each press opens a new MATLAB session; close it like any MATLAB window. No
