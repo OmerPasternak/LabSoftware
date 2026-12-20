@@ -1,24 +1,18 @@
 # ShowScanGUI analysis
 
-Double-click `run_hhg_analysis.vbs` at the repository root or in this feature
-folder, or press **Fundamental Analysis** in the camera GUI. Both open
-ShowScanGUI directly. MATLAB runs as a dedicated Windows COM server with
-`Visible=0`, and analysis figures use standalone windows. The helper
-`launch_matlab_hidden.ps1` (Windows PowerShell, started without a window) uses
-the existing MATLAB COM registration for the dedicated session; it no longer
-needs VBScript, which Windows is removing.
+Double-click `.venv\Scripts\hhg-analysis.exe` or `run_hhg_analysis.vbs` at the
+repository root, or press **Data Analysis** in the camera GUI. Each opens a
+normal, visible MATLAB window with ShowScanGUI ready, as on the lab PC. The
+window is titled **Data Analysis**; its command is still `ShowScanGUI`.
+MATLAB R2025a is used whenever it is installed (`PREFERRED_RELEASE` in
+`matlab_bridge.py`), because it has the toolboxes the original scripts call.
+Each press opens a new MATLAB session; close it like any MATLAB window. No
+hidden MATLAB server or PowerShell helper is involved any more; the former
+hidden launcher is in the git history.
 
-**Known risk: PowerShell execution policy.** The helper is started with
-`-ExecutionPolicy Bypass`, which works while no policy is enforced by Group
-Policy (checked on the development PC, 2026-12-09). If IT ever enforces one
-(`MachinePolicy` or `UserPolicy`), Windows refuses to run the helper and
-ShowScanGUI simply does not open: no window, no message, no new MATLAB
-process, and no new log in `%LOCALAPPDATA%\pythonw\analysis_logs`
-(`%LOCALAPPDATA%\python\analysis_logs` when started from a `.bat`). To check
-a PC, run `Get-ExecutionPolicy -List` in PowerShell: both `MachinePolicy` and
-`UserPolicy` must be `Undefined`. If they are not, ask IT to allow
-`launch_matlab_hidden.ps1`; the old `.vbs` helper is in the git history
-(commit `9657797`) as a stopgap while VBScript still exists.
+Running `ShowScanGUI` (for example the first section of either script) opens
+the same working window, with the HDF5 loaders and menus, once the `active`
+folder is on the MATLAB path.
 
 For Python saved-data tools, see the
 [offline analysis overview](../../../docs/analysis.md).
@@ -36,8 +30,7 @@ fails clearly rather than substituting a source reference for data.
 
 The Analysis scripts menu opens active editable copies of
 CovarianceFromGUIdata.m and TConlyAnalysisFromGUIdata.m. Run sections and
-functions in the same MATLAB workspace as in the original lab workflow.
-The MATLAB workspace menu opens the desktop only on explicit request.
+functions in the same MATLAB window, as in the original lab workflow.
 The supplied originals remain unchanged in matlab/reference. Calibration and
 FFT sections depending on missing helpers remain documented in
 INACTIVE_FEATURES.txt; making scripts active does not invent those helpers.

@@ -1,11 +1,15 @@
 function test_hhg_analysis(root,out)
 %TEST_HHG_ANALYSIS Offline synthetic integration and source-equation checks.
-addpath(fullfile(root,'src','HHG analysis','matlab'));
+% Only the active folder: running ShowScanGUI from a script section must open
+% the same working window as the launcher.
+addpath(fullfile(root,'src','HHG analysis','matlab','active'));
 set(groot,'DefaultFigureVisible','off');
 cleanup=onCleanup(@()close('all','force')); %#ok<NASGU>
-fig=hhg_analysis_start();
-assert(contains(which('ShowScanGUI'),[filesep 'active' filesep]));
+fig=ShowScanGUI;
+assert(~isempty(findall(fig,'Type','uimenu','Label','HHG Analysis')));
+assert(strcmp(get(fig,'Name'),'Data Analysis'));
 assert(isequal(hhg_analysis_start(),fig));
+assert(contains(which('ShowScanGUI'),[filesep 'active' filesep]));
 controls=guidata(fig);
 assert(strcmp(get(controls.pushbutton1,'String'),'Load Scan ...'));
 assert(strcmp(get(controls.pushbutton22,'String'),'Load Two Color Scan ...'));

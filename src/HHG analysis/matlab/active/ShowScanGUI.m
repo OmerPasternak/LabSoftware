@@ -82,6 +82,11 @@ handles.output = hObject;
 % Update handles structure
 guidata(hObject, handles);
 
+% LabSoftware: current HDF5 loaders and analysis menus, wherever the window
+% is opened from (launcher, script section or command line).
+addpath(fileparts(fileparts(mfilename('fullpath'))));
+hhg_analysis_wire(hObject);
+
 
 % UIWAIT makes ShowScanGUI wait for user response (see UIRESUME)
 % uiwait(handles.figure1);

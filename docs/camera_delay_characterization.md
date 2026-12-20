@@ -2,8 +2,8 @@
 
 Launch the camera window with `run_camera_gui.vbs` (or `run_camera_gui.bat`
 for a console), then open **Diagnostics…** beside Browse/Open in Storage & Log. The separate window
-contains **Camera delay characterization**. The existing Fundamental Analysis
-window remains available separately.
+contains **Camera delay characterization**. The **Data Analysis** button
+remains available separately.
 Saved-data analysis works as before and requires no camera connection.
 
 For characterization, select the intended camera source and existing ROI/exposure

@@ -834,8 +834,8 @@ class CameraMainWindow(QMainWindow):
         self.btn_open_folder = QPushButton("Open")
         self.btn_open_folder.clicked.connect(self._open_storage_folder)
 
-        self.btn_fundamental_analysis = QPushButton("Fundamental Analysis")
-        self.btn_fundamental_analysis.setToolTip("Open the dedicated data-analysis window.")
+        self.btn_fundamental_analysis = QPushButton("Data Analysis")
+        self.btn_fundamental_analysis.setToolTip("Open MATLAB with the Data Analysis window (ShowScanGUI).")
         self.btn_fundamental_analysis.clicked.connect(self._open_fundamental_analysis)
 
         folder_buttons = QHBoxLayout()

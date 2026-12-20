@@ -82,7 +82,7 @@ when the November 10 regression patch is present.
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:Path
 Get-Command matlab -All
 .\.venv\Scripts\python.exe -m pytest -q tests/test_analysis.py tests/test_correlation.py tests/test_spectral_analysis.py tests/test_harmonic_statistics.py
-.\.venv\Scripts\python.exe -m pytest -q tests/test_fundamental_analysis_gui.py tests/test_hhg_analysis_integration.py tests/test_hhg_analysis_hidden_launch.py tests/test_hhg_analysis_matlab.py tests/test_matlab_axis_g2.py
+.\.venv\Scripts\python.exe -m pytest -q tests/test_fundamental_analysis_gui.py tests/test_hhg_analysis_integration.py tests/test_hhg_analysis_matlab.py tests/test_matlab_axis_g2.py
 .\.venv\Scripts\python.exe -m pytest -q tests/test_handoff_regressions.py
 ```
 

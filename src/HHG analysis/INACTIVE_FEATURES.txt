@@ -54,6 +54,9 @@ DL-001  Automatic grating-calibration presets
         Require MATLAB Signal Processing Toolbox findpeaks and Curve Fitting
         Toolbox fit/fittype/fitoptions. The R2026b installation inspected on
         2026-11-04 did not provide these functions. Controls report this.
+        R2025a has both toolboxes (and Statistics for pca); the launcher
+        prefers it since 2026-12-16. On the development laptop R2025a then
+        failed licensing (error -96.2, licence server unreachable).
         Presets: smoothed maxima (rows 40:70), old unsmoothed maxima
         (60:80), FWHM centers + direct fit (40:100).
         Restore with those licensed toolboxes; do not substitute an untested

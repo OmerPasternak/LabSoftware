@@ -195,5 +195,5 @@ def tc_motor():
 
 
 def analysis():
-    """hhg-analysis.exe: opens ShowScanGUI through the hidden MATLAB launcher."""
+    """hhg-analysis.exe: opens a visible MATLAB with the Data Analysis window (ShowScanGUI)."""
     return _run("HHG Analysis", "hhg_control.hhg_analysis.window")

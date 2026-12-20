@@ -77,17 +77,20 @@ class AutoCloseApp(original):
         QTimer.singleShot(300,lambda:[w.close() for w in self.topLevelWidgets()])
 module.QApplication=AutoCloseApp
 if NAME == 'hhg-analysis':
-    # The analyzer entrypoint now launches an external MATLAB server rather
-    # than a Qt window. Exercise its launch contract without starting MATLAB
-    # or showing a file-picker on machines where MATLAB is absent.
+    # The analyzer entrypoint starts a visible MATLAB window rather than a Qt
+    # window. Exercise its launch contract without starting MATLAB or showing
+    # a file-picker on machines where MATLAB is absent.
     class EmptySettings:
         def __init__(self, *args): pass
         def value(self, *args): return ''
         def setValue(self, *args): pass
+    launches = []
+    class RecordingProcess:
+        @staticmethod
+        def startDetached(*args): return (launches.append(args) or (True, 123))
     module.QSettings = EmptySettings
     module.matlab_candidates = lambda: [pathlib.Path(sys.executable)]
-    launches = []
-    module.start_without_window = lambda *args: (launches.append(args) or 123)
+    module.QProcess = RecordingProcess
     assert entry.load()() == 0
     assert len(launches) == 1
 else:

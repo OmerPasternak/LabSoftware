@@ -78,10 +78,9 @@ troubleshooting: it leaves a console open when startup fails.
 ## HHG analysis
 
 Double-click `.venv\Scripts\hhg-analysis.exe` or `run_hhg_analysis.vbs` (or
-`.bat`) to open ShowScanGUI. If it silently fails to open on a new PC, check
-the PowerShell execution policy (see the
-[feature guide](src/HHG%20analysis/docs/feature_guide.md)). The camera
-GUI's **Fundamental Analysis** button opens the same analyzer. The
+`.bat`) to open a MATLAB window with the Data Analysis window, ShowScanGUI
+(R2025a when installed). The camera GUI's **Data Analysis** button does the
+same. The
 self-contained feature lives in [`src/HHG analysis`](src/HHG%20analysis/).
 
 - Choose a workflow for saved scans, covariance, harmonic windows or intensity
