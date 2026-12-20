@@ -210,6 +210,20 @@ def test_recovery_write_failure_retains_original_manager_ownership_for_retry(cam
         yield pixels,metadata
         raise RuntimeError('original acquisition failure')
     camera.iter_frames=frames
+    # Pin the scenario under test: the SDK fails while the batch is still
+    # unassigned in the reader's RAM queue. Without this, a slow machine can
+    # let the consumer take the batch (and write it to the retained partial
+    # file) before the reader records the failure, and then nothing needs the
+    # recovery journal. The consumer waits for the reader to finish before
+    # each poll, so it always sees the error first. Bounded wait; no product change.
+    original_init=pipeline.BufferedCamera.__init__
+    def reader_finishes_first(self,camera,frames,batch_size,budget,reserve,poll,**kwargs):
+        def wait_then_poll():
+            if self.reader.ident is not None:
+                assert self.done.wait(5),'camera reader did not finish'
+            poll()
+        original_init(self,camera,frames,batch_size,budget,reserve,wait_then_poll,**kwargs)
+    monkeypatch.setattr(pipeline.BufferedCamera,'__init__',reader_finishes_first)
     original=RecoveryJournal._write_payload
     def fail(*args):raise OSError('recovery volume unavailable')
     monkeypatch.setattr(RecoveryJournal,'_write_payload',fail)
