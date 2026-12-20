@@ -325,7 +325,7 @@ Then **stop and ask the user to approve it** before you implement it.
 
 The agent must list these in its final report and put them in `docs/hardware_validation_checklist.md`. None can run offline.
 
-1. **Checksum/verification FPS:** run `scripts/complete_pipeline_trial.py` or `scripts/benchmark_capture_pipeline.py` with the real camera at the usual ROI and maximum frame rate, once with verification on and once off.
+1. **Checksum/verification FPS:** run `scripts/benchmark_capture_pipeline.py` with the real camera at the usual ROI and maximum frame rate, once with verification on and once off.
    - If the sustained FPS is the same, keep verification as it is.
    - Run the same comparison with the C8 flush interval at 8 and at 32 batches.
 2. **FIFO/backlog stress run:** run `scripts/stress_camera_storage.py` for 10+ minutes at the real ROI and maximum frame rate, writing to the real data drive. This decides the FIFO size.

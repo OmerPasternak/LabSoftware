@@ -120,8 +120,9 @@ of the project root; it is separate from saved scans and benchmark data.
 The physical driver, readout-mode switching, timing, trigger behavior, and ROI
 must additionally be verified on the benchtop with conservative settings before
 automated scans. Offline tests are not hardware acceptance.
-Use [the camera lab validation plan](docs/camera_lab_validation_plan.md) for
-the first physical-camera session and its acceptance checks.
+Run those checks from the camera window's Tests dialog. The earlier lab
+acceptance notebook and its trial scripts are retired; their plans are kept for
+reference in `docs/legacy/retired-acceptance-notebook-2026-12-20/`.
 
 ## Data
 

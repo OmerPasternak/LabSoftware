@@ -313,22 +313,3 @@ def test_failed_final_hdf5_flush_never_marks_partial_complete(camera,tmp_path,mo
     with h5py.File(filesystem_path(next(tmp_path.glob('*.h5.partial')))) as h5:
         assert not h5.attrs['complete'] and h5.attrs['frames_written']==2
     assert_all_frames_recoverable(tmp_path,{140:pixels[0],141:pixels[1]})
-
-
-@pytest.mark.parametrize('instrumentation',['profile','hash'])
-def test_instrumentation_failure_before_handoff_preserves_payload(camera,tmp_path,monkeypatch,instrumentation):
-    from scripts import capture_diagnostics,storage_diagnostics
-    pixels,metadata=batch(150,2)
-    def frames(*args,**kwargs):yield pixels,metadata
-    camera.iter_frames=frames
-    def fail(*args):raise RuntimeError('instrumentation failed')
-    if instrumentation=='profile':
-        probe=SimpleNamespace(stage=lambda *_:None,observe=fail)
-        source=capture_diagnostics.ProfileCamera(camera,probe)
-    else:
-        source=storage_diagnostics._PixelReferenceCamera(camera)
-        monkeypatch.setattr(storage_diagnostics,'hashlib',SimpleNamespace(sha256=fail))
-    manager=CameraScanManager(source,tmp_path)
-    with pytest.raises(RuntimeError,match='instrumentation failed'):
-        manager.acquire_and_save_step('instrumentation',0,'delay',0,2)
-    assert_all_frames_recoverable(tmp_path,{150:pixels[0],151:pixels[1]})
