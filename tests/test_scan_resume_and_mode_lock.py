@@ -32,14 +32,15 @@ from hhg_control.tc_motor.drivers.mock import MockMotor
 from hhg_control.tc_motor.sequencer import MotorSequencer
 
 
-def _task(tmp_path, num_steps=4, frames=4):
+def _task(tmp_path, num_steps=4, frames=4, clock=None):
     camera = MockPcoCamera()
     camera.connect()
     camera.set_exposure_time(0.001)
     camera.set_roi((1024, 1072, 1536, 1088))
     manager = CameraScanManager(camera, tmp_path, writer_queue_byte_budget=64 * 2**20,
                                 writer_memory_reserve_bytes=0)
-    motor = MotorSequencer(MockMotor(SIMULATED_SCAN_MOTOR_LIMITS, initial_position_mm=5.0),
+    mock_options = {} if clock is None else {"clock": clock}
+    motor = MotorSequencer(MockMotor(SIMULATED_SCAN_MOTOR_LIMITS, initial_position_mm=5.0, **mock_options),
                            poll_interval_s=0.01)
     motor.connect()
     plan = MotorScanPlan(5.0, 0.01, num_steps, frames, settle_s=0.0, approach_mm=0.02)
@@ -86,6 +87,48 @@ def test_stop_after_the_last_motor_step_reports_finished(qapp, tmp_path):
     task.run()
     assert events["completed"] == [0, 1]
     assert events["aborted"] == [] and events["finished"] == [2]
+
+
+def test_stop_while_the_stage_moves_stops_it_before_the_next_step_is_recorded(qapp, tmp_path):
+    """STOP during a move stops the stage at once; the unfinished step is offered again.
+
+    The simulated stage runs on a test clock. Once the move to Step 3 (5.02 mm)
+    has been sent, the clock is frozen, so the stage is provably still moving
+    when STOP arrives: only the STOP command can end that move.
+    """
+    now, frozen = [0.0], []
+
+    def clock():
+        if not frozen:
+            now[0] += 0.005  # every reading advances the simulated time by 5 ms
+        return now[0]
+
+    task, motor, events = _task(tmp_path, clock=clock)
+    driver = motor.driver
+    original_move, original_stop = driver.move_to, driver.stop
+    stops = []
+
+    def move_to(target):
+        result = original_move(target)
+        if abs(target - 5.02) < 1e-9:
+            frozen.append(True)        # mid-move from now on
+            assert driver.is_moving()
+            task.request_abort()       # the user presses STOP during the move
+        return result
+
+    def stop():
+        stops.append(driver.get_position())
+        return original_stop()
+
+    driver.move_to, driver.stop = move_to, stop
+    task.run()
+    assert events["completed"] == [0, 1]
+    assert events["aborted"] == [2]          # GUI offers "Continue from Step 3"
+    assert events["errors"] == []            # a STOP, not a fault
+    assert stops, "STOP during the move did not reach the stage"
+    assert not driver.is_moving()
+    assert driver.get_position() == pytest.approx(5.01)  # stopped before the new target
+    assert len(list(tmp_path.glob("*.h5"))) == 2         # nothing recorded for Step 3
 
 
 def test_motor_error_mid_scan_offers_the_interrupted_step(qapp, tmp_path):
