@@ -8,12 +8,19 @@
 3. **Benchmark**: camera + TC motor. Short scans for every combination of step
    size, exposure, frames per step (and trigger mode, free-running by default):
    average FPS, efficiency and per-step overhead. With single values and many
-   steps per scan it doubles as an endurance run.
+   steps per scan it doubles as an endurance run. "Run long scan" is the
+   40 steps x 5000 frames preset (free-running, current ROI and exposure).
+   Each run writes one JSON report (``benchmark_report.json`` or
+   ``long_scan_report.json``) next to its step files.
 4. **Motor settle**: TC motor only. Recommends the lab-wide settle time from
    the actuator's position readback (``hhg_control.scan.settle_test``).
 5. **Saved data**: read-only checks of a measurement folder: why steps failed
    pixel verification (``hhg_control.camera.analysis.pixel_diagnosis``) and
    whether the first frames after a move differ (``hhg_control.scan.settle_check``).
+
+Plus the plan B tabs **Disk speed** and **Triggered ROI** (``saving_tests.py``;
+logic in ``hhg_control.scan.disk_speed`` and ``triggered_roi``). Remove them
+with this dialog: ``saving_tests.py``, ``disk_speed.py``, ``triggered_roi.py``.
 
 Remove once scans are validated: delete this file, ``hhg_control/scan/phase_tests.py``,
 ``benchmark.py``, ``settle_test.py``, ``roi_speed.py``, ``settle_check.py``, ``BenchmarkTask``
@@ -30,7 +37,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QVBoxLayout,
     QWidget,
 )
@@ -135,6 +142,9 @@ class ScanPhaseTestsDialog(QDialog):
         self._build_benchmark_tab()
         self._build_settle_tab()
         self._build_saved_data_tab()
+        from .saving_tests import SavingTestTabs  # plan B: "Disk speed" and "Triggered ROI" tabs
+
+        self.saving_tests = SavingTestTabs(self)
         self.lbl_result = QLabel("Pick a tab and press its button. STOP in the main window stops camera tests.")
         self.lbl_result.setWordWrap(True)
         self.lbl_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -215,6 +225,20 @@ class ScanPhaseTestsDialog(QDialog):
         b.addWidget(self.btn_benchmark, 4, 3)
         self.table = _table(TABLE_COLUMNS)
         b.addWidget(self.table, 5, 0, 1, 4)
+        b.addWidget(_intro("Long scan: 40 steps × 5000 frames, free-running, at the main window's exposure and "
+                           "ROI, from the motor's current position. Checks free disk space first (full sensor "
+                           "width can need 100+ GB)."), 6, 0, 1, 4)
+        b.addWidget(QLabel("Long-scan step (µm):"), 7, 0)
+        self.cmb_long_step = QComboBox()
+        for step_um in (0, 10, 100):
+            self.cmb_long_step.addItem(f"{step_um:g}", step_um)
+        self.cmb_long_step.setCurrentIndex(1)
+        b.addWidget(self.cmb_long_step, 7, 1)
+        self.btn_long_scan = QPushButton("Run long scan")
+        self.btn_long_scan.setStyleSheet("font-weight: bold; padding: 5px;")
+        self.btn_long_scan.clicked.connect(self._run_long_scan)
+        b.addWidget(self.btn_long_scan, 7, 3)
+        self._last_recording_fps: float | None = None
         for widget in (self.txt_steps, self.txt_exposures, self.txt_frames):
             widget.textChanged.connect(self._update_estimate)
         self.spn_steps_per_run.valueChanged.connect(self._update_estimate)
@@ -286,7 +310,8 @@ class ScanPhaseTestsDialog(QDialog):
 
     # ---- shared -------------------------------------------------------------
     def is_busy(self) -> bool:
-        return self.offline_task is not None or self.analysis_task is not None
+        return (self.offline_task is not None or self.analysis_task is not None
+                or self.saving_tests.is_busy())
 
     def _modes(self) -> list[TriggerMode]:
         modes = []
@@ -325,11 +350,15 @@ class ScanPhaseTestsDialog(QDialog):
     def measurement_finished(self) -> None:
         """Re-enable camera-test buttons after any measurement worker ends (also on errors)."""
         self.btn_benchmark.setEnabled(True)
+        self.btn_long_scan.setEnabled(True)
         self.btn_roi_speed.setEnabled(True)
 
     # ---- 1. offline check ------------------------------------------------------
     def _run_offline(self) -> None:
         if self.offline_task is not None:
+            return
+        if self.saving_tests.is_busy():  # it writes a small scan folder: keep it off the drive under test
+            self.lbl_result.setText("Wait for the disk test to finish first.")
             return
         base = Path(self.main_window.txt_storage_dir.text().strip()).expanduser() / "scan_offline_checks"
         base.mkdir(parents=True, exist_ok=True)
@@ -392,20 +421,37 @@ class ScanPhaseTestsDialog(QDialog):
         if started:
             self.table.setRowCount(0)
             self.btn_benchmark.setEnabled(False)
+            self.btn_long_scan.setEnabled(False)
             self.lbl_result.setText("Benchmark running...")
 
+    def _run_long_scan(self) -> None:
+        step_um = float(self.cmb_long_step.currentData())
+        if self.main_window.start_long_scan(step_um / 1000.0, self._last_recording_fps):
+            self.table.setRowCount(0)
+            self.btn_benchmark.setEnabled(False)
+            self.btn_long_scan.setEnabled(False)
+            self.lbl_result.setText("Long scan running...")
+
     def add_benchmark_row(self, row: dict) -> None:
+        fps = row.get("recording_fps")
+        if row.get("status") == "ok" and isinstance(fps, float) and math.isfinite(fps) and fps > 0:
+            self._last_recording_fps = fps  # refines the next long-scan time estimate
         _fill_row(self.table, TABLE_COLUMNS, row)
 
     def benchmark_finished(self, result: dict) -> None:
-        from hhg_control.scan.benchmark import best_row
+        from hhg_control.scan.benchmark import best_row, format_long_scan
 
         self.btn_benchmark.setEnabled(True)
-        best = best_row(result.get("rows", []))
-        best_text = (f" Best efficiency {best['efficiency_pct']:.0f}% ({best['trigger']}, {best['step_um']:g} µm, "
-                     f"{best['exposure_ms']:g} ms, {best['frames_per_step']} frames)." if best else "")
-        self.lbl_result.setText(f"Benchmark {result.get('state')}.{best_text}\nTable: "
-                                f"{Path(result.get('folder', '')) / 'benchmark_results.csv'}")
+        self.btn_long_scan.setEnabled(True)
+        if result.get("preset") == "long_scan":
+            text = format_long_scan(result)
+        else:
+            best = best_row(result.get("rows", []))
+            best_text = (f" Best efficiency {best['efficiency_pct']:.0f}% ({best['trigger']}, "
+                         f"{best['step_um']:g} µm, {best['exposure_ms']:g} ms, {best['frames_per_step']} frames)."
+                         if best else "")
+            text = f"Benchmark {result.get('state')}.{best_text}"
+        self.lbl_result.setText(f"{text}\nReport: {result.get('report', result.get('folder', ''))}")
         self.txt_data_folder.setText(str(result.get("folder", self.txt_data_folder.text())))
         self.show()
         self.raise_()

@@ -57,6 +57,18 @@ reports, and are saved as usual.
 | Pass criteria (B2) | Approved as below. |
 | Disk speed test (B3) | Approved: build it. |
 
+## Status
+
+| Phase | State |
+| --- | --- |
+| 1 (B3) disk speed test | Done offline in `ccca833`: Tests dialog tab "Disk speed" (`scan/disk_speed.py`). Lab run pending. |
+| 2 (B1) triggered ROI tab | Done offline in `ccca833`: tab "Triggered ROI" (`scan/triggered_roi.py`). Lab run pending. |
+| 3 (B2) pass rules and soak | Done offline in `ccca833` (same tab, same button). Lab run pending. |
+
+Lab confirmations still open: the BCD timestamp layout and that the report
+says `timestamp_method = camera_bcd` (a host-clock estimate never passes), and
+that the SDK's trigger timeout is recognised as "No trigger detected".
+
 ## Phase 1 (B3): disk speed test
 
 One button and one report: it measures the **sustained** write speed of the data drive (default:

@@ -5,9 +5,13 @@ Wraps the official `pco` Python SDK (pco.Camera).
 
 import time
 import copy
+import logging
 import math
+import re
 import sys
+import threading
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Tuple, List, Dict, Any
 import numpy as np
@@ -40,6 +44,52 @@ def _fields(signal: Dict[str, Any], keys) -> Dict[str, Any]:
 
 PCO_FIFO_BUFFER_BYTES = 256 * 2**20
 PCO_FIFO_MAX_FRAMES = 1024
+
+# The pco package times every SDK and recorder call itself and logs it at INFO
+# level as "[0.123 s] [sdk] arm_camera: ...". Diagnostics only: listening to
+# those lines shows where record() spends its time without changing, repeating
+# or reordering any vendor call.
+_VENDOR_CALL_LOG = re.compile(r"^\[\s*(\d+(?:\.\d+)?) s\] \[(\w+)\] (\w+):")
+
+
+class _VendorCallTimes(logging.Handler):
+    """Collect (layer, call name, seconds) from pco's own log, this thread only."""
+
+    def __init__(self, calls: list) -> None:
+        super().__init__(level=logging.INFO)
+        self.thread = threading.get_ident()
+        self.calls = calls
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.thread != self.thread:
+            return
+        try:
+            match = _VENDOR_CALL_LOG.match(record.getMessage())
+        except Exception:  # a malformed vendor message must never break acquisition
+            return
+        if match:
+            self.calls.append((match.group(2), match.group(3), float(match.group(1))))
+
+
+@contextmanager
+def _vendor_call_times(calls: list):
+    """Append pco's own per-call durations (s) to ``calls`` inside the block.
+
+    Raises the "pco" logger to INFO only for the block and restores it after.
+    The package logs to NullHandlers, so nothing is printed unless the
+    application itself configured INFO logging.
+    """
+    vendor_logger = logging.getLogger("pco")
+    handler = _VendorCallTimes(calls)
+    previous_level = vendor_logger.level
+    vendor_logger.addHandler(handler)
+    if vendor_logger.getEffectiveLevel() > logging.INFO:
+        vendor_logger.setLevel(logging.INFO)
+    try:
+        yield calls
+    finally:
+        vendor_logger.removeHandler(handler)
+        vendor_logger.setLevel(previous_level)
 
 
 def _fifo_buffer_frames(
@@ -886,7 +936,15 @@ class PcoEdgeCamera(BaseCamera):
             self.last_fifo_capacity_frames = fifo_size
             self.last_fifo_capacity_bytes = fifo_size * height * width * 2
             self._recording_exposure_s = self.get_exposure_time()
-            self._cam.record(number_of_images=fifo_size, mode="fifo")
+            # Diagnostics only (perf_counter_ns, the frames' host clock): when
+            # record() was called and returned, when the first frame was read,
+            # and the vendor's own duration of each SDK call inside record().
+            recording_timing = {"record_called_ns": time.perf_counter_ns(), "record_sdk_calls": [],
+                                "fifo_bytes": self.last_fifo_capacity_bytes}
+            self.last_recording_timing = recording_timing
+            with _vendor_call_times(recording_timing["record_sdk_calls"]):
+                self._cam.record(number_of_images=fifo_size, mode="fifo")
+                recording_timing["record_returned_ns"] = time.perf_counter_ns()
             # pco.Camera.configuration queries several SDK settings. Read the
             # ROI once for the sequence rather than doing those calls per frame.
             for _ in range(num_frames):
@@ -906,6 +964,8 @@ class PcoEdgeCamera(BaseCamera):
                 unvalidated = (frame, raw_meta, returned)
                 returned += 1
                 host_frame_read_ns = time.perf_counter_ns()
+                if returned == 1:
+                    recording_timing["first_frame_ns"] = host_frame_read_ns
                 handling_started = time.perf_counter() if diagnostics is not None else 0.0
                 frame, meta = self._validate_frame(frame, raw_meta, roi, previous_id)
                 previous_id = meta["frame_id"]
