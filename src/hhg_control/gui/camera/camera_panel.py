@@ -268,6 +268,12 @@ class CameraMainWindow(QMainWindow):
         self._roi_change_full_sensor = False
         self._connected_source: Optional[str] = None
         self._mode_requested_before_connect = False
+        # Shutter mode to show while disconnected: the one the camera was left in,
+        # remembered between sessions. None = not known until the camera is read.
+        self._known_readout_mode = self._remembered_readout_mode()
+        self._mode_shown_before_connect: Optional[ReadoutMode] = None
+        self._exposure_limited_at_connect: Optional[tuple[float, float]] = None
+        self._after_connect_records = False
         self._source_switch_pending = False
         self._clim_low: int = 0          # current lower color limit (ADU)
         self._clim_high: int = 65535     # current upper color limit (ADU)
@@ -288,6 +294,9 @@ class CameraMainWindow(QMainWindow):
 
         self._build_ui()
         self._restore_scan_metadata()
+        self._show_readout_mode(self._known_readout_mode)
+        if self._known_readout_mode is not None:
+            self._show_exposure_range(self._known_readout_mode)
         # Block competing edits without greying out the entire settings area.
         inputs = (self.spn_exposure, self.cmb_readout_mode, self.chk_external_trigger,
                   self.cmb_camera_source, self.spn_roi_x0, self.spn_roi_x1,
@@ -568,9 +577,12 @@ class CameraMainWindow(QMainWindow):
         self.cmb_readout_mode.setToolTip(
             "Rolling Shutter: rows exposed sequentially.\n\n"
             "Global Shutter: all rows start and stop exposure together.\n"
-            "Switching triggers camera reboot (~5 s)."
+            "Switching triggers camera reboot (~5 s).\n\n"
+            "The camera keeps this mode when the program closes, so LabVIEW and\n"
+            "CamWare will also find it in this mode."
         )
         self.cmb_readout_mode.currentIndexChanged.connect(self._on_readout_mode_changed)
+        self.cmb_readout_mode.activated.connect(self._on_readout_mode_picked)
         mode_row.addWidget(self.cmb_readout_mode)
         mode_row.addStretch(1)
         lay_cam.addLayout(mode_row, 1, 2, 1, 2)
@@ -964,6 +976,27 @@ class CameraMainWindow(QMainWindow):
             return
         for key, value in values.items():
             self._metadata_settings.setValue(f"scan_metadata/{key}", value)
+        self._metadata_settings.sync()
+
+    def _remembered_readout_mode(self) -> Optional[ReadoutMode]:
+        """Return the shutter mode the camera was left in last session, if known."""
+        if self._metadata_settings is None:
+            return None
+        name = str(self._metadata_settings.value("camera/last_readout_mode", "") or "")
+        return ReadoutMode.__members__.get(name)
+
+    def _remember_readout_mode(self, mode: ReadoutMode) -> None:
+        """Keep the camera's shutter mode for display while disconnected.
+
+        Only for display: the next connection still reads the camera and never
+        switches its mode because of this value.
+        """
+        if self._connected_source == "simulated":
+            return  # says nothing about the real camera
+        self._known_readout_mode = mode
+        if self._metadata_settings is None:
+            return
+        self._metadata_settings.setValue("camera/last_readout_mode", mode.name)
         self._metadata_settings.sync()
 
     def _show_diagnostics(self) -> None:
@@ -1804,23 +1837,33 @@ class CameraMainWindow(QMainWindow):
             self._append_log("[STOP] Disconnecting camera after unknown-state error.")
             self._begin_camera_disconnect()
 
-    def _connect_camera(self, after_connect: Optional[Callable[[], None]] = None) -> None:
-        """Connect the explicitly selected camera source in a worker thread."""
+    def _connect_camera(self, after_connect: Optional[Callable[[], None]] = None, *,
+                        records_data: bool = False) -> None:
+        """Connect the explicitly selected camera source in a worker thread.
+
+        ``after_connect`` runs once connected. With ``records_data`` it saves
+        frames, so it is dropped (and the operator told) if the camera's shutter
+        mode or exposure turns out to differ from what the window showed.
+        """
         if self.active_disconnect_task is not None or self._source_switch_pending:
             return
         if self.active_connect_task is not None and self.active_connect_task.isRunning():
             return
         self._after_connect = after_connect
+        self._after_connect_records = records_data
         self.lbl_system_status.setText("Status: Connecting to camera...")
         self.lbl_system_status.setStyleSheet("font-weight: bold; font-size: 13px; color: #d97706; padding-left: 8px;")
         self.cmb_camera_source.setEnabled(False)
         source = self.cmb_camera_source.currentData()
         desired_mode = self.cmb_readout_mode.currentData() if self._mode_requested_before_connect else None
+        self._mode_shown_before_connect = self._known_readout_mode
+        self._exposure_limited_at_connect = None
         trigger = TriggerMode.EXTERNAL_EXPOSURE_START if self.chk_external_trigger.isChecked() else TriggerMode.AUTO_SEQUENCE
         self.active_connect_task = CameraConnectTask(
             source, self.spn_exposure.value() / 1000.0, serial=self._physical_serial,
             mode=desired_mode, trigger=trigger)
         self._configuration_controls(True)
+        self.active_connect_task.exposure_limited.connect(self._on_connect_exposure_limited)
         self.active_connect_task.connected.connect(self._on_camera_connected)
         self.active_connect_task.error_occurred.connect(self._on_camera_connection_error)
         self.active_connect_task.finished.connect(self._on_camera_connection_finished)
@@ -1857,13 +1900,47 @@ class CameraMainWindow(QMainWindow):
             self._after_connect = None
             self._start_mode_change(desired_mode, resume_live=False, after_mode=callback)
         else:
-            index = self.cmb_readout_mode.findData(actual_mode)
-            self.cmb_readout_mode.blockSignals(True)
-            if index < 0:
-                self.cmb_readout_mode.setPlaceholderText(f"{actual_mode.name.replace('_', ' ').title()} (current)")
-            self.cmb_readout_mode.setCurrentIndex(index)
-            self.cmb_readout_mode.blockSignals(False)
+            self._show_readout_mode(actual_mode)
             self._set_exposure_mode_limit(actual_mode)
+            self._remember_readout_mode(actual_mode)
+            self._report_connect_differences(actual_mode, mode_was_requested=requested)
+
+    def _on_connect_exposure_limited(self, requested_s: float, applied_s: float) -> None:
+        """Note (seconds) that the shutter mode could not take the requested exposure."""
+        self._exposure_limited_at_connect = (requested_s, applied_s)
+
+    def _report_connect_differences(self, actual_mode: ReadoutMode, *, mode_was_requested: bool) -> None:
+        """Say when the connected camera differs from what the window showed.
+
+        A recording started by the same click is then not run: it would use a
+        shutter mode or exposure the operator has not seen. Live view continues.
+        """
+        limited, self._exposure_limited_at_connect = self._exposure_limited_at_connect, None
+        shown = self._mode_shown_before_connect
+        name = self._readout_mode_label(actual_mode)
+        differences = []
+        if not mode_was_requested and shown is None:
+            differences.append(f"The camera is in {name}.")
+        elif not mode_was_requested and actual_mode != shown:
+            differences.append(f"The camera is in {name}, not {self._readout_mode_label(shown)} as shown before "
+                               "connecting (another program may have changed it).")
+        if limited is not None:
+            differences.append(f"Exposure was lowered from {limited[0] * 1000:g} ms to {limited[1] * 1000:g} ms, "
+                               f"the longest {name} allows.")
+        if not differences:
+            return
+        message = " ".join(differences)
+        self._append_log(f"[CONNECT] {message}")
+        if self._after_connect is not None and self._after_connect_records:
+            self._after_connect = None
+            if self._closing:
+                return
+            if self._paused_step is not None:
+                message += (f" The measurement is paused at Step {self._paused_step + 1}; with different "
+                            "settings it starts again from Step 1.")
+            self._append_log("[CONNECT] Recording not started: check the settings, then start it again.")
+            QMessageBox.information(self, "Recording Not Started",
+                                    f"{message}\n\nCheck the settings, then start the recording again.")
 
     def _on_camera_connection_error(self, error: str) -> None:
         if "state unknown" in error.lower():
@@ -1950,6 +2027,9 @@ class CameraMainWindow(QMainWindow):
         self.chk_external_trigger.blockSignals(False)
         self.camera = MockPcoCamera()
         self.scan_manager.camera = self.camera
+        self._show_actual_readout_mode()
+        if self._known_readout_mode is not None:
+            self._show_exposure_range(self._known_readout_mode)
         self._update_roi_constraint_ui()
         self.figure.clear()
         self.axis = self.figure.add_axes(IMAGE_AXIS_RECT)
@@ -2020,6 +2100,7 @@ class CameraMainWindow(QMainWindow):
 
         if not self.camera.is_connected:
             self._mode_requested_before_connect = True
+            self._show_exposure_range(mode)
             return
 
         if hasattr(self.camera, "get_readout_mode") and self.camera._readout_mode == mode:
@@ -2033,6 +2114,11 @@ class CameraMainWindow(QMainWindow):
             self._stop_live(after_stop=lambda generation=self._stop_generation: self._start_mode_change(mode, resume_live=generation == self._stop_generation))
             return
         self._start_mode_change(mode, resume_live=False)
+
+    def _on_readout_mode_picked(self, _index: int) -> None:
+        """Picking the mode already shown is a request too: apply it at the next connect."""
+        if not self.camera.is_connected and self._paused_step is None:
+            self._mode_requested_before_connect = True
 
     def _log_required_camera_settings(self, camera) -> None:
         """Log the lab-pinned camera settings read back at connect.
@@ -2055,17 +2141,27 @@ class CameraMainWindow(QMainWindow):
             f"({attrs['camera_timestamp_pixels']}); noise filter {attrs['camera_noise_filter']}; "
             f"pixel rate {rate_text}.")
 
-    def _show_actual_readout_mode(self) -> None:
-        """Point the shutter selector back at the camera's mode, without a switch."""
-        current = self.camera._readout_mode
+    @staticmethod
+    def _readout_mode_label(mode: ReadoutMode) -> str:
+        """Return e.g. "Global Shutter"."""
+        return mode.name.replace("_", " ").title()
+
+    def _show_readout_mode(self, mode: Optional[ReadoutMode]) -> None:
+        """Show ``mode`` in the selector without switching the camera; None = not known yet."""
+        index = -1 if mode is None else self.cmb_readout_mode.findData(mode)
         self.cmb_readout_mode.blockSignals(True)
         try:
-            for idx in range(self.cmb_readout_mode.count()):
-                if self.cmb_readout_mode.itemData(idx) == current:
-                    self.cmb_readout_mode.setCurrentIndex(idx)
-                    break
+            if index < 0:
+                self.cmb_readout_mode.setPlaceholderText(
+                    "Read when connected" if mode is None else f"{self._readout_mode_label(mode)} (current)")
+            self.cmb_readout_mode.setCurrentIndex(index)
         finally:
             self.cmb_readout_mode.blockSignals(False)
+
+    def _show_actual_readout_mode(self) -> None:
+        """Point the shutter selector back at the camera's mode, without a switch."""
+        self._show_readout_mode(self.camera._readout_mode if self.camera.is_connected
+                                else self._known_readout_mode)
 
     def _refuse_readout_mode_change(self, message: str) -> None:
         """Refuse a shutter-mode selection: log, tell the operator, snap the box back."""
@@ -2103,6 +2199,7 @@ class CameraMainWindow(QMainWindow):
     def _on_mode_applied(self, mode: ReadoutMode) -> None:
         self._mode_change_succeeded = True
         self._set_exposure_mode_limit(mode)
+        self._remember_readout_mode(mode)
         self._mode_first_frame_pending = True
         self._plot_background = None
         self.lbl_system_status.setText("Status: Shutter configured; waiting for first new frame...")
@@ -2116,13 +2213,19 @@ class CameraMainWindow(QMainWindow):
                              f"camera's {mode.name} setting: {fields}.")
 
     def _set_exposure_mode_limit(self, mode: ReadoutMode) -> None:
-        """Show the active readout mode's allowed exposure range in milliseconds."""
+        """Show the active readout mode's exposure range and the camera's exposure (ms)."""
+        self._show_exposure_range(mode)
+        self.spn_exposure.blockSignals(True)
+        self.spn_exposure.setValue(self.camera._exposure_time_s * 1000.0)
+        self.spn_exposure.blockSignals(False)
+
+    def _show_exposure_range(self, mode: ReadoutMode) -> None:
+        """Limit the exposure box to ``mode``'s range in ms; a longer value drops to the maximum."""
         global_shutter = mode == ReadoutMode.GLOBAL_SHUTTER
         minimum, maximum = self.camera.get_exposure_limits()
         maximum = min(maximum, 0.1 if global_shutter else 2.0)
         self.spn_exposure.blockSignals(True)
         self.spn_exposure.setRange(minimum * 1000, maximum * 1000)
-        self.spn_exposure.setValue(self.camera._exposure_time_s * 1000.0)
         self.spn_exposure.blockSignals(False)
         self.lbl_exposure.setText(f"Exposure (ms, {minimum * 1000:g}–{maximum * 1000:,.0f}):")
 
@@ -3093,7 +3196,7 @@ class CameraMainWindow(QMainWindow):
     def _toggle_measurement_scan(self) -> None:
         """Start scan, stop in-progress scan, or continue paused scan."""
         if not self.camera.is_connected:
-            self._connect_camera(after_connect=self._toggle_measurement_scan)
+            self._connect_camera(after_connect=self._toggle_measurement_scan, records_data=True)
             return
 
         # If scan is already running, this button functions as Stop

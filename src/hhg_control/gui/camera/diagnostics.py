@@ -60,7 +60,7 @@ class DelayDiagnostic(QObject):
             w._append_log("[DELAY] Finish the active camera operation before starting characterization.")
             return
         if not w.camera.is_connected:
-            w._connect_camera(after_connect=self.start)
+            w._connect_camera(after_connect=self.start, records_data=True)
             return
         self.active = True
         self.stop_event.clear()

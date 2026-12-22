@@ -43,6 +43,9 @@ class CameraConnectTask(QThread):
     """Connect a selected source asynchronously, using the fixed physical serial."""
 
     connected = pyqtSignal(object, bool, float)
+    # (requested s, applied s): the camera's shutter mode does not allow the
+    # requested exposure, so its longest one is used. Emitted before ``connected``.
+    exposure_limited = pyqtSignal(float, float)
     error_occurred = pyqtSignal(str)
 
     def __init__(self, source: str, exposure_s: float, *, serial: str | None = None,
@@ -70,7 +73,11 @@ class CameraConnectTask(QThread):
             camera.connect()
             if self.mode is not None:
                 camera.set_readout_mode(self.mode)
-            camera.set_exposure_time(self.exposure_s)
+            # The camera may have been left in Global Shutter (100 ms at most).
+            longest_s = camera.get_exposure_limits()[1]
+            camera.set_exposure_time(min(self.exposure_s, longest_s))
+            if self.exposure_s > longest_s:
+                self.exposure_limited.emit(self.exposure_s, longest_s)
             if self.roi is not None:
                 camera.set_roi(self.roi)
             camera.set_trigger_mode(self.trigger)
