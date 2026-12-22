@@ -113,8 +113,8 @@ class BaseCamera(ABC):
     def close(self) -> None:
         """Safely release the camera handle after applying disconnect defaults.
 
-        Camera drivers should leave the sensor in Rolling Shutter with a
-        100 ms exposure before releasing the connection.
+        Camera drivers should set a 100 ms exposure and leave the shutter mode
+        as it was set before releasing the connection.
         """
         pass
 

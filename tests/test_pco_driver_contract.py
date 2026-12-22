@@ -183,7 +183,7 @@ def test_pco_readout_mode_adapts_to_sdk_dictionary(monkeypatch):
     camera.close()
 
 
-def test_pco_close_resets_rolling_shutter_and_100ms(monkeypatch):
+def test_pco_close_keeps_shutter_mode_and_resets_100ms(monkeypatch):
     created = []
 
     def make_camera(interface, serial):
@@ -204,8 +204,8 @@ def test_pco_close_resets_rolling_shutter_and_100ms(monkeypatch):
 
     camera.close()
 
-    assert len(created) == 3  # Initial connect, then one reboot in each direction.
-    assert created[-1].sdk.setup == pco_edge.ReadoutMode.ROLLING_SHUTTER.value
+    assert len(created) == 2  # Initial connect and the requested switch; close does not reboot.
+    assert created[-1].sdk.setup == pco_edge.ReadoutMode.GLOBAL_SHUTTER.value
     assert created[-1].exposure_time == pytest.approx(0.1)
     assert not camera.is_connected
     assert not camera.state_unknown

@@ -16,7 +16,7 @@ def test_mock_prepares_large_arrays_only_on_connect():
     camera.close()
 
 
-def test_mock_close_restores_disconnect_defaults():
+def test_mock_close_keeps_shutter_mode_and_resets_100ms():
     from hhg_control.drivers.base_camera import ReadoutMode
 
     camera = MockPcoCamera()
@@ -26,7 +26,7 @@ def test_mock_close_restores_disconnect_defaults():
     camera.close()
 
     assert not camera.is_connected
-    assert camera.get_readout_mode() is ReadoutMode.ROLLING_SHUTTER
+    assert camera.get_readout_mode() is ReadoutMode.GLOBAL_SHUTTER
     assert camera.get_exposure_time() == 0.1
 from hhg_control.drivers.base_camera import CameraSafetyError
 

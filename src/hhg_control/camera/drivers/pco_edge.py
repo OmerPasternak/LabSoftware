@@ -238,10 +238,10 @@ class PcoEdgeCamera(BaseCamera):
         return plain(dict(self._cam.configuration))
 
     def close(self) -> None:
-        """Reset to Rolling Shutter at 100 ms, then release the camera handle.
+        """Reset exposure to 100 ms, then release the camera handle.
 
-        Exposure is in seconds. The mode change may reboot the camera for about
-        3–5 seconds; failures still attempt to close the SDK handle and report
+        The shutter mode is left as it was set. Exposure is in seconds.
+        Failures still attempt to close the SDK handle and report
         an unknown state instead of claiming the reset succeeded.
         """
         if self._cam is not None:
@@ -257,12 +257,7 @@ class PcoEdgeCamera(BaseCamera):
                 errors.append(f"stop: {exc}")
             if stopped and self._is_connected:
                 try:
-                    # Apply the mode first so exposure validation uses the
-                    # Rolling Shutter limit, including any SDK-specific cap.
-                    self.set_readout_mode(ReadoutMode.ROLLING_SHUTTER)
                     self.set_exposure_time(DISCONNECT_EXPOSURE_S)
-                    if self.get_readout_mode() != ReadoutMode.ROLLING_SHUTTER:
-                        raise RuntimeError("Rolling Shutter readback did not match.")
                     self.check_exposure_readback(
                         self.get_exposure_time(), DISCONNECT_EXPOSURE_S,
                         when="for the 100 ms disconnect default",

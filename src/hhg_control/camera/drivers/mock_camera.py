@@ -143,10 +143,9 @@ class MockPcoCamera(BaseCamera):
                 "roi": [x0 + 1, y0 + 1, x1, y1]}
 
     def close(self) -> None:
-        """Simulate disconnect defaults: Rolling Shutter and 100 ms exposure."""
+        """Simulate the 100 ms disconnect exposure; the shutter mode is left as set."""
         self.stop_live()
         if self._is_connected:
-            self.set_readout_mode(ReadoutMode.ROLLING_SHUTTER)
             self.set_exposure_time(DISCONNECT_EXPOSURE_S)
         self._is_connected = False
 
