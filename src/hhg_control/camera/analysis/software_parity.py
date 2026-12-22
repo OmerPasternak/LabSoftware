@@ -1338,7 +1338,7 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
                     software: _quiet_nanmean([m for sw, m in matrices if sw == software])
                     for software in (LABVIEW, NEW) if any(sw == software for sw, _ in matrices)}
                 add_check("Harmonic-harmonic correlations", _limit_verdict(ratio["ratio"], options, "pearson_matrix_ratio"),
-                          f"mean |r difference| between programs {ratio['between_median']:.4f} vs within one "
+                          f"mean absolute difference in r between programs {ratio['between_median']:.4f} vs within one "
                           f"program {ratio['within_median']:.4f} (ratio {ratio['ratio']:.2f})")
             psd = {}
             for software in (LABVIEW, NEW):

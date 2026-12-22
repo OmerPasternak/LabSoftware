@@ -1,94 +1,32 @@
-PARITY CHECK: LabVIEW vs new software, plain HHG
-================================================
-Measurement list. When done, double-click run_parity_check.bat (this folder).
-Full procedure and tolerances: docs\software_parity_verification.md
+PARITY CHECK - LabVIEW vs new software, plain HHG: measurement list
+==================================================================
+Record the 12 blocks in this order, then double-click run_parity_check.bat.
 
+Folders: LabVIEW       -> D:\parity\LabVIEW\<name>
+         New software  -> D:\parity\New software\<name>
+         (new software: set that storage folder, type the name in "Header:";
+          it numbers repeats itself: dark, dark_2, ...)
+A name with "dark" = dark block; any other name = HHG block.
 
-BEFORE THE LAB DAY (once)
--------------------------
-[ ] Agree on the tolerances (docs\software_parity_verification.md, "Tolerances").
-[ ] Find out what one LabVIEW .bin file holds: one frame, or a sum/mean of N.
-    (Open one dark .bin in MATLAB: about 100 ADU = one frame; about N x 100 = sum of N.)
-    If it is a sum, run the check later as:  run_parity_check.bat --labview-image sum:N
-[ ] Make two empty folders, for example:
-        D:\parity\LabVIEW
-        D:\parity\New software
-    Save every LabVIEW block into its own subfolder of the first,
-    and every new-software block into its own subfolder of the second.
+Every block: 3000 frames, same exposure / ROI / pixel rate / trigger,
+timestamp binary, noise filter off, no saturated pixel.
 
+ #  Program       Name     What
+ 1  LabVIEW       dark_1   dark: laser blocked, everything else as for HHG
+ 2  New software  dark     dark
+ 3  New software  dark_2   dark
+ 4  LabVIEW       dark_2   dark
+ 5  LabVIEW       hhg_1    plain HHG, standard conditions
+ 6  New software  hhg      plain HHG
+ 7  New software  hhg_2    plain HHG
+ 8  LabVIEW       hhg_2    plain HHG
+ 9  LabVIEW       hhg_3    plain HHG
+10  New software  hhg_3    plain HHG
+11  New software  hhg_4    plain HHG
+12  LabVIEW       hhg_4    plain HHG
 
-SETTINGS (identical in both programs; write them down)
-------------------------------------------------------
-[ ] Exposure time                       ________
-[ ] ROI, same pixels                    ________
-[ ] Pixel rate / readout mode           ________
-[ ] Trigger mode and source             ________
-[ ] Timestamp mode: binary (if LabVIEW can set it)
-[ ] Noise filter: off
-[ ] Frames per block: same in every block (3000-5000)   ________
-[ ] MCP voltage, phosphor, gas pressure, laser power    ________
-[ ] No pixel saturates in the live view of either program.
-
-Only one program can hold the camera: close one completely before starting
-the other. Switch the same way every time. Change nothing on the laser, gas
-or detector during the session.
-
-
-THE 12 BLOCKS (record in exactly this order)
---------------------------------------------
-Folder names: put "dark" in the name of every dark block. Any other name
-counts as plain HHG.
-New software: set the storage folder to D:\parity\New software and type
-"dark" or "hhg" in the "Header:" field. Every "Take Measurement" then makes
-its own subfolder (dark, dark_2, hhg, hhg_2, ...) by itself.
-LabVIEW: save each block into a new subfolder of D:\parity\LabVIEW.
-
-Darks: laser blocked, everything else as for HHG.
-
-  #   Program        Kind   Folder (example)
-  1   LabVIEW        dark   LabVIEW\dark_1
-  2   New software   dark   New software\dark
-  3   New software   dark   New software\dark_2
-  4   LabVIEW        dark   LabVIEW\dark_2
-
-Plain HHG: standard conditions.
-
-  5   LabVIEW        HHG    LabVIEW\hhg_1
-  6   New software   HHG    New software\hhg
-  7   New software   HHG    New software\hhg_2
-  8   LabVIEW        HHG    LabVIEW\hhg_2
-  9   LabVIEW        HHG    LabVIEW\hhg_3
- 10   New software   HHG    New software\hhg_3
- 11   New software   HHG    New software\hhg_4
- 12   LabVIEW        HHG    LabVIEW\hhg_4
-
-Optional: more HHG rounds in the same pattern (LabVIEW, new, new, LabVIEW)
-make the result sharper. Optional: two more darks at the end (LabVIEW, new).
-
-Keep the order. The script reads the recording order from the file times,
-so do not re-save or export the files afterwards (copying them is fine).
-Never record all LabVIEW blocks first and then all new-software blocks:
-laser drift would then look like a software difference.
-
-
-AFTER THE MEASUREMENT
----------------------
-[ ] Double-click run_parity_check.bat.
-[ ] Choose the LabVIEW folder (D:\parity\LabVIEW), then the new-software
-    folder (D:\parity\New software).
-[ ] Wait. The report opens in the browser by itself. Everything is saved in a new
-    folder next to the two folders: D:\parity\parity_report_<date>\
-        report.html       verdicts, tables and all graphs (open in a browser)
-        figures\          the graphs as PNG files
-        results.json      every number (MATLAB: jsondecode(fileread('results.json')))
-        blocks_used.csv   the blocks found, with their kind and order: check it
-[ ] Check the block list (printed in the window first, and in the "Blocks"
-    table of the report): every block, with the right kind (dark/HHG) and
-    order. If not, fix the folder name and run again, or edit
-    blocks_used.csv and run:
-        run_parity_check.bat D:\parity\parity_report_<date>\blocks_used.csv
-[ ] By hand (not in the report): compare the old and new MATLAB analysis on
-    the same files (docs\software_parity_verification.md, part D).
-
-Verdicts: PASS = same within the agreed tolerance. DIFFERENT = a real
-difference. INCONCLUSIVE = too much scatter to decide (add rounds).
+Change nothing on laser, gas or detector during the session.
+Close one program completely before opening the other.
+Do not re-save or export the files afterwards (copying is fine).
+More rounds (LabVIEW, new, new, LabVIEW) sharpen the result.
+Details: docs\software_parity_verification.md
