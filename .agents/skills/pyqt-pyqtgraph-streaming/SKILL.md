@@ -11,15 +11,14 @@ This skill provides design patterns for building high-speed, non-blocking instru
 
 The camera GUI puts a flush color bar and bright, directly editable endpoint numbers
 beside the image, renders coordinate numbers with screen-native Qt text, and uses a custom Matplotlib ROI outline. GO starts live acquisition,
-RUNNING is status-only, and STOP ends live acquisition. A camera source may be
-changed only while idle; the previous source is closed in a worker before the
-next GO connects the new selection. Its acquisition worker owns a persistent
+RUNNING is status-only, and STOP ends live acquisition. Disconnect works only
+while idle and closes the camera and motor in workers. Its acquisition worker owns a persistent
 ring buffer and waits on a thread event for each GUI repaint before offering
 another frame. The canvas reuses its image and timestamp artists, downsamples to display size,
 and blits only the changing plot area. A local offscreen render-only check on
 full-sensor arrays measured about 24 fps; this is not a physical-camera or
-end-to-end throughput guarantee. Benchmark the complete mock and hardware
-paths before raising the target rate, and use pyqtgraph if the required rate
+end-to-end throughput guarantee. Benchmark the complete hardware
+path before raising the target rate, and use pyqtgraph if the required rate
 exceeds what this display can sustain.
 
 ---

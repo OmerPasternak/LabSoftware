@@ -160,7 +160,7 @@ def test_missing_pyserial_has_the_one_click_setup_instruction(monkeypatch):
 
 def test_driver_keeps_motion_locked_with_explicit_direct_transport():
     from hhg_control.tc_motor.gui.workers import ConnectionSettings, create_sequencer
-    seq = create_sequencer(ConnectionSettings("Physical", "COM21", transport="serial"))
+    seq = create_sequencer(ConnectionSettings("COM21", transport="serial"))
     assert isinstance(seq.driver._transport_factory(), DirectSerialTransport)
     from hhg_control.tc_motor.lab_settings import load_lab_profile
     # Unconnected: no motion yet; the lab safety profile is always applied by default.

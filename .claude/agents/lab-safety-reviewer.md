@@ -31,7 +31,8 @@ Check, in this order:
 4. **Single sources.** Settle time and the safety profile come only from
    `tc_motor/lab_settings.py`; no copies or GUI fields.
 5. **Structure.** Logic lives in canonical modules, not the alias packages; drivers
-   keep a mock with the same interface; GUI code does not talk to hardware directly.
+   keep a fake with the same interface in `tests/fakes/`, which `src/` and `scripts/`
+   never import, and the hardware guard in the root `conftest.py` stays; GUI code does not talk to hardware directly.
 6. **Tests and CI.** No assertion removed or skip added without a stated reason;
    offline tests do not need `pco`, pyvisa, hardware, the C: drive or strict sleep
    timings.

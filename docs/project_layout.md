@@ -10,12 +10,13 @@ src/hhg_control/
   gui/                     instrument interfaces
     camera/                existing camera window, workers and selections
   camera/                  camera instrument implementation
-    drivers/               abstract camera, physical PCO driver, mock, defaults
+    drivers/               abstract camera, PCO driver, not-connected
+                           placeholder, defaults
     sequencer/             camera acquisition, buffering, integrity and writing
     analysis/              read-only saved-camera analysis (incl. pixel_diagnosis
                            for steps that fail pixel verification)
   tc_motor/                self-contained TC motor (LTA-HS/SMC100) feature
-    drivers/               abstract motor, project mock, physical adapter
+    drivers/               abstract motor, SMC100 driver
     sequencer.py           bounded moves and reusable measurement loops
     lab_settings.py        lab safety profile path/loader and MOTOR_SETTLE_S
     gui/                   separate motor window and background worker
@@ -24,8 +25,8 @@ src/hhg_control/
     run_TC_motor.bat       launcher resolving this checkout from its own path
   scan/                    camera + TC motor stop-and-go scans, per-step
                            metadata, the saved-file timing report and the
-                           scan benchmark (benchmark.py and phase_tests.py
-                           are temporary bring-up code)
+                           scan benchmark (benchmark.py is temporary bring-up
+                           code)
   safe_io.py               shared filesystem/resource checks
   project_paths.py         checkout-resource discovery, independent of cwd
 ```
@@ -47,7 +48,8 @@ GUI appearance changes are part of this reorganization. The raw-data integrity
 policy still applies to every instrument.
 
 For another instrument, add its implementation beside `camera/` and its
-interface under `gui/`. Preserve the driver/mock/sequencer boundaries. Do not
+interface under `gui/`. Preserve the driver/sequencer/GUI boundaries and
+add a fake of the driver in `tests/fakes/` for the offline tests. Do not
 put physical instrument logic into GUI code or modify the camera package just
 to register an unrelated instrument. Shared orchestration can be added as a
 separate feature when its experiment requirements are defined.

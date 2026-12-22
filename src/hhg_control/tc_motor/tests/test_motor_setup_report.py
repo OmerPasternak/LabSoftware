@@ -6,19 +6,18 @@ import json
 import pytest
 
 from hhg_control.tc_motor.drivers.base import MotorError, MotorLimits
-from hhg_control.tc_motor.drivers.mock import MockMotor
+from tests.fakes.motor import MockMotor
 from hhg_control.tc_motor.reporting import save_setup_report
 from hhg_control.tc_motor.sequencer import MotorSequencer
 
 
-def test_mock_report_is_explicitly_synthetic_and_stop_remains_latched():
+def test_report_records_identity_and_stop_remains_latched():
     motor = MockMotor(MotorLimits(0, 10, 1, 2, 2))
     seq = MotorSequencer(motor)
     seq.connect()
     try:
         report = seq.setup_report()
         assert report["identity"]["simulation"] is True
-        assert "synthetic" in report["units_note"]
         assert report["move_permitted_now"] is True
         seq.request_stop()
         report = seq.setup_report()

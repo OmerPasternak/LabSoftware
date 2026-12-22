@@ -6,7 +6,11 @@ from math import sqrt
 from threading import RLock
 import time
 
-from .base import BaseMotor, MotorError, MotorInfo, MotorLimits, MotorSafetyError, MotorStatus, finite
+from hhg_control.tc_motor.drivers.base import BaseMotor, MotorError, MotorInfo, MotorLimits, MotorSafetyError, MotorStatus, finite
+
+
+# Same numbers as the lab profile, but synthetic: never a physical profile.
+SIMULATED_SCAN_MOTOR_LIMITS = MotorLimits(0.1, 40.0, 5.0, 20.0, 39.9)
 
 
 class MockMotor(BaseMotor):
@@ -17,6 +21,10 @@ class MockMotor(BaseMotor):
     model, not an assertion about real servo dynamics or positioning accuracy.
     The injectable monotonic clock permits deterministic tests without sleeping.
     """
+
+    # The acceptance tests refuse a motor without an encoder increment (SU, mm).
+    # This one is too small to change any rounded target.
+    inspection_settings = {"SU": 1e-15}
 
     def __init__(
         self,

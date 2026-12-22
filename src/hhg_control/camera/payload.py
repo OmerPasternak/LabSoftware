@@ -30,7 +30,7 @@ class CameraPayload:
 class PayloadLedger:
     """Retain bounded upstream buffers until a receiving owner accepts them.
 
-    This performs no I/O and is used identically by physical and mock drivers.
+    This performs no I/O and is used identically by every driver.
     Failed persistence leaves the current and all later entries owned here.
     """
 

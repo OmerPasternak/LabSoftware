@@ -54,7 +54,7 @@ class DelayDiagnostic(QObject):
         self.stop_event = Event()
 
     def start(self):
-        """Start with the current source/settings, requiring only a harmonic rectangle."""
+        """Start with the current settings, requiring only a harmonic rectangle."""
         w = self.window
         if self.active or w._configuration_busy() or w.active_scan_task or w.active_preview_task or w._hardware_state_unknown:
             w._append_log("[DELAY] Finish the active camera operation before starting characterization.")
@@ -71,7 +71,7 @@ class DelayDiagnostic(QObject):
         w._clear_paused_scan("Starting camera delay characterization")
         w.control_panel.setEnabled(False)
         w.btn_go.setEnabled(False)
-        w.cmb_camera_source.setEnabled(False)
+        w.btn_disconnect.setEnabled(False)
         w.btn_camera_delay.setEnabled(False)
         w.spn_delay_frames.setEnabled(False)
         if w._is_live_active or w.active_live_task is not None:
@@ -90,7 +90,7 @@ class DelayDiagnostic(QObject):
             self.window.scan_manager.set_storage_dir(self.output_dir)
             return acquire_delay_reference(
             self.window.scan_manager, self.run_id, self.count, abort, log,
-            start_message=(f"[DELAY][{self.window._scan_source_label()}] Starting camera-delay "
+            start_message=(f"[DELAY][PHYSICAL] Starting camera-delay "
                            f"characterization in External Exposure Start; one accepted external "
                            f"pulse per frame; 1 measurement step per delay, "
                            f"{self.count} frames/step."))
@@ -189,7 +189,7 @@ class DelayDiagnostic(QObject):
         w = self.window
         w.control_panel.setEnabled(True)
         w.btn_go.setEnabled(not w._hardware_state_unknown)
-        w.cmb_camera_source.setEnabled(not w._hardware_state_unknown and w.active_live_task is None)
+        w._refresh_disconnect_button()
         w.btn_camera_delay.setEnabled(True)
         w.spn_delay_frames.setEnabled(True)
         if w._hardware_state_unknown:

@@ -6,9 +6,8 @@ contains **Camera delay characterization**. The existing Fundamental Analysis
 window remains available separately.
 Saved-data analysis works as before and requires no camera connection.
 
-For characterization, select the intended camera source and existing ROI/exposure
-settings and the output folder in Storage & Log, then click
-**Camera delay characterization**. An idle, disconnected source
+For characterization, set the ROI and exposure and choose the output folder in
+Storage & Log, then click **Camera delay characterization**. A disconnected camera
 connects automatically; active live view stops first. Set **Frames per delay** in
 the diagnostics window (default 2,000; minimum 2 for sample STDEV), independent of
 the main scan controls. It sets the frame count for one measurement step at each
@@ -28,8 +27,8 @@ only the camera's trigger-to-exposure delay, not a delay generator or optical st
 It preserves exposure, ROI, readout mode and the trigger input's prior enable state.
 Delay, trigger mode and input state are restored after each acquisition phase,
 including cancellation or failure. Cleanup failures explicitly flag unknown camera
-state and block further camera commands until disconnect/reconnect. Mock tests verify
-the selected trigger mode and input-state lifecycle but cannot model electrical pulse
+state and block further camera commands until disconnect/reconnect. Offline tests with a
+fake camera verify the selected trigger mode and input-state lifecycle but cannot model electrical pulse
 acceptance; no physical camera is exercised by automated development tests. The raw
 HDF5 files record the active external-trigger input enable and edge polarity alongside
 the trigger mode.
@@ -70,8 +69,7 @@ After successful acquisition and camera restoration, the Python graph is saved
 with two side-by-side plots, one per delay range. Once that PNG saves successfully,
 the tool deletes this run's reference and delay HDF5 files, selection JSON, and
 summary JSON, then opens the graph. A failed or cancelled run retains its data;
-an existing PNG also prevents cleanup. The mock labels the graph SIMULATED; its
-intensities do not model a physical dependence on delay.
+an existing PNG also prevents cleanup.
 
 The driver uses the installed PCO 2.2.1 `delay_time` property and device delay
 descriptors, with readback checks of delay and unchanged exposure. See the

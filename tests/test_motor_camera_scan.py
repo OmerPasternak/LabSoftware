@@ -6,13 +6,14 @@ import math
 import h5py
 import pytest
 
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
 from hhg_control.scan.motor_scan import MotorScanPlan, preflight_motor_scan, run_motor_camera_scan
-from hhg_control.scan.phase_tests import PHASE1_CASES, SIMULATED_SCAN_MOTOR_LIMITS, run_phase1
+from tests.fakes.motor import SIMULATED_SCAN_MOTOR_LIMITS
+from tests.fakes.scan_faults import PHASE1_CASES, run_phase1
 from hhg_control.scan.scan_report import format_summary, summarize_motor_scan
 from hhg_control.tc_motor.drivers.base import MotorLimits, MotorSafetyError
-from hhg_control.tc_motor.drivers.mock import MockMotor
+from tests.fakes.motor import MockMotor
 from hhg_control.tc_motor.sequencer import MotorSequencer
 
 SU = 3.53932e-05  # the lab stage's encoder increment, mm
@@ -127,7 +128,7 @@ def test_actuator_metadata_is_refused_with_continuous_recording(tmp_path):
     camera.close()
 
 
-def test_phase1_offline_cases_all_pass(tmp_path):
+def test_scan_fault_cases_all_pass(tmp_path):
     report = run_phase1(tmp_path)
     assert [case["case"] for case in report["cases"]] == list(PHASE1_CASES)
     failures = [case for case in report["cases"] if not case["passed"]]

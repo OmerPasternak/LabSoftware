@@ -13,7 +13,7 @@ import pytest
 
 from hhg_control.camera.analysis.harmonic_intensity import make_intensity_window
 from hhg_control.camera.drivers.base_camera import CameraSafetyError, TriggerMode
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.camera.sequencer.delay_characterization import (
     acquire_delay_reference, characterize_delay, delay_points_ns,
 )
@@ -93,7 +93,7 @@ def test_scan_raw_frames_statistics_settings_and_plot(manager, monkeypatch):
     assert len(figure.axes) == 2
     assert len(figure.axes[0].lines[0].get_xdata()) == 5
     assert len(figure.axes[1].lines[0].get_xdata()) == 10
-    assert "SIMULATED" in figure._suptitle.get_text()
+    assert figure._suptitle.get_text().startswith("Camera delay characterization")
     figure.savefig(filesystem_path(manager.storage_dir / "test.png"))
     from scripts import plot_camera_delay
     report_for_safety_check = json.loads(json.dumps(report))
@@ -462,7 +462,6 @@ def test_gui_full_workflow_with_only_rectangle_selection(qtbot, manager, monkeyp
     qtbot.addWidget(window)
     window.camera, window.scan_manager = manager.camera, manager
     window.txt_storage_dir.setText(str(manager.storage_dir / "selected_output"))
-    window._connected_source = "simulated"
     window.spn_frames.setValue(3)
     window.spn_delay_frames.setValue(2468)
     controller = window.delay_diagnostic
@@ -482,12 +481,12 @@ def test_gui_full_workflow_with_only_rectangle_selection(qtbot, manager, monkeyp
     assert controller.count == 2468 and window.spn_frames.value() == 3
     assert controller.active and not window.control_panel.isEnabled()
     assert not window.spn_delay_frames.isEnabled()
-    assert not window.btn_go.isEnabled() and not window.cmb_camera_source.isEnabled()
+    assert not window.btn_go.isEnabled() and not window.btn_disconnect.isEnabled()
     assert window.btn_stop.isEnabled()
     qtbot.waitUntil(lambda: not controller.active, timeout=15000)
     assert window.control_panel.isEnabled()
     assert window.spn_delay_frames.isEnabled()
-    assert window.btn_go.isEnabled() and window.cmb_camera_source.isEnabled()
+    assert window.btn_go.isEnabled() and window.btn_disconnect.isEnabled()
     assert len(launched) == 1 and launched[0][0] == "plot_camera_delay.py"
     assert manager.camera.get_delay_time() == pytest.approx(3000e-9)
     window.camera = MockPcoCamera()  # fixture owns the connected camera

@@ -1,4 +1,4 @@
-"""Launch the separate TC motor window; start disconnected in mock mode."""
+"""Launch the separate TC motor window; it starts disconnected."""
 
 from .gui.motor_panel import main
 

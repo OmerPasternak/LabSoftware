@@ -1,6 +1,6 @@
 ---
 name: instrument-driver-scaffolder
-description: Scaffolds new instrument drivers for the HHG/attosecond laboratory following the Actuator vs. Detector architecture, safety boundary validation, and mock-first development pattern. Use when adding or refactoring lab hardware drivers.
+description: Scaffolds new instrument drivers for the HHG/attosecond laboratory following the Actuator vs. Detector architecture, safety boundary validation, and fake-first development pattern. Use when adding or refactoring lab hardware drivers.
 ---
 
 # Instrument Driver Scaffolding Playbook
@@ -22,9 +22,10 @@ This skill guides the design and implementation of modular, reliable instrument 
    - **Detectors (Sensors / Readers)**: Cameras, spectrometers, power meters, lock-in amplifiers, oscilloscopes.
      - Contract methods: `acquire()`, `set_exposure()` / `set_integration_time()`, `get_data()`.
 
-3. **Mock-First Development**:
-   - Every physical driver MUST have a corresponding `Mock<Instrument>` class implementing the exact same public interface and emitting realistic synthetic data.
-   - Offline tests and sequencer logic must run against mocks without physical hardware.
+3. **Fake-First Development**:
+   - Every driver MUST have a corresponding `Mock<Instrument>` class in `tests/fakes/` implementing the exact same public interface and emitting realistic synthetic data.
+   - Offline tests and sequencer logic must run against the fakes without physical hardware.
+   - The fake is for tests only: `src/` and `scripts/` never import it and no window offers it.
 
 4. **Strict Standard Scientific Units**:
    - Enforce unambiguous units at the interface boundaries:
@@ -102,7 +103,7 @@ class BaseActuator(ABC):
         pass
 ```
 
-### Step 4: Implement the Mock Class (`Mock<Instrument>`)
+### Step 4: Implement the Fake (`Mock<Instrument>` in `tests/fakes/<instrument>.py`)
 - Simulate realistic physical response:
   - Movement speed and transit delays (`time.sleep` or simulated clock).
   - Synthetic detector data (Gaussian beams, interference fringes, noise).
@@ -142,5 +143,5 @@ class MockActuator(BaseActuator):
 ### Step 5: Implement Hardware Driver & Benchtop Validation
 - Subclass the base class, initialize PyVISA or vendor SDK in `connect()`.
 - Wrap hardware calls with try/except, ensuring fail-safe recovery on failure.
-- Create a minimal benchtop scratch script in `tests/` to verify communication safely before automated scanning.
+- Create a minimal benchtop script in `scripts/`, run by the student, to verify communication safely before automated scanning.
 

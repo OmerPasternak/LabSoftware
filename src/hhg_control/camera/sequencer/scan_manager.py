@@ -374,7 +374,7 @@ class CameraScanManager:
 
         Units are raw 16-bit ADU, seconds for exposure, and sensor pixels for ROI.
         The byte-bounded queue overlaps camera capture with HDF5 writing and
-        absorbs finite filesystem stalls. A mock waits for storage; a physical
+        absorbs finite filesystem stalls. A source that can pause waits for storage; a physical
         camera fails the step if sustained backpressure fills the queue.
         """
         with self._operation("SCANNING"):

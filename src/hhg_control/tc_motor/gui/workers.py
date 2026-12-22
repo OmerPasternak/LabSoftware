@@ -14,16 +14,15 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from hhg_control.tc_motor.drivers.base import MotorError, MotorLimits, MotorSafetyError
 from hhg_control.tc_motor.drivers.labview_inspection import LABVIEW_INSPECTION, LabviewInspectionMotor
 from hhg_control.tc_motor.scan_test import (
-    ENDURANCE, MOCK_FAULTS, MOTION_TESTS, RECOVERY_CHECK, TRANSPORT_COMPARE, run_motor_test,
+    ENDURANCE, MOTION_TESTS, RECOVERY_CHECK, TRANSPORT_COMPARE, run_motor_test,
 )
 from hhg_control.tc_motor.sequencer import MotionAborted
 
 
 @dataclass(frozen=True)
 class ConnectionSettings:
-    """Explicit connection selection; mock limits never become physical limits."""
+    """Connection chosen in the window. An empty ``resource`` (COM port) is refused."""
 
-    mode: str = "Mock"
     resource: str = ""
     axis: int = 1
     profile_path: str = ""
@@ -46,14 +45,6 @@ def create_sequencer(settings: ConnectionSettings):
     """Build an unconnected sequencer in the worker; physical imports are lazy."""
     from hhg_control.tc_motor.sequencer import MotorSequencer
 
-    if settings.mode == "Mock":
-        from hhg_control.tc_motor.drivers.mock import MockMotor
-
-        # This envelope exists only for the synthetic demonstration.
-        limits = MotorLimits(0, 10, 1, 2, 2)
-        return MotorSequencer(MockMotor(limits))
-    if settings.mode != "Physical":
-        raise ValueError("Unknown motor mode.")
     if not settings.resource.strip():
         raise ValueError("Enter the COM port before connecting.")
     from hhg_control.tc_motor.drivers.smc100 import SMC100Motor, SafetyProfile
@@ -261,8 +252,7 @@ class MotorWorker(QThread):
         if operation == "connect":
             if self._sequencer is not None:
                 raise RuntimeError("Disconnect the existing session before connecting another.")
-            if args[0].mode == "Physical":
-                self.activity.emit("Serial transport: " + args[0].transport)
+            self.activity.emit("Serial transport: " + args[0].transport)
             seq = self._factory(args[0])
             self._connection_settings = args[0]
             self._logged_inspection_recovery = None
@@ -274,14 +264,13 @@ class MotorWorker(QThread):
             self.info_ready.emit(seq.connect())
             self.status_ready.emit(seq.snapshot())
             self._poll_faulted = False
-            if args[0].mode == "Physical":
-                settings = getattr(seq, "inspection_settings", {})
-                if settings:
-                    self.activity.emit("Inspected native controller settings: " + repr(settings))
-                stale = getattr(seq.driver, "stale_command_error_at_connect", None)
-                if stale:
-                    self.activity.emit(f"Inspected native controller settings: cleared an earlier command error "
-                                       f"code {stale!r} left by a previous program or session (not a stage fault).")
+            settings = getattr(seq, "inspection_settings", {})
+            if settings:
+                self.activity.emit("Inspected native controller settings: " + repr(settings))
+            stale = getattr(seq.driver, "stale_command_error_at_connect", None)
+            if stale:
+                self.activity.emit(f"Inspected native controller settings: cleared an earlier command error "
+                                   f"code {stale!r} left by a previous program or session (not a stage fault).")
         elif operation == "disconnect":
             released_unverified = False
             message = "Stopped and disconnected."
@@ -338,7 +327,7 @@ class MotorWorker(QThread):
             if profile_path and Path(args[0]).resolve() == Path(profile_path).resolve():
                 raise ValueError("Choose a report filename separate from the active safety profile.")
             report = self._sequencer.setup_report()
-            report["connection_request"] = asdict(self._connection_settings)
+            report["connection_request"] = {"mode": "Physical", **asdict(self._connection_settings)}
             save_setup_report(report, args[0])
             self.activity.emit("Setup report saved: " + str(args[0]))
         elif operation == "run_motor_test":
@@ -350,8 +339,6 @@ class MotorWorker(QThread):
                               and seq.is_connected and not self._poll_faulted and not seq.communication_uncertain)
             if kind == RECOVERY_CHECK:
                 test_seq = seq if live_ready else None
-            elif kind == MOCK_FAULTS:
-                test_seq = None
             elif kind == TRANSPORT_COMPARE:
                 # Opens its own short inspection-only sessions on each transport.
                 if seq is not None:
@@ -359,7 +346,7 @@ class MotorWorker(QThread):
                 test_seq = None
             else:
                 test_seq = seq
-            if kind not in (MOCK_FAULTS, RECOVERY_CHECK, TRANSPORT_COMPARE):
+            if kind not in (RECOVERY_CHECK, TRANSPORT_COMPARE):
                 if seq is None or settings.transport != LABVIEW_INSPECTION or not seq.is_connected:
                     raise MotorSafetyError("Connect in TC motor test mode first.")
                 if self._poll_faulted or seq.communication_uncertain:

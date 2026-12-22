@@ -18,7 +18,8 @@ import pytest
 pytest.importorskip("pytestqt")
 
 from hhg_control.camera.drivers.base_camera import ReadoutMode
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
+from tests.fakes.window import connect_window
 from hhg_control.camera.payload import combine_errors
 from hhg_control.camera.sequencer.capture_pipeline import ClosedFilePipeline, FileVerificationError
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
@@ -26,9 +27,9 @@ from hhg_control.gui.camera.camera_panel import CameraMainWindow
 from hhg_control.gui.camera.workers import ScanSequenceTask
 import hhg_control.gui.camera.camera_panel as camera_panel
 from hhg_control.scan.motor_scan import MotorScanPlan
-from hhg_control.scan.phase_tests import SIMULATED_SCAN_MOTOR_LIMITS
+from tests.fakes.motor import SIMULATED_SCAN_MOTOR_LIMITS
 from hhg_control.tc_motor.drivers.base import MotorError
-from hhg_control.tc_motor.drivers.mock import MockMotor
+from tests.fakes.motor import MockMotor
 from hhg_control.tc_motor.sequencer import MotorSequencer
 
 
@@ -218,7 +219,7 @@ def _connected_window(qtbot, tmp_path):
     window.spn_roi_x1.setValue(1056)
     window.spn_roi_y0.setValue(1052)
     window.spn_roi_y1.setValue(1108)
-    window._on_camera_connected(camera, True, 0.0)
+    connect_window(qtbot, window, camera)
     return window
 
 
@@ -236,6 +237,8 @@ def test_scan_error_offers_continue_and_finishes_in_the_same_folder(qtbot, tmp_p
     window.spn_num_steps.setValue(3)
     window.spn_start_val.setValue(5.0)
     window.spn_step_size.setValue(0.01)
+    monkeypatch.setattr(camera_panel.QMessageBox, "question",
+                        lambda *args, **kwargs: camera_panel.QMessageBox.StandardButton.Yes)
     original = _fail_move_to(window.motor, 5.02)
 
     window._toggle_measurement_scan()
@@ -248,6 +251,7 @@ def test_scan_error_offers_continue_and_finishes_in_the_same_folder(qtbot, tmp_p
     assert len(list(folder.glob("*.h5"))) == 2
 
     window.motor.driver.move_to = original  # the cause is fixed
+    qtbot.waitUntil(lambda: window.active_motor_task is None)
     window._toggle_measurement_scan()
     _wait_scan_idle(qtbot, window)
     assert window._paused_step is None

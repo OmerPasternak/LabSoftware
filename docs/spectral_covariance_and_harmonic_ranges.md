@@ -53,7 +53,7 @@ harmonic x windows. One saved frame also works. Select a reference that
 contains all harmonics of interest, normally BSV ON.
 
 The review graph colors the line itself: dark blue inside selected windows, light gray outside. There are no background strips.
-Only for positively identified saved mock-camera data, when the image has a clear vertical spectral trace, detection uses a zero-sum spatial projection to reject column-dependent background common to all rows. Cropped/flat traces fall back to a y sum. This affects detection only: the graph still displays the raw y-integrated spectrum, and saved pixels are unchanged. The detector then uses a rolling lower-quantile baseline, robust noise estimation,
+Detection uses the raw y-integrated spectrum that the graph displays; saved pixels are unchanged. The detector uses a rolling lower-quantile baseline, robust noise estimation,
 local prominence and noise-limited tails. It deliberately does not threshold
 relative to the strongest peak, which could remove weak even/half-integer peaks.
 Noise and overlapping tails prevent a guarantee of complete, noise-free windows.
@@ -164,30 +164,11 @@ Separate reference runs cannot reveal the ON signal/background covariance.
 Use the explicit `--raw-intensity` CLI flag for the integrated raw-ADU ratio
 `mean(S^2)/mean(S)^2`, where `S` is a harmonic window's total ADU per shot.
 
-## Plot windows and simulated spectrum
+## Plot windows
 
 The Python CLIs show plots by default. Pass `--no-show` to harmonic g² to
 save its plots without opening a window, or `--no-plot` to Pearson to
 skip the heatmap.
 
-Simulated acquisition now produces eleven separated spectral lines with unequal
-widths and spacings, a strength ratio exceeding 160:1, shot/read noise and a
-structured sloping background. This stresses weak-peak detection and covariance
-viewing. The simulation targets peak detection and display.
-
-The former full-height detector could mistake coherent background ripples for
-additional peaks: they grow with the number of summed rows while independent
-noise grows more slowly. Spatial background rejection addresses that source,
-without imposing a peak count of eleven. Test fixtures recover all eleven lines
-for full-height simulated references and averaged narrow ROIs. Very weak single
-shots can still miss a line. Spatial projection assumes a shared nonuniform
-vertical trace and uniform-in-y additive background; review tilted or changing
-trace shapes. The hidden sigma threshold is a robust detection heuristic, not
-an exact false-discovery probability.
-
-## Physical-data isolation
-
-Physical and unknown/legacy data always use the original y-summed detection
-path, with no spatial background rejection. The newer background projection is
-restricted to files recording both the known mock serial `MOCK-EDGE-5501` and an
-`EMULATOR` model. Both paths use the same peak review and odd-order anchor.
+The hidden sigma threshold is a robust detection heuristic, not an exact
+false-discovery probability.

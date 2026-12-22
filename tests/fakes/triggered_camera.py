@@ -28,11 +28,27 @@ import math
 import time
 from datetime import datetime, timedelta
 
-from .base_camera import TriggerMode
-from .mock_camera import MockPcoCamera
-from .pco_timestamp import EPOCH, TIMESTAMP_PIXELS, encode_bcd_timestamp
+import numpy as np
+
+from hhg_control.camera.drivers.base_camera import TriggerMode
+from hhg_control.camera.drivers.pco_timestamp import EPOCH, TIMESTAMP_PIXELS
+
+from .camera import MockPcoCamera
 
 SIMULATED_ROWS_PER_S = 455 * 128  # datasheet: 455 fps at 2560 x 128, USB 3.0 Global Shutter
+
+
+def encode_bcd_timestamp(counter: int, time_us: int) -> np.ndarray:
+    """Return the 14 uint16 pixel values the camera writes for ``counter`` and ``time_us``.
+
+    ``time_us`` is microseconds since 2000-01-01. Used by the simulated camera
+    only, to imitate what the sensor itself writes into row 0.
+    """
+    stamp = EPOCH + timedelta(microseconds=int(time_us))
+    digits = (f"{int(counter) % 10**8:08d}" + f"{stamp.year:04d}{stamp.month:02d}{stamp.day:02d}"
+              f"{stamp.hour:02d}{stamp.minute:02d}{stamp.second:02d}{stamp.microsecond:06d}")
+    pairs = [digits[i:i + 2] for i in range(0, len(digits), 2)]
+    return np.array([(int(p[0]) << 4) | int(p[1]) for p in pairs], dtype=np.uint16)
 
 
 class SimulatedTriggerCamera(MockPcoCamera):

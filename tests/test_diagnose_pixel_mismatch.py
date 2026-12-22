@@ -7,7 +7,7 @@ import h5py
 import numpy as np
 import pytest
 
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
 import hhg_control.camera.analysis.pixel_diagnosis as diagnose
 import scripts.diagnose_pixel_mismatch as cli

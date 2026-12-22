@@ -1,4 +1,4 @@
-"""Camera-window TC motor scans with the simulated camera and simulated motor."""
+"""Camera-window TC motor scans with the fake camera and the fake motor."""
 
 import json
 
@@ -8,14 +8,15 @@ import pytest
 pytest.importorskip("pytestqt")
 
 from hhg_control.camera.drivers.base_camera import TriggerMode
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
+from tests.fakes.window import connect_window
 from hhg_control.gui.camera.camera_panel import CameraMainWindow
 import hhg_control.gui.camera.camera_panel as camera_panel
 from hhg_control.tc_motor.lab_settings import MOTOR_SETTLE_S
 
 
 def _connected_window(qtbot, tmp_path):
-    """Window after a simulated camera connection; the simulated motor connects with it."""
+    """Window connected to the fake camera; the fake motor connects with it."""
     camera = MockPcoCamera()
     camera.connect()
     camera.set_exposure_time(0.001)
@@ -27,17 +28,22 @@ def _connected_window(qtbot, tmp_path):
     window.spn_roi_x1.setValue(1056)
     window.spn_roi_y0.setValue(1052)
     window.spn_roi_y1.setValue(1108)
-    window._on_camera_connected(camera, True, 0.0)
+    connect_window(qtbot, window, camera)
     return window
 
 
-def test_motor_connects_with_camera_from_the_same_source(qtbot, tmp_path):
+def _disconnect_motor(qtbot, window):
+    window._disconnect_motor()
+    qtbot.waitUntil(lambda: window.motor is None and window.active_motor_task is None, timeout=5000)
+
+
+def test_motor_connects_with_camera(qtbot, tmp_path):
     window = _connected_window(qtbot, tmp_path)
-    assert window.motor is not None and window._motor_source == "simulated"
+    assert window.motor is not None
     assert window.lbl_motor_status.text() == "5.0000"
     assert not window.btn_motor_connect.isEnabled()  # retry only after a failed connection
     window._on_camera_disconnected()
-    assert window.motor is None
+    qtbot.waitUntil(lambda: window.motor is None and window.active_motor_task is None, timeout=5000)
 
 
 def _wait_motor_idle(qtbot, window):
@@ -75,8 +81,7 @@ def test_motor_target_box_is_limited_to_the_motor_limits(qtbot, tmp_path):
 
 def test_motor_move_controls_need_a_connected_idle_motor(qtbot, tmp_path):
     window = _connected_window(qtbot, tmp_path)
-    window._disconnect_motor()
-    assert window.motor is None
+    _disconnect_motor(qtbot, window)
     for control in window._motor_move_controls:
         assert not control.isEnabled()
     assert window.lbl_motor_state.text().startswith("Not connected")
@@ -122,8 +127,15 @@ def test_disconnect_waits_for_a_running_manual_move(qtbot, tmp_path):
     assert "Disconnect waits" in window.txt_activity_log.toPlainText()
 
 
-def test_motor_scan_saves_readbacks_in_a_folder_named_after_the_measurement(qtbot, tmp_path):
+def test_motor_scan_saves_readbacks_in_a_folder_named_after_the_measurement(qtbot, tmp_path, monkeypatch):
     window = _connected_window(qtbot, tmp_path)
+    questions = []
+
+    def answer(*args, **kwargs):
+        questions.append(args[2])
+        return camera_panel.QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(camera_panel.QMessageBox, "question", answer)
     window.cmb_scan_axis.setCurrentIndex(window.cmb_scan_axis.findData("tc_motor"))
     assert window.txt_scan_param.isReadOnly()
     window.txt_file_header.setText("Delay scan A")
@@ -134,22 +146,36 @@ def test_motor_scan_saves_readbacks_in_a_folder_named_after_the_measurement(qtbo
     for expected_folder in ("Delay_scan_A", "Delay_scan_A_2"):
         window._toggle_measurement_scan()
         qtbot.waitUntil(lambda: window.active_scan_task is None and window._scan_preview_timer.isActive() is False
-                        and window.lbl_scan_progress.text().startswith("Scan Progress: Completed"), timeout=30000)
+                        and window.active_motor_task is None and window.lbl_scan_progress.text().startswith("Scan Progress: Completed"), timeout=30000)
         folder = tmp_path / expected_folder
         files = sorted(folder.glob("*.h5"))
         assert len(files) == 3, list(tmp_path.rglob("*"))
         with h5py.File(files[-1], "r") as h5f:
             assert h5f.attrs["motor_setpoint_mm"] == pytest.approx(5.02)
             assert h5f.attrs["motor_settle_s"] == MOTOR_SETTLE_S  # one lab-wide value, not a GUI field
+            assert h5f.attrs["motor_source"] == "physical"
             assert h5f.attrs["motor_position_after_acquisition_mm"] == pytest.approx(5.02, abs=1e-3)
         window.lbl_scan_progress.setText("")
     assert window.txt_activity_log.toPlainText().count("[MOTOR] Step") == 6
     assert window.lbl_motor_status.text() == "5.0200"
+    assert len(questions) == 2 and "will move from 5.0000 mm to 5.0000 mm" in questions[0]
+
+
+def test_motor_scan_needs_a_yes_before_any_motion(qtbot, tmp_path, monkeypatch):
+    window = _connected_window(qtbot, tmp_path)
+    monkeypatch.setattr(camera_panel.QMessageBox, "question",
+                        lambda *args, **kwargs: camera_panel.QMessageBox.StandardButton.No)
+    window.motor.driver.move_to = lambda _target: pytest.fail("moved without confirmation")
+    window.cmb_scan_axis.setCurrentIndex(window.cmb_scan_axis.findData("tc_motor"))
+    window.spn_start_val.setValue(6.0)
+    window._toggle_measurement_scan()
+    assert window.active_scan_task is None and not list(tmp_path.rglob("*.h5"))
+    assert "cancelled before any motion" in window.txt_activity_log.toPlainText()
 
 
 def test_motor_axis_without_motor_is_blocked_before_recording(qtbot, tmp_path, monkeypatch):
     window = _connected_window(qtbot, tmp_path)
-    window._disconnect_motor()
+    _disconnect_motor(qtbot, window)
     warnings = []
     monkeypatch.setattr(camera_panel.QMessageBox, "warning", lambda *args: warnings.append(args[2]))
     window.cmb_scan_axis.setCurrentIndex(window.cmb_scan_axis.findData("tc_motor"))
@@ -201,7 +227,7 @@ def test_settle_test_button_reports_a_recommendation(qtbot, tmp_path, monkeypatc
     assert dialog.btn_settle.text() == "Stop settle test"
     qtbot.waitUntil(lambda: window.active_motor_task is None
                     and "Recommended settle time" in dialog.lbl_result.text(), timeout=30000)
-    assert "0.00 s" in dialog.lbl_result.text()  # the simulated stage does not ring
+    assert "0.00 s" in dialog.lbl_result.text()  # the fake stage does not ring
     assert list((tmp_path / "settle_time_tests").glob("settle_test_*.json"))
     assert dialog.btn_settle.text() == "Find settle time"
     assert window.active_scan_task is None
@@ -212,7 +238,7 @@ def test_tests_dialog_has_one_tab_per_test(qtbot, tmp_path):
     window._open_scan_phase_tests()
     dialog = window._phase_dialog
     assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == [
-        "1. Offline check", "2. ROI speed", "3. Benchmark", "4. Motor settle", "5. Saved data",
+        "1. ROI speed", "2. Benchmark", "3. Motor settle", "4. Saved data",
         "Disk speed", "Triggered ROI"]
     assert dialog.chk_free.isChecked() and not dialog.chk_triggered.isChecked()
 

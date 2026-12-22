@@ -28,7 +28,9 @@ file; it holds lasting rules only.
    rejection in the acquisition payload, including for performance. Analysis
    and preview work on separate copies and never feed back into raw data.
    Follow [the raw-data policy](docs/raw_data_integrity_policy.md).
-2. **Never command real hardware yourself.** Build and test against mocks. The
+2. **Never command real hardware yourself.** Build and test against the
+   fakes in `tests/fakes/`: GO and Connect in either window open the real
+   instruments. Never weaken the guard in the root `conftest.py`. The
    student runs hardware tests from a written checklist. Code that commands
    stages, shutters, high voltage or gas needs the student's review before it
    reaches the lab.
@@ -47,7 +49,7 @@ file; it holds lasting rules only.
 
 ```text
 src/hhg_control/
-  camera/       drivers/ (abstract, PCO, mock) · sequencer/ (acquisition,
+  camera/       drivers/ (abstract, PCO) · sequencer/ (acquisition,
                 buffering, integrity, writing) · analysis/ (read-only)
   gui/          instrument windows
   tc_motor/     self-contained motor feature: drivers/, sequencer.py,
@@ -56,6 +58,7 @@ src/hhg_control/
   safe_io.py · project_paths.py
 src/HHG analysis/   offline analysis app (import name hhg_control.hhg_analysis)
 tests/              offline test suite (motor tests live in tc_motor/tests/)
+  fakes/            fake camera and motor, used by tests only
 scripts/, application tests/   lab and diagnostic scripts; several talk to hardware
 ```
 
@@ -71,7 +74,8 @@ Full map: [docs/project_layout.md](docs/project_layout.md).
 - Instruments are **Actuators** (`move_to`, `get_position`, `is_moving`, `stop`,
   `home`) or **Detectors** (`acquire`, `set_exposure`, `get_data`). Sequencers
   depend on these abstractions, never on vendor classes.
-- Every driver has a mock with an identical interface.
+- Every driver has a fake with an identical interface in `tests/fakes/`. The
+  program (`src/`, `scripts/`) never uses it: there is no simulated mode.
 - Units at interfaces: position mm, delay fs, time s, wavelength nm, energy eV,
   voltage V. Never raw motor steps.
 - Lab-wide constants have one source: the motor settle time (`MOTOR_SETTLE_S`)
@@ -80,7 +84,7 @@ Full map: [docs/project_layout.md](docs/project_layout.md).
 - Prefer PyVISA for instrument communication; use a vendor SDK only when needed.
 - A new instrument follows the `instrument-driver-scaffolder` skill: audit the
   LabVIEW VI and the bus, check PyMoDAQ/PyMeasure/QCoDeS first, write a base
-  class with limit validation, then the mock, then the physical driver.
+  class with limit validation, then the fake in `tests/fakes/`, then the driver.
 - New software must run alongside LabVIEW per experiment type; never require a
   full cutover.
 
@@ -127,8 +131,8 @@ MATLAB-backed tests need a refreshed `PATH` first; see
 
 ## Definition of done
 
-1. A mock counterpart exists.
-2. At least one offline test exercises it against the mock.
+1. A fake counterpart exists in `tests/fakes/`.
+2. At least one offline test exercises it against the fake.
 3. Docstrings explain units and non-obvious hardware behaviour.
 4. It is committed with a clear message.
 

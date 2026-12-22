@@ -185,12 +185,12 @@ def _run(title: str, module_name: str):
 
 
 def camera():
-    """hhg-camera.exe: the camera window (starts with the simulated camera)."""
+    """hhg-camera.exe: the camera window (starts disconnected; GO connects the camera)."""
     return _run("HHG Camera", "hhg_control.gui.camera.camera_panel")
 
 
 def tc_motor():
-    """hhg-tc-motor.exe: the TC motor window (starts disconnected, in Mock mode)."""
+    """hhg-tc-motor.exe: the TC motor window (starts disconnected)."""
     return _run("TC Motor", "hhg_control.tc_motor.gui.motor_panel")
 
 

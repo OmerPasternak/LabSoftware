@@ -1,7 +1,7 @@
 import pytest
 import h5py
 import numpy as np
-from hhg_control.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.drivers.base_camera import TriggerMode
 from hhg_control.sequencer.scan_manager import CameraScanManager
 

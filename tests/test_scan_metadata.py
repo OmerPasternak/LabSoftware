@@ -5,10 +5,10 @@ import h5py
 import numpy as np
 import pytest
 
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
 from hhg_control.scan.motor_scan import MotorScanPlan, run_motor_camera_scan
-from hhg_control.scan.phase_tests import SIMULATED_SCAN_MOTOR_LIMITS
+from tests.fakes.motor import SIMULATED_SCAN_MOTOR_LIMITS
 from hhg_control.scan.scan_metadata import (
     FIELD_KEYS,
     SCAN_METADATA_FIELDS,
@@ -19,7 +19,7 @@ from hhg_control.scan.scan_metadata import (
     scan_metadata_attrs,
     write_scan_metadata_sidecar,
 )
-from hhg_control.tc_motor.drivers.mock import MockMotor
+from tests.fakes.motor import MockMotor
 from hhg_control.tc_motor.sequencer import MotorSequencer
 
 VALUES = {
@@ -137,6 +137,7 @@ def test_motor_scan_files_carry_metadata_next_to_motor_readbacks(tmp_path):
 def _window(qtbot, tmp_path, **kwargs):
     pytest.importorskip("pytestqt")
     from hhg_control.gui.camera.camera_panel import CameraMainWindow
+    from tests.fakes.window import connect_window
 
     camera = MockPcoCamera()
     camera.connect()
@@ -149,7 +150,7 @@ def _window(qtbot, tmp_path, **kwargs):
     window.spn_roi_x1.setValue(1056)
     window.spn_roi_y0.setValue(1052)
     window.spn_roi_y1.setValue(1108)
-    window._on_camera_connected(camera, True, 0.0)
+    connect_window(qtbot, window, camera)
     return window
 
 

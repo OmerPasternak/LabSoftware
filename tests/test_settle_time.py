@@ -5,12 +5,12 @@ import math
 
 import pytest
 
-from hhg_control.scan.phase_tests import SIMULATED_SCAN_MOTOR_LIMITS
+from tests.fakes.motor import SIMULATED_SCAN_MOTOR_LIMITS
 from hhg_control.scan.settle_test import (
     SettleTestConfig, format_settle_result, measure_settle_time, save_settle_report,
 )
 from hhg_control.tc_motor.drivers.base import MotorSafetyError
-from hhg_control.tc_motor.drivers.mock import MockMotor
+from tests.fakes.motor import MockMotor
 from hhg_control.tc_motor.sequencer import MotionAborted, MotorSequencer
 
 

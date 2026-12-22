@@ -139,7 +139,7 @@ disk-test result it compared against (file and value).
 
 ## Offline testing
 
-Extend the mock camera, keeping its interface identical, to simulate an
+Extend the fake camera (`tests/fakes/`), keeping its interface identical, to simulate an
 external trigger: a pulse rate, a frame time that scales with ROI height, missed
 pulses when a frame is not finished, a missing trigger, and in-image timestamps.
 Test the following: pulse counting, ascending stop at first failure, ROI/trigger

@@ -157,7 +157,7 @@ def _record_parts(calls, record_call_s: float) -> dict[str, Any]:
     ``calls``: (layer, name, seconds) from the PCO driver. ``record_old_recorder_s``
     is stopping and deleting the previous step's recorder, ``record_init_s``
     allocating this step's FIFO buffers, ``record_unlogged_s`` the time no
-    vendor call reported (Python inside pco). NaN / "" when not measured (mock).
+    vendor call reported (Python inside pco). NaN / "" when not measured.
     """
     nan = float("nan")
     if not calls:

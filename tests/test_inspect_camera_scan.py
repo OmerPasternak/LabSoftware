@@ -6,7 +6,7 @@ import h5py
 import numpy as np
 import pytest
 
-from hhg_control.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.sequencer.scan_manager import CameraScanManager
 from scripts.inspect_camera_scan import main, read_frame_metadata, scan_files, summarize_step
 

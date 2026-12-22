@@ -9,7 +9,7 @@ import h5py
 from pathlib import Path
 
 from hhg_control.drivers.base_camera import BaseCamera
-from hhg_control.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.sequencer.scan_manager import CameraScanManager
 
 

@@ -93,8 +93,6 @@ class SavingTestTabs:
             return "Finish or cut the current measurement first: the test would compete with it for the drive."
         if mw.active_preview_task is not None:
             return "Wait for the current camera command to finish."
-        if self.dialog.offline_task is not None:
-            return "Wait for the offline check to finish: it writes to the same drive."
         return None
 
     def _refuse(self, title: str, message: str) -> bool:

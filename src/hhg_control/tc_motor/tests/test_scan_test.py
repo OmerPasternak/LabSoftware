@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from hhg_control.tc_motor import scan_test, sequencer
-from hhg_control.tc_motor.drivers.base import MotorLimits, MotorSafetyError
-from hhg_control.tc_motor.drivers.mock import MockMotor
-from hhg_control.tc_motor.scan_test import DWELLS, ENDURANCE, MOCK_FAULTS, PACE_MATRIX, STEP_SIZES, run_motor_test
+from hhg_control.tc_motor.drivers.base import MotorError, MotorLimits, MotorSafetyError
+from tests.fakes.motor import MockMotor
+from hhg_control.tc_motor.scan_test import DWELLS, ENDURANCE, PACE_MATRIX, STEP_SIZES, run_motor_test
 
 
 class FakeClockEvent(Event):
@@ -90,16 +90,68 @@ def test_endurance_uses_persistent_reads_and_reports_pacing(fake_clock, tmp_path
     assert json.loads(path.read_text(encoding="utf-8"))["endurance"]["verified_pairs"] == 4
 
 
-def test_acceptance_fault_button_workload_runs_without_physical_connection(tmp_path):
-    path = tmp_path / "faults.json"
-    run_motor_test(None, MOCK_FAULTS, seconds=300, poll_s=0.05, cycles=1, timeout_s=5, settle_s=0,
-                   cancel=Event(), path=path, progress=lambda _: None, on_position=lambda _: None)
-    report = json.loads(path.read_text(encoding="utf-8"))
-    assert report["outcome"] == "passed"
-    assert [case["case"] for case in report["mock_cases"]] == [
-        "before_dispatch", "after_dispatch", "moving", "arrival", "unverified_stop",
-    ]
-    assert all(case["passed"] for case in report["mock_cases"])
+class _FaultMotor(MockMotor):
+    """Fake that loses one reply at a specified motion checkpoint."""
+
+    def __init__(self, fault):
+        """Set a simulated position and an optional single STOP verification failure."""
+        super().__init__(MotorLimits(0, 10, 1, 2, 2), initial_position_mm=5)
+        self.fault = fault
+        self.fail_stop = fault == "unverified_stop"
+        self.dispatched = 0
+        self.stops = 0
+
+    def _lose_reply(self):
+        """Consume the injected fault so a later synthetic read can succeed."""
+        fault, self.fault = self.fault, None
+        raise MotorError(f"Synthetic lost reply: {fault}")
+
+    def move_to(self, target_mm):
+        """Inject loss before or just after one synthetic dispatch."""
+        if self.fault == "before_dispatch":
+            self._lose_reply()
+        super().move_to(target_mm)
+        self.dispatched += 1
+        if self.fault == "after_dispatch":
+            self._lose_reply()
+
+    def get_status(self):
+        """Inject loss during synthetic motion or at READY arrival."""
+        status = super().get_status()
+        fault = ("moving", "unverified_stop") if status.is_moving else ("arrival",)
+        if self.dispatched and self.fault in fault:
+            self._lose_reply()
+        return status
+
+    def stop(self):
+        """Record the commanded synthetic stop."""
+        self.stops += 1
+        if self.fail_stop:
+            self.fail_stop = False
+            raise MotorError("Synthetic STOP verification failed.")
+        super().stop()
+
+
+@pytest.mark.parametrize("fault", ["before_dispatch", "after_dispatch", "moving", "arrival", "unverified_stop"])
+def test_lost_reply_gives_no_measurement_no_repeated_move_and_one_stop(fault):
+    """A scan that loses a motor reply records nothing, never re-sends the move and latches STOP."""
+    motor = _FaultMotor(fault)
+    seq = sequencer.MotorSequencer(motor)
+    seq.connect()
+    measured = []
+    try:
+        with pytest.raises(MotorError) as caught:
+            seq.scan([5.1, 5.2], measured.append, timeout_s=2, cancel_event=Event())
+        assert str(caught.value).splitlines()[0] == f"Synthetic lost reply: {fault}"
+        stop_error = getattr(caught.value, "stop_cleanup_error", None)
+        if fault == "unverified_stop":
+            assert str(stop_error) == "Synthetic STOP verification failed."
+        else:
+            assert stop_error is None and not motor.get_status().is_moving
+        assert motor.dispatched == (0 if fault == "before_dispatch" else 1)
+        assert motor.stops == 1 and measured == [] and seq.stop_requested
+    finally:
+        seq.disconnect()
 
 
 def _run_recovery(seq, tmp_path):
@@ -115,9 +167,8 @@ def test_recovery_check_runs_offline_parts_without_a_connection(tmp_path):
     assert report["outcome"] == "passed"
     assert len(report["recovery_selftest"]) == 7
     assert all(case["passed"] for case in report["recovery_selftest"])
-    assert all(case["passed"] for case in report["mock_cases"])
     assert "skipped" in report["live"]
-    assert any("3/3 skipped" in message for message in messages)
+    assert any("2/2 skipped" in message for message in messages)
 
 
 def test_recovery_check_live_part_counts_recovered_replies(tmp_path, monkeypatch):

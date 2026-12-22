@@ -6,11 +6,12 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PyQt6.QtCore import QObject, QEvent
+from PyQt6.QtCore import QObject, QEvent, Qt
 from PyQt6.QtWidgets import QApplication, QLabel
 
 from hhg_control.drivers.base_camera import ReadoutMode
-from hhg_control.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
+from tests.fakes.window import connect_window
 from hhg_control.ui.camera.camera_panel import CameraMainWindow
 
 
@@ -209,8 +210,7 @@ def test_camera_controls_name_counts_and_show_exposure_range():
         window.close()
 
 
-def test_gui_connection_reflects_actual_mode_without_implicit_reboot(monkeypatch):
-    app = QApplication.instance() or QApplication([])
+def test_gui_connection_reflects_actual_mode_without_implicit_reboot(qtbot, monkeypatch):
     window = CameraMainWindow()
     camera = MockPcoCamera()
     camera.set_readout_mode(ReadoutMode.GLOBAL_SHUTTER)
@@ -218,7 +218,7 @@ def test_gui_connection_reflects_actual_mode_without_implicit_reboot(monkeypatch
     started = []
     monkeypatch.setattr(window, "_start_mode_change", lambda *args, **kwargs: started.append(args))
     try:
-        window._on_camera_connected(camera, True, 0.0)
+        connect_window(qtbot, window, camera)
         assert window.cmb_readout_mode.currentData() == ReadoutMode.GLOBAL_SHUTTER
         assert window.spn_exposure.maximum() == 100.0
         assert window.lbl_exposure.text() == "Exposure (ms, 0.5–100):"
@@ -228,8 +228,7 @@ def test_gui_connection_reflects_actual_mode_without_implicit_reboot(monkeypatch
         window.close()
 
 
-def test_gui_applies_mode_explicitly_selected_before_connection(monkeypatch):
-    app = QApplication.instance() or QApplication([])
+def test_gui_applies_mode_explicitly_selected_before_connection(qtbot, monkeypatch):
     window = CameraMainWindow()
     camera = MockPcoCamera()
     camera.connect()
@@ -237,47 +236,33 @@ def test_gui_applies_mode_explicitly_selected_before_connection(monkeypatch):
     monkeypatch.setattr(window, "_start_mode_change", lambda *args, **kwargs: started.append(args))
     try:
         window.cmb_readout_mode.setCurrentIndex(1)
-        window._on_camera_connected(camera, True, 0.0)
+        connect_window(qtbot, window, camera)
         assert started == [(ReadoutMode.GLOBAL_SHUTTER,)]
     finally:
         camera.close()
         window.close()
 
 
-def test_simulated_writer_memory_fits_8gb_and_physical_budget_is_preserved(qtbot, monkeypatch):
-    """Switching sources must restore the physical 16-GiB queue/reserve unchanged."""
-    from hhg_control.ui.camera.camera_panel import (
-        APPLICATION_WRITER_QUEUE_GIB, APPLICATION_WRITER_MEMORY_RESERVE_GIB,
-    )
-    from hhg_control.sequencer import capture_pipeline
-    monkeypatch.setattr(capture_pipeline, "available_physical_memory_bytes", lambda: 8 * 2**30)
+def test_writer_memory_budget_is_always_16_gib(qtbot):
+    """The queue and free-memory reserve are the lab PC's, before and after configuring them."""
     window = CameraMainWindow()
     qtbot.addWidget(window)
     manager = window.scan_manager
-    assert manager.writer_queue_byte_budget == 512 * 2**20
-    assert manager.writer_memory_reserve_bytes == 2 * 2**30
-    # Test the source identity used by connection and measurement setup. Driver
-    # type remains a mock, as it does in offline tests of the physical UI path.
-    for source in ("physical", "simulated", "physical"):
-        window._connected_source = source
+    for _ in range(2):
+        assert manager.writer_queue_byte_budget == 16 * 2**30
+        assert manager.writer_memory_reserve_bytes == 16 * 2**30
         window._configure_writer_memory()
-        if source == "simulated":
-            assert manager.writer_queue_byte_budget == 512 * 2**20
-            assert manager.writer_memory_reserve_bytes == 2 * 2**30
-            # Exercise the real full-sensor, long-scan preflight with only
-            # 8 GiB available; this constructs a lazy queue, no image stack.
-            # A recording source reads the camera configuration, so the mock
-            # must be connected, as it is before any real recording.
-            window.camera.connect()
-            source = capture_pipeline.BufferedCamera(
-                window.camera, 10000, 4, manager.writer_queue_byte_budget,
-                manager.writer_memory_reserve_bytes, lambda: None,
-            )
-            assert not source.expanded
-            assert source.capacity_bytes + source.working_bytes < 2 * 2**30
-        else:
-            assert manager.writer_queue_byte_budget == int(APPLICATION_WRITER_QUEUE_GIB * 2**30)
-            assert manager.writer_memory_reserve_bytes == int(APPLICATION_WRITER_MEMORY_RESERVE_GIB * 2**30)
-            assert APPLICATION_WRITER_QUEUE_GIB == 16.0
-            assert APPLICATION_WRITER_MEMORY_RESERVE_GIB == 16.0
     window.close()
+
+
+def test_window_opens_disconnected_and_a_stray_space_does_not_press_go(qtbot):
+    """GO connects the real instruments, so no button may hold the keyboard at start."""
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    assert not window.camera.is_connected and window.motor is None
+    assert not window.btn_disconnect.isEnabled()
+    focus = window.focusWidget()
+    assert focus is window.centralWidget()
+    qtbot.keyClick(focus, Qt.Key.Key_Space)
+    assert window.active_connect_task is None

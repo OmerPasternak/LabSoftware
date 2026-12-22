@@ -6,7 +6,6 @@ import pytest
 
 @pytest.mark.parametrize('old,new',[
     ('drivers.base_camera','camera.drivers.base_camera'),
-    ('drivers.mock_camera','camera.drivers.mock_camera'),
     ('drivers.pco_edge','camera.drivers.pco_edge'),
     ('sequencer.scan_manager','camera.sequencer.scan_manager'),
     ('sequencer.capture_pipeline','camera.sequencer.capture_pipeline'),

@@ -27,8 +27,8 @@ New scans default to uncompressed HDF5 to avoid a CPU bottleneck; optional gzip
 level 1 with shuffle remains available for slower scans. Both use schema 2.0,
 and the `storage_compression` root attribute records the chosen setting. Frames
 are acquired in bounded batches and passed to a bounded writer queue. A full
-queue pauses synthetic acquisition until storage catches up. A physical camera
-fails the step and retains a `.partial` file rather than silently dropping frames.
+queue pauses the replay sources used by benchmarks and tests until storage
+catches up. The camera fails the step and retains a `.partial` file rather than silently dropping frames.
 
 Root attributes include `schema_version`, `complete`, `frames_written`,
 `experiment_name`, `run_id`, `scan_step_index`, `scan_parameter_name`,
@@ -40,7 +40,7 @@ armed, so this can be slightly shorter than the value typed in the GUI, which is
 stored as `exposure_time_requested_s` (additive; older files lack it). The
 driver accepts a difference of at most 56 µs (two slow-scan line times). Each frame's JSON record also
 contains its timestamp source: the camera SDK when available, or an explicitly
-marked host/simulated fallback. A scan parameter's unit is currently part of
+marked host fallback (`host_fallback`). A scan parameter's unit is currently part of
 its display name, such as `Delay Stage (mm)`; a dedicated machine-readable
 unit field should be added before automated cross-instrument analysis.
 
@@ -146,7 +146,7 @@ attributes are added to every step file and are absent from label-only scans:
 | `motor_move_timeout_s`, `motor_arrival_tolerance_mm`, `motor_approach_*` | Settings used. Before the first recorded step the stage stops `motor_approach_mm` short of it, opposite the scan direction, so every point is approached from the same side. |
 | `motor_move_confirm_settle_s` | Move start → arrival confirmed and settled. |
 | `timing_motor_move_started_perf_ns`, `timing_motor_ready_perf_ns`, `timing_acquisition_finished_perf_ns` | PC `perf_counter` ns, the same clock as each frame's `host_frame_read_monotonic_ns`. |
-| `motor_source`, `motor_limits_json`, `motor_scan_plan_json` | Simulated or physical, the reviewed limits, and the whole scan plan. |
+| `motor_source`, `motor_limits_json`, `motor_scan_plan_json` | `physical` (files made with an earlier simulated mode say `simulated`), the reviewed limits, and the whole scan plan. |
 | `motor_post_check_error` | Present only if the readback after recording failed or showed a fault; the scan stops before the next move. |
 
 `hhg_control.scan.scan_report.summarize_motor_scan(paths)` reads only these

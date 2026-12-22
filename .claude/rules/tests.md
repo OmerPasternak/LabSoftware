@@ -9,6 +9,9 @@ paths:
 - CI installs only `.[test]`: no `pco`, no pyvisa, no hardware. Patch the module
   attribute the code uses, and also stub SDK imports, distribution-version
   lookups and device discovery reached by the test.
+- Fake instruments live in `tests/fakes/`. The root `conftest.py` blocks `pco`,
+  pyvisa and pyserial for every test, because the program only knows the real
+  instruments: never remove or bypass it.
 - Never assume `tmp_path` or the checkout is on C: (GitHub's runner uses D:).
   Mock drive identity and free space; keep real writes small and in temp
   folders.

@@ -8,7 +8,7 @@ import pytest
 
 import hhg_control.drivers.pco_edge as pco_edge
 from hhg_control.camera.drivers import camera_defaults
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
 from tests.test_pco_driver_contract import FakePcoCamera
 

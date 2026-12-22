@@ -14,8 +14,8 @@ import numpy as np
 import pytest
 
 from hhg_control.camera.drivers.base_camera import TriggerMode
-from hhg_control.camera.drivers.mock_triggered import SimulatedTriggerCamera
-from hhg_control.camera.drivers.pco_timestamp import decode_bcd_timestamp, encode_bcd_timestamp
+from tests.fakes.triggered_camera import SimulatedTriggerCamera, encode_bcd_timestamp
+from hhg_control.camera.drivers.pco_timestamp import decode_bcd_timestamp
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
 from hhg_control.scan import disk_speed, triggered_roi
 from hhg_control.scan.triggered_roi import (
@@ -300,6 +300,7 @@ def test_disk_test_refuses_without_free_space_and_sizes_from_ram(tmp_path, monke
 def _window(qtbot, tmp_path, camera):
     pytest.importorskip("pytestqt")
     from hhg_control.gui.camera.camera_panel import CameraMainWindow
+    from tests.fakes.window import connect_window
 
     window = CameraMainWindow()
     qtbot.addWidget(window)
@@ -308,7 +309,7 @@ def _window(qtbot, tmp_path, camera):
     window.spn_roi_x1.setValue(1056)
     window.spn_roi_y0.setValue(1052)
     window.spn_roi_y1.setValue(1108)
-    window._on_camera_connected(camera, True, 0.0)
+    connect_window(qtbot, window, camera)
     window._open_scan_phase_tests()
     return window, window._phase_dialog
 

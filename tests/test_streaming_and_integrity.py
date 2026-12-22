@@ -12,7 +12,7 @@ import hhg_control.sequencer.scan_manager as scan_manager_module
 
 from hhg_control.analysis.correlation import StreamingPixelG2, compute_g2_map
 from hhg_control.analysis.hdf5_io import iter_scan_step_frames
-from hhg_control.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.sequencer.scan_manager import (
     AcquisitionAborted,
     AcquisitionBackpressure,
@@ -109,7 +109,7 @@ def test_atomic_hdf5_schema_metadata_and_no_overwrite(tmp_path):
 
 def test_mock_scan_saves_more_than_ten_thousand_frames_in_batches(tmp_path, monkeypatch):
     """A long mock step is fully written without buffering its frames together."""
-    monkeypatch.setattr("hhg_control.drivers.mock_camera.time.sleep", lambda _: None)
+    monkeypatch.setattr("tests.fakes.camera.time.sleep", lambda _: None)
     camera = MockPcoCamera()
     camera.connect()
     camera.set_roi((0, 1072, 64, 1088))

@@ -1,4 +1,4 @@
-"""Launch the independent motor window with mock mode selected."""
+"""Launch the independent motor window; it starts disconnected."""
 
 from .motor_panel import main
 

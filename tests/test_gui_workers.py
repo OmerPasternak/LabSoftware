@@ -1,5 +1,7 @@
 """Qt lifecycle tests, enabled when the pytest-qt development extra is installed."""
 
+import threading
+
 import pytest
 import numpy as np
 from types import SimpleNamespace
@@ -7,7 +9,8 @@ from PyQt6.QtCore import Qt
 
 pytest.importorskip("pytestqt")
 
-from hhg_control.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
+from tests.fakes.window import connect_window, fake_scan_motor
 from hhg_control.drivers.base_camera import TriggerMode
 from hhg_control.sequencer.scan_manager import CameraScanManager
 from hhg_control.ui.camera.camera_panel import CameraMainWindow
@@ -80,8 +83,8 @@ def test_measurement_log_reports_complete_scan_duration(qtbot, tmp_path):
         timeout=10000,
     )
     log = window.txt_activity_log.toPlainText()
-    assert "[SCAN START][SIMULATED]" in log
-    assert "[SCAN COMPLETE][SIMULATED]" in log
+    assert "[SCAN START][PHYSICAL]" in log
+    assert "[SCAN COMPLETE][PHYSICAL]" in log
     assert "All 2 steps saved to disk. Measurement duration:" in log
     assert len(list(tmp_path.rglob("*.h5"))) == 2
     window.close()
@@ -158,7 +161,7 @@ def test_external_trigger_checkbox_applies_and_reads_back_mock_mode(qtbot, tmp_p
     qtbot.addWidget(window)
     window.scan_manager.set_storage_dir(tmp_path)
     window.txt_storage_dir.setText(str(tmp_path))
-    window._on_camera_connected(camera, True, 0.0)
+    connect_window(qtbot, window, camera)
     window.spn_roi_x0.setValue(800)
     window.spn_roi_x1.setValue(1056)
     window.spn_roi_y0.setValue(1052)
@@ -189,7 +192,7 @@ def test_external_trigger_change_pauses_and_resumes_mock_live_view(qtbot, tmp_pa
     camera.set_roi((800, 1052, 1056, 1108))
     window = CameraMainWindow()
     qtbot.addWidget(window)
-    window._on_camera_connected(camera, True, 0.0)
+    connect_window(qtbot, window, camera)
     window.scan_manager.set_storage_dir(tmp_path)
     window._start_live()
     qtbot.waitUntil(lambda: window._frame_count >= 1, timeout=3000)
@@ -491,7 +494,6 @@ def test_gui_reuses_plot_artists_and_frame_metadata_roi(qtbot, monkeypatch):
     """Live repaint avoids camera calls on the GUI thread and plot rebuilds."""
     window = CameraMainWindow()
     qtbot.addWidget(window)
-    assert window.camera._dark_bank is None
 
     def unexpected_camera_call():
         raise AssertionError("GUI rendering queried the camera")
@@ -720,12 +722,12 @@ def test_running_button_is_status_only_and_stop_ends_live(qtbot, tmp_path):
     qtbot.waitUntil(lambda: window.active_live_task is None, timeout=4000)
     assert not window._is_live_active
     assert window.scan_manager.state == "IDLE"
-    assert window.cmb_camera_source.isEnabled()
+    assert window.btn_disconnect.isEnabled()
     window.close()
 
 
-def test_source_can_switch_after_stop_without_touching_real_hardware(qtbot, monkeypatch, tmp_path):
-    """Changing source closes the old mock, then GO connects the chosen fake source."""
+def test_disconnect_button_releases_camera_and_motor_and_go_reconnects(qtbot, monkeypatch, tmp_path):
+    """Disconnect frees both instruments without closing the window; GO uses the lab serial."""
     from hhg_control.drivers import pco_edge
 
     class FakePhysicalCamera(MockPcoCamera):
@@ -736,37 +738,92 @@ def test_source_can_switch_after_stop_without_touching_real_hardware(qtbot, monk
     monkeypatch.setattr(pco_edge, "PcoEdgeCamera", FakePhysicalCamera)
     window = CameraMainWindow()
     qtbot.addWidget(window)
-    window.camera = MockPcoCamera()
-    window.camera.connect()
-    window.camera.set_roi((800, 980, 1056, 1180))
-    window.scan_manager = CameraScanManager(window.camera, tmp_path)
-    window._connected_source = "simulated"
-    window._start_live()
-    qtbot.waitUntil(lambda: window._frame_count >= 2, timeout=4000)
-    original = window.camera
+    window.txt_storage_dir.setText(str(tmp_path))
+    assert not window.btn_disconnect.isEnabled()
 
+    def go():
+        window.btn_go.click()
+        qtbot.waitUntil(lambda: window._is_live_active and window._frame_count >= 1 and window.motor is not None
+                        and window.active_motor_task is None, timeout=8000)
+        assert not window.btn_disconnect.isEnabled()  # STOP live view first
+        window._on_disconnect_clicked()
+        assert window.camera.is_connected and window.active_disconnect_task is None
+
+    go()
+    camera, motor = window.camera, window.motor
+    assert isinstance(camera, FakePhysicalCamera) and camera.requested_serial == "61008541"
+    assert "Connected to physical" in window.txt_activity_log.toPlainText()
     window.btn_stop.click()
     qtbot.waitUntil(lambda: window.active_live_task is None, timeout=4000)
-    window.cmb_camera_source.setCurrentIndex(1)
-    qtbot.waitUntil(lambda: window.active_disconnect_task is None, timeout=4000)
-    assert not original.is_connected
-    assert window._image_artist is None
-    assert window.cmb_camera_source.currentData() == "physical"
+    assert window.btn_disconnect.isEnabled()
 
-    window.btn_go.click()
-    qtbot.waitUntil(lambda: window._is_live_active and window._connected_source == "physical", timeout=4000)
-    assert isinstance(window.camera, FakePhysicalCamera)
-    assert window.camera.requested_serial == "61008541"
+    window.btn_disconnect.click()
+    qtbot.waitUntil(lambda: window.active_disconnect_task is None and window.active_motor_task is None, timeout=4000)
+    assert not camera.is_connected and not motor.is_connected
+    assert window.motor is None and not window.camera.is_connected
+    assert window._image_artist is None  # nothing on screen looks live
+    assert not window.btn_disconnect.isEnabled() and window.btn_go.isEnabled()
+
+    go()
+    assert window.camera is not camera and window.camera.is_connected
     window.btn_stop.click()
     qtbot.waitUntil(lambda: window.active_live_task is None, timeout=4000)
+    window.close()
 
-    window.cmb_camera_source.setCurrentIndex(0)
-    qtbot.waitUntil(lambda: window.active_disconnect_task is None, timeout=4000)
-    window.btn_go.click()
-    qtbot.waitUntil(lambda: window._is_live_active and window._connected_source == "simulated", timeout=4000)
-    assert type(window.camera) is MockPcoCamera
-    window.btn_stop.click()
-    qtbot.waitUntil(lambda: window.active_live_task is None, timeout=4000)
+
+def test_disconnect_while_the_motor_is_connecting_still_releases_it(qtbot, monkeypatch):
+    """Disconnect must free COM21 even when the motor connection has not finished yet."""
+    may_connect, connected = threading.Event(), []
+
+    def slow_motor():
+        assert may_connect.wait(5)
+        connected.append(fake_scan_motor())
+        return connected[-1]
+
+    monkeypatch.setattr(camera_panel, "create_scan_motor", slow_motor)
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    camera = MockPcoCamera()
+    camera.connect()
+    try:
+        window._on_camera_connected(camera, 0.0)
+        window._refresh_disconnect_button()
+        window.btn_disconnect.click()
+        qtbot.waitUntil(lambda: not window.camera.is_connected and window.active_disconnect_task is None, timeout=4000)
+        assert window.active_motor_task is not None
+    finally:
+        may_connect.set()
+    qtbot.waitUntil(lambda: bool(connected) and window.active_motor_task is None, timeout=4000)
+    assert window.motor is None and not connected[0].is_connected
+    window.close()
+
+
+def test_go_while_the_motor_is_being_released_connects_it_again(qtbot, monkeypatch):
+    """GO right after Disconnect ends with camera and motor connected, whichever finishes first."""
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    first, second = MockPcoCamera(), MockPcoCamera()
+    first.connect()
+    second.connect()
+    connect_window(qtbot, window, first)
+    old_motor, may_release = window.motor, threading.Event()
+    release = old_motor.disconnect
+
+    def slow_release():
+        assert may_release.wait(5)
+        return release()
+
+    monkeypatch.setattr(old_motor, "disconnect", slow_release)
+    try:
+        window._refresh_disconnect_button()
+        window.btn_disconnect.click()
+        qtbot.waitUntil(lambda: not window.camera.is_connected and window.active_disconnect_task is None, timeout=4000)
+        window._on_camera_connected(second, 0.0)
+        assert window.active_motor_task is not None  # the release is still running
+    finally:
+        may_release.set()
+    qtbot.waitUntil(lambda: not old_motor.is_connected and window.active_motor_task is None, timeout=4000)
+    assert window.motor is not None and window.motor is not old_motor and window.motor.is_connected
     window.close()
 
 
@@ -878,7 +935,7 @@ def test_sampled_metrics_are_labeled_and_saturation_remains_exact(qtbot):
     finally:window.close()
 
 
-@pytest.mark.parametrize('changed',['unchanged','exposure','trigger','mode','roi','source','frames','grid','output'])
+@pytest.mark.parametrize('changed',['unchanged','exposure','trigger','mode','roi','frames','grid','output'])
 def test_paused_run_identity_tracks_acquisition_contract(qtbot,tmp_path,monkeypatch,changed):
     from hhg_control.drivers.base_camera import ReadoutMode
     class Signal:
@@ -891,7 +948,7 @@ def test_paused_run_identity_tracks_acquisition_contract(qtbot,tmp_path,monkeypa
         def start(self):pass
     camera=MockPcoCamera();camera.connect();camera.set_roi((0,0,64,16))
     window=CameraMainWindow();qtbot.addWidget(window);window.camera=camera
-    window.scan_manager=CameraScanManager(camera,tmp_path);window._connected_source='simulated'
+    window.scan_manager=CameraScanManager(camera,tmp_path)
     window.txt_storage_dir.setText(str(tmp_path));window.spn_num_steps.setValue(3)
     for spin,value in ((window.spn_roi_x0,0),(window.spn_roi_y0,0),(window.spn_roi_x1,64),(window.spn_roi_y1,16)):
         spin.setValue(value)
@@ -903,7 +960,6 @@ def test_paused_run_identity_tracks_acquisition_contract(qtbot,tmp_path,monkeypa
     if changed=='mode':camera._readout_mode=ReadoutMode.GLOBAL_SHUTTER
     if changed=='roi':
         camera.set_roi((0,16,64,32));window.spn_roi_y0.setValue(16);window.spn_roi_y1.setValue(32)
-    if changed=='source':window._connected_source='physical'
     if changed=='frames':window.spn_frames.setValue(window.spn_frames.value()+1)
     if changed=='grid':window.spn_start_val.setValue(window.spn_start_val.value()+1)
     if changed=='output':window.txt_storage_dir.setText(str(tmp_path/'other'))
@@ -984,7 +1040,7 @@ def test_round_trip_shutter_preserves_all_editable_gui_settings(qtbot, tmp_path)
     camera.set_external_trigger_input_enabled(True)
     window = CameraMainWindow()
     qtbot.addWidget(window)
-    window._on_camera_connected(camera, True, 0)
+    connect_window(qtbot, window, camera)
     window.txt_storage_dir.setText(str(tmp_path))
     window.txt_file_header.setText("preserve_settings")
     window.txt_scan_param.setText("delay fs")
@@ -1002,7 +1058,7 @@ def test_round_trip_shutter_preserves_all_editable_gui_settings(qtbot, tmp_path)
         spins = [w for w in window.findChildren(QAbstractSpinBox)]
         edits = [w for w in window.findChildren(QLineEdit) if not isinstance(w.parentWidget(), QAbstractSpinBox)]
         return ([w.value() for w in spins], [w.text() for w in edits],
-                window.chk_external_trigger.isChecked(), window.cmb_camera_source.currentData(),
+                window.chk_external_trigger.isChecked(),
                 window.axis.get_xlim(), window.axis.get_ylim())
     original = snapshot()
     try:

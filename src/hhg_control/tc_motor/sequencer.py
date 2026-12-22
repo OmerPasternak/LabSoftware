@@ -166,8 +166,6 @@ class MotorSequencer:
                 "transport": dict(getattr(self.driver, "transport_details", {})),
                 "settings_source": "Last connection/preflight readbacks; not re-queried for export.",
                 "units_note": (
-                    "Mock values are synthetic mechanical mm."
-                    if info.simulation else
                     "Native settings/position are controller units. SU readback alone does not prove mm; "
                     "position_mm is populated only after the reviewed profile matches."
                 ),

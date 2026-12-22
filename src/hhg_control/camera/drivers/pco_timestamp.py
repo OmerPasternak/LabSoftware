@@ -1,4 +1,4 @@
-"""PCO binary (BCD) in-image timestamp: encode for the mock, decode for analysis.
+"""PCO binary (BCD) in-image timestamp: decode for analysis.
 
 With the binary timestamp on, the pco.edge overwrites the first 14 pixels of
 row 0 of every image with BCD digits, two per pixel (tens in the high nibble,
@@ -26,19 +26,6 @@ import numpy as np
 
 TIMESTAMP_PIXELS = 14
 EPOCH = datetime(2000, 1, 1)
-
-
-def encode_bcd_timestamp(counter: int, time_us: int) -> np.ndarray:
-    """Return the 14 uint16 pixel values the camera writes for ``counter`` and ``time_us``.
-
-    ``time_us`` is microseconds since 2000-01-01. Used by the simulated camera
-    only, to imitate what the sensor itself writes into row 0.
-    """
-    stamp = EPOCH + timedelta(microseconds=int(time_us))
-    digits = (f"{int(counter) % 10**8:08d}" + f"{stamp.year:04d}{stamp.month:02d}{stamp.day:02d}"
-              f"{stamp.hour:02d}{stamp.minute:02d}{stamp.second:02d}{stamp.microsecond:06d}")
-    pairs = [digits[i:i + 2] for i in range(0, len(digits), 2)]
-    return np.array([(int(p[0]) << 4) | int(p[1]) for p in pairs], dtype=np.uint16)
 
 
 def decode_bcd_timestamp(pixels) -> tuple[int, int] | None:

@@ -709,7 +709,7 @@ def test_shutter_reboot_restores_settings_and_raw_image(monkeypatch, fault, auto
 
 
 def test_mock_round_trip_shutter_preserves_user_settings(tmp_path, qtbot):
-    from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+    from tests.fakes.camera import MockPcoCamera
     from hhg_control.camera.sequencer.scan_manager import CameraScanManager
     from hhg_control.gui.camera.workers import CameraModeTask
     class TinyMock(MockPcoCamera):

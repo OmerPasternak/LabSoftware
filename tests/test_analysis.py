@@ -7,7 +7,7 @@ Beam-profiling maths is checked exactly in test_handoff_regressions.py.
 import numpy as np
 
 from hhg_control.camera.analysis import get_scan_metadata, load_full_scan, load_scan_step
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
 
 

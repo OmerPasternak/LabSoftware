@@ -142,7 +142,7 @@ Another AI agent (Codex) wrote the code. It runs, and its offline test suite pas
 
 **C9. Mock and fake fidelity.**
 - **Where:**
-  - `MockPcoCamera.can_pause_acquisition` is `True`, so the mock never produces backpressure failures.
+  - `MockPcoCamera.can_pause_acquisition` (`tests/fakes/camera.py`) is `True`, so the mock never produces backpressure failures.
   - It never produces frame-ID gaps, FIFO overflow, SDK timeouts or recorder errors.
   - The PCO fakes in `tests/test_pco_driver_contract.py` encode the original author's assumptions about the SDK.
 - **What to do:**
@@ -255,7 +255,7 @@ Another AI agent (Codex) wrote the code. It runs, and its offline test suite pas
   - Settings can't change mid-session without this program noticing, because the exclusive VISA lock blocks other programs.
 
 **M7. Mock realism.**
-- **Where:** `tc_motor/drivers/mock.py`.
+- **Where:** `tests/fakes/motor.py`.
 - **What to do:** add deceleration time after ST, NOT REFERENCED and DISABLE states, TE errors, I/O timeouts and stale replies, encoder rounding, settle ringing, and backlash. The sequencer's fault, settle and overshoot paths then actually get exercised.
 
 ## Phase 3: Analysis

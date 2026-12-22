@@ -1,8 +1,8 @@
 """The camera window shows the real shutter mode, and connecting never fails because of it.
 
 The camera keeps its shutter mode when the program closes, so the next session
-may find it in either mode. No hardware: the PCO driver class and the motor are
-replaced by fakes.
+may find it in either mode. No hardware: the PCO driver class is replaced here,
+the motor in ``conftest.py``.
 """
 
 import pytest
@@ -11,8 +11,8 @@ from PyQt6.QtWidgets import QMessageBox
 
 from hhg_control.camera.drivers import pco_edge
 from hhg_control.camera.drivers.base_camera import ReadoutMode
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
 from hhg_control.gui.camera.camera_panel import CameraMainWindow
+from tests.fakes.camera import MockPcoCamera
 
 ROLLING, GLOBAL = ReadoutMode.ROLLING_SHUTTER, ReadoutMode.GLOBAL_SHUTTER
 
@@ -38,7 +38,6 @@ def lab(qtbot, monkeypatch, tmp_path):
             LabCamera.mode = mode
 
     monkeypatch.setattr(pco_edge, "PcoEdgeCamera", LabCamera)
-    monkeypatch.setattr(CameraMainWindow, "_connect_motor", lambda self, source: None)
     messages = []
     for kind in ("information", "warning"):
         monkeypatch.setattr(QMessageBox, kind, lambda _parent, title, text, *a: messages.append((title, text)))
@@ -51,7 +50,6 @@ def lab(qtbot, monkeypatch, tmp_path):
             settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
             window = CameraMainWindow(metadata_settings=settings)
             qtbot.addWidget(window, before_close_func=self.close)
-            window.cmb_camera_source.setCurrentIndex(window.cmb_camera_source.findData("physical"))
             window.txt_storage_dir.setText(str(tmp_path / "scan"))
             for box, value in ((window.spn_roi_x0, 800), (window.spn_roi_x1, 1056),
                                (window.spn_roi_y0, 1052), (window.spn_roi_y1, 1108)):
@@ -65,8 +63,8 @@ def lab(qtbot, monkeypatch, tmp_path):
             self.wait_connected(window)
 
         def wait_connected(self, window):
-            qtbot.waitUntil(lambda: window.camera.is_connected and window.active_connect_task is None,
-                            timeout=5000)
+            qtbot.waitUntil(lambda: window.camera.is_connected and window.active_connect_task is None
+                            and window.active_motor_task is None, timeout=5000)
 
         def close(self, window):
             window.close()

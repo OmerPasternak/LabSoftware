@@ -16,6 +16,7 @@ from __future__ import annotations
 import csv
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -40,6 +41,49 @@ def _run_killing_tree(args, timeout):
                 pass
             raise
     return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+
+
+@pytest.fixture(autouse=True)
+def fake_tc_motor_in_the_camera_window(request, monkeypatch):
+    """The camera window connects the TC motor by itself: give it the fake one."""
+    if "qtbot" in request.fixturenames:  # the test may import the window only later
+        import hhg_control.gui.camera.camera_panel  # noqa: F401
+    panel = sys.modules.get("hhg_control.gui.camera.camera_panel")
+    if panel is not None:
+        from tests.fakes.window import fake_scan_motor
+
+        monkeypatch.setattr(panel, "create_scan_motor", fake_scan_motor)
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item):
+    """Let camera windows release camera and motor before pytest-qt deletes them.
+
+    Closing hands both releases to worker threads; Qt aborts the whole process if
+    a window is deleted while one still runs.
+    """
+    _finish_camera_windows()
+    yield
+
+
+def _finish_camera_windows(timeout_s: float = 5.0) -> None:
+    widgets = sys.modules.get("PyQt6.QtWidgets")
+    panel = sys.modules.get("hhg_control.gui.camera.camera_panel")
+    app = widgets.QApplication.instance() if widgets is not None else None
+    if app is None or panel is None:
+        return
+    windows = [w for w in app.topLevelWidgets() if isinstance(w, panel.CameraMainWindow)]
+    box = widgets.QMessageBox
+    with pytest.MonkeyPatch.context() as patch:
+        for kind in ("warning", "information", "question", "critical"):  # nobody is there to answer
+            patch.setattr(box, kind, lambda *args, **kwargs: box.StandardButton.No)
+        for window in windows:
+            window.close()
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline and any(
+                w.active_motor_task is not None or w.active_disconnect_task is not None for w in windows):
+            app.processEvents()
+            time.sleep(0.002)
 
 
 @pytest.fixture

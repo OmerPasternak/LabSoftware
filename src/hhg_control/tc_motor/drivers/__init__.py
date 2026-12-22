@@ -1,1 +1,1 @@
-"""Abstract, simulated, and physical motion drivers."""
+"""Abstract and physical motion drivers."""

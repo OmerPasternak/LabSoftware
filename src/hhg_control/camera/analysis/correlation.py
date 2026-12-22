@@ -73,7 +73,7 @@ def compute_g2_map(
     where <...> denotes temporal averaging across all acquired frames.
 
     Physical context (Quantum / Statistical Optics):
-        - Coherent light (Poissonian laser beam, as simulated in Mock camera):
+        - Coherent light (Poissonian laser beam):
           g^(2) = 1 + Var(I) / <I>^2 = 1 + 1/<I> ≈ 1.0 (for macroscopic counts).
         - Chaotic / Thermal light: g^(2)(0) = 2.0 (intensity bunching).
         - For nonnegative ADU intensity at epsilon=0 this moment ratio is >= 1.
@@ -120,7 +120,7 @@ def acquire_and_compute_g2(
     Acquire a sequence of frames from an active camera and compute the 2D g^(2) map.
 
     Args:
-        camera: Connected BaseCamera instance (or MockPcoCamera).
+        camera: Connected BaseCamera instance.
         num_frames: Number of frames to acquire for temporal averaging (default: 50).
         epsilon: Regularization parameter added to denominator (default: 0.0).
         background: Optional dark count pedestal or 2D background array to subtract.

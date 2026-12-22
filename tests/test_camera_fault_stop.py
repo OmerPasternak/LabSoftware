@@ -4,7 +4,7 @@ from threading import Event, get_ident
 
 import pytest
 
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
 from hhg_control.gui.camera.camera_panel import CameraMainWindow
 from hhg_control.gui.camera.workers import CameraExposureTask

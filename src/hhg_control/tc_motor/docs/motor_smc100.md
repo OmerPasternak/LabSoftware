@@ -5,7 +5,7 @@ an SMC100-family controller. Use the [development handoff](motor_development_han
 for the current investigation and the [serial evidence](motor_serial_evidence.md)
 for measured results and earlier comparisons.
 
-## Start in Mock mode
+## Start the window
 
 Double-click [run_TC_motor.vbs](../run_TC_motor.vbs) to open the GUI without a
 console. [run_TC_motor.bat](../run_TC_motor.bat) shows console output. From the
@@ -16,11 +16,10 @@ $env:PYTHONPATH = (Resolve-Path .\src).Path
 .\.venv\Scripts\python.exe -m hhg_control.tc_motor.gui
 ```
 
-The window starts disconnected in **Mock**. Click **Connect**, enter an absolute
-position or relative step in mm, and click the corresponding move button. Editing
-a number sends no command. The project mock uses a synthetic 0–10 mm interval,
-1 mm/s velocity, 2 mm/s² acceleration and a 2 mm maximum move. Use those values
-only with the mock.
+The window starts disconnected and opens no port. **Connect** opens the real
+controller; it only reads, and never moves, homes or zeroes the stage. Then enter
+an absolute position or relative step in mm and click the corresponding move
+button. Editing a number sends no command.
 
 ## Check the serial link on the lab PC
 
@@ -76,7 +75,7 @@ The original corruption remains in the report and makes the overall run fail.
 
 ## Connect (lab safety profile always applied)
 
-1. Select **Physical**, enter the COM number **21** and axis **1**. There is no
+1. Enter the COM number **21** and axis **1**. There is no
    profile field: every physical connection uses the reviewed lab profile
    `profiles/TC_motor_LTA-HS_COM21_profile.json` (0.1–40 mm, 5 mm/s,
    20 mm/s², see `lab_settings.py`), and the driver enforces the 0–40 mm hard
@@ -92,7 +91,7 @@ The original corruption remains in the report and makes the overall run fail.
 
 ## Run the TC motor acceptance tests
 
-Select **Physical → VISA (TC motor test mode)**. Pick a workload in
+Set **Physical connection** to **VISA (TC motor test mode)**. Pick a workload in
 **TC motor acceptance tests** and click **Run selected test…**. Each run saves a
 timestamped JSON report in the motor folder's `reports/` directory and logs
 the path. The report preserves verified steps and faults even when a test aborts.
@@ -102,15 +101,11 @@ the path. The report preserves verified steps and faults even when a test aborts
    reviewed-profile connection to test the same VISA path used for motion.
    Select a
    duration at least as long as the planned scan.
-2. **Offline fault containment** uses a separate mock motor. It checks that a
-   lost reply before dispatch, after dispatch, while moving, or at arrival
-   blocks the next step and measurement, and that a failed STOP verification
-   remains visible.
-3. **Supervised short moves** requires the reviewed profile and explicit
+2. **Supervised short moves** requires the reviewed profile and explicit
    confirmation. It tests a 0.01 mm move on each side of the current position,
    returning to the starting position between directions with a 1 s extra dwell.
    Measure the displacement and stopping behavior independently.
-4. **Scan pace and step-size matrix** tests 0.001, 0.005 and 0.01 mm against
+3. **Scan pace and step-size matrix** tests 0.001, 0.005 and 0.01 mm against
    an extra dwell of 1.0, 0.5, 0.1 and 0 s. Each reciprocal cycle returns to
    the starting position after each direction. Zero extra dwell advances after
    verified arrival plus the configured settling time. The existing controller
@@ -190,26 +185,24 @@ retried automatically.
 
 ## Reuse in measurement loops
 
-The independent driver and sequencer use the same contract in Mock and Physical
-modes. This example uses a synthetic stage:
+This example moves the real stage. Run it only with lab authorization, after
+checking that the stage is free to move over the whole range:
 
 ```python
-from hhg_control.tc_motor.drivers.base import MotorLimits
-from hhg_control.tc_motor.drivers.mock import MockMotor
+from hhg_control.tc_motor.drivers.smc100 import SMC100Motor
+from hhg_control.tc_motor.lab_settings import LAB_MOTOR_AXIS, LAB_MOTOR_PORT, load_lab_profile
 from hhg_control.tc_motor.sequencer import MotorSequencer
 
-sequence = MotorSequencer(MockMotor(MotorLimits(0, 10, 1, 2, 2)))
+sequence = MotorSequencer(SMC100Motor(LAB_MOTOR_PORT, axis=LAB_MOTOR_AXIS, profile=load_lab_profile()))
 try:
     sequence.connect()
-    for target_mm in [0.2, 0.4, 0.6]:
+    for target_mm in [5.2, 5.4, 5.6]:
         status = sequence.move_to(target_mm, timeout_s=10, settle_s=0.1)
         # Call your detector here. status.position_mm is the arrival readback.
 finally:
     sequence.disconnect()
 ```
 
-For a reviewed physical setup, the equivalent driver is
-`SMC100Motor(resource, axis=1, profile=SafetyProfile.from_json(path))`.
 `MotorSequencer.scan(positions_mm, measure_callback, ...)` prevalidates the
 path and calls the detector after verified arrival and settling. Moves require
 two of up to three READY positions to agree within the configured arrival

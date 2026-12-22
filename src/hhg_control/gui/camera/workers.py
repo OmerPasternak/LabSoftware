@@ -17,7 +17,6 @@ from hhg_control.camera.sequencer.scan_manager import CameraScanManager
 from hhg_control.camera.sequencer.measurement_preview import MeasurementPreview
 from hhg_control.camera.drivers.base_camera import BaseCamera, ReadoutMode, TriggerMode
 from hhg_control.camera.drivers.camera_defaults import DEFAULT_CAMERA_SERIAL
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
 
 
 class StorageDirectoryTask(QThread):
@@ -40,19 +39,18 @@ class StorageDirectoryTask(QThread):
 
 
 class CameraConnectTask(QThread):
-    """Connect a selected source asynchronously, using the fixed physical serial."""
+    """Connect the pco.edge asynchronously, using the lab camera's fixed serial."""
 
-    connected = pyqtSignal(object, bool, float)
+    connected = pyqtSignal(object, float)  # camera, connection time (s)
     # (requested s, applied s): the camera's shutter mode does not allow the
     # requested exposure, so its longest one is used. Emitted before ``connected``.
     exposure_limited = pyqtSignal(float, float)
     error_occurred = pyqtSignal(str)
 
-    def __init__(self, source: str, exposure_s: float, *, serial: str | None = None,
+    def __init__(self, exposure_s: float, *, serial: str | None = None,
                  mode: ReadoutMode | None = None, roi=None,
                  trigger: TriggerMode = TriggerMode.AUTO_SEQUENCE) -> None:
         super().__init__()
-        self.source = source
         self.exposure_s = exposure_s
         self.serial = serial or DEFAULT_CAMERA_SERIAL
         self.mode, self.roi, self.trigger = mode, roi, trigger
@@ -61,15 +59,8 @@ class CameraConnectTask(QThread):
         started = time.perf_counter()
         camera: BaseCamera | None = None
         try:
-            if self.source == "simulated":
-                camera = MockPcoCamera()
-                simulated = True
-            elif self.source == "physical":
-                from hhg_control.camera.drivers.pco_edge import PcoEdgeCamera
-                camera = PcoEdgeCamera(serial=self.serial)
-                simulated = False
-            else:
-                raise ValueError(f"Unknown camera source: {self.source}")
+            from hhg_control.camera.drivers.pco_edge import PcoEdgeCamera
+            camera = PcoEdgeCamera(serial=self.serial)
             camera.connect()
             if self.mode is not None:
                 camera.set_readout_mode(self.mode)
@@ -81,7 +72,7 @@ class CameraConnectTask(QThread):
             if self.roi is not None:
                 camera.set_roi(self.roi)
             camera.set_trigger_mode(self.trigger)
-            self.connected.emit(camera, simulated, time.perf_counter() - started)
+            self.connected.emit(camera, time.perf_counter() - started)
         except Exception as exc:
             if camera is not None:
                 try:
@@ -93,7 +84,7 @@ class CameraConnectTask(QThread):
 
 
 class CameraDisconnectTask(QThread):
-    """Apply disconnect defaults and close the prior source off the GUI thread."""
+    """Apply disconnect defaults and close the camera off the GUI thread."""
 
     disconnected = pyqtSignal()
     error_occurred = pyqtSignal(str)

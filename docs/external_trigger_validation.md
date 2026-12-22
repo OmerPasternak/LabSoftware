@@ -54,8 +54,7 @@ count or electrical jitter. No camera timestamps means exposure cadence stays
 unresolved. Consecutive recorder IDs do not count input pulses the camera did
 not accept. A lower durable FPS alone does not mean lost camera frames.
 `EXECUTED` means the finite software run completed; physical acceptance and
-one-to-one laser-shot accounting remain unestablished. Mock results are
-explicitly `MOCK_ONLY` and simulate no electrical triggers.
+one-to-one laser-shot accounting remain unestablished.
 
 ## Use the oscilloscope
 

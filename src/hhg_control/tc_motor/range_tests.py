@@ -203,7 +203,7 @@ def run_range_test(seq, kind, cycles, timeout_s, settle_s, cancel, report, progr
     if anchor is None or not initial.is_ready or initial.is_moving or initial.error_code:
         raise MotorSafetyError("The motor must be at a verified READY position before testing.")
     increment = seq.inspection_settings.get("SU", 0.0)
-    if not info.simulation and increment <= 0:
+    if increment <= 0:
         raise MotorSafetyError("A verified encoder increment is required for test motion.")
     phases, described = _plan(seq, kind, anchor, cycles, increment / 2, options)
     report["anchor_mm"] = anchor

@@ -125,7 +125,7 @@ Do this while the motor moves, with these guarantees, each covered by a mock tes
 5. No new shared state between the motor worker and the camera thread beyond
    what exists. One owner for serial I/O, as now.
 
-Measure the gain with the long benchmark offline (mock), and give the student
+Measure the gain with the long benchmark in an offline test with the fakes, and give the student
 the lab checklist to measure it for real. Keep the change only if the student
 agrees after seeing the numbers.
 

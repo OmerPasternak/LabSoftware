@@ -12,7 +12,7 @@ from hhg_control.tc_motor.gui.motor_panel import MotorPanel
 from hhg_control.tc_motor.gui.workers import ConnectionSettings, MotorWorker
 from hhg_control.tc_motor.drivers.base import MotorError, MotorLimits
 from hhg_control.tc_motor.drivers.labview_inspection import LABVIEW_INSPECTION, LabviewInspectionMotor
-from hhg_control.tc_motor.drivers.mock import MockMotor
+from tests.fakes.motor import MockMotor
 from hhg_control.tc_motor.drivers.serial_framing import InvalidSerialBytes
 from hhg_control.tc_motor.drivers.smc100 import SafetyProfile, SMC100Motor
 from hhg_control.tc_motor.scan_test import ENDURANCE, SHORT_MOVE
@@ -54,14 +54,19 @@ class SyntheticSerial:
         self.closed = True
 
 
+def fake_sequencer(_settings=None):
+    """Factory for windows that do not need a special motor; never opens a port."""
+    return MotorSequencer(MockMotor(MotorLimits(0, 10, 1, 2, 2)))
+
+
 @pytest.fixture
 def motor_window(qtbot):
     """Always finish asynchronous cleanup before pytest releases Qt widgets."""
     windows = []
     gates = []
 
-    def build(factory=None):
-        panel = MotorPanel(**({"sequencer_factory": factory} if factory else {}))
+    def build(factory=fake_sequencer):
+        panel = MotorPanel(sequencer_factory=factory)
         windows.append(panel)
         qtbot.addWidget(panel)
         panel.show()
@@ -93,10 +98,8 @@ def test_explicit_transport_choice_reaches_worker_and_locks_while_connected(qtbo
         selections.append(settings)
         return MotorSequencer(MockMotor(MotorLimits(0, 10, 1, 2, 2)))
     panel = motor_window(factory)
-    assert selections == [] and panel.mode_combo.currentText() == "Mock"
     assert not panel.move_button.isEnabled() and not panel.report_button.isEnabled()
-    assert not panel.transport_combo.isEnabled()
-    panel.mode_combo.setCurrentText("Physical")
+    assert panel.transport_combo.isEnabled()
     assert selections == [] and "lab safety profile always applied" in panel.banner.text()
     assert panel.position_label.text() == "Motor location (0–40 mm): —" and "not loaded" in panel.limits_label.text()
     panel.transport_combo.setCurrentIndex(1)
@@ -105,7 +108,7 @@ def test_explicit_transport_choice_reaches_worker_and_locks_while_connected(qtbo
     assert selections[0].transport == "serial"
     assert selections[0].resource == "COM21" and selections[0].axis == 1
     assert not panel.transport_combo.isEnabled()
-    assert not panel.mode_combo.isEnabled() and not panel.com_port_spin.isEnabled()
+    assert not panel.com_port_spin.isEnabled()
 
 
 
@@ -130,7 +133,7 @@ def test_report_write_failure_keeps_connection_and_window(qtbot, motor_window, t
     qtbot.waitUntil(lambda: "Setup report saved:" in panel.log.toPlainText())
     report = json.loads(destination[0].read_text(encoding="utf-8"))
     assert report["identity"]["simulation"] is True
-    assert report["connection_request"]["mode"] == "Mock"
+    assert report["connection_request"]["mode"] == "Physical"
     assert panel.position_label.text() == "Motor location (0–40 mm): 0.000000"
 
 
@@ -139,9 +142,7 @@ def test_report_cannot_overwrite_selected_safety_profile(qtbot, motor_window, tm
     path.write_text("existing reviewed profile", encoding="utf-8")
     monkeypatch.setattr("hhg_control.tc_motor.gui.motor_panel.QFileDialog.getSaveFileName",
                         lambda *_args: (str(path), "JSON (*.json)"))
-    # Use a mock factory for all physical-mode UI actions; no serial resource opens.
     panel = motor_window(lambda _: MotorSequencer(MockMotor(MotorLimits(0, 10, 1, 2, 2))))
-    panel.mode_combo.setCurrentText("Physical")
     monkeypatch.setattr(motor_panel_module, "LAB_PROFILE_PATH", str(path))
     connect_mock(qtbot, panel)
     qtbot.mouseClick(panel.report_button, Qt.MouseButton.LeftButton)
@@ -178,7 +179,6 @@ def test_motion_test_stop_prevents_another_step_and_restores_button(qtbot, motor
     motor = GatedMotor(MotorLimits(0, 10, 1, 2, 2), initial_position_mm=5)
     panel = motor_window(lambda _: MotorSequencer(motor))
     panel.poll_timer.setInterval(60_000)
-    panel.mode_combo.setCurrentText("Physical")
     panel.transport_combo.setCurrentIndex(panel.transport_combo.findData(LABVIEW_INSPECTION))
     monkeypatch.setattr(motor_panel_module, "LAB_PROFILE_PATH", str(tmp_path / "reviewed-profile.json"))
     panel.test_combo.setCurrentIndex(panel.test_combo.findData(SHORT_MOVE))
@@ -231,7 +231,6 @@ def test_profiled_test_stop_all_stops_motor_during_endurance(qtbot, motor_window
     motor = EnduranceMotor(MotorLimits(0, 10, 1, 2, 2), initial_position_mm=5)
     panel = motor_window(lambda _: MotorSequencer(motor))
     panel.poll_timer.setInterval(60_000)
-    panel.mode_combo.setCurrentText("Physical")
     panel.transport_combo.setCurrentIndex(panel.transport_combo.findData(LABVIEW_INSPECTION))
     monkeypatch.setattr(motor_panel_module, "LAB_PROFILE_PATH", str(tmp_path / "reviewed-profile.json"))
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
@@ -416,7 +415,6 @@ def test_inspection_serial_fault_pauses_polling_and_closes_without_stop(qtbot, m
     serial = SyntheticSerial()
     panel = motor_window(lambda _: MotorSequencer(
         SMC100Motor("COM21", transport_factory=lambda: serial)))
-    panel.mode_combo.setCurrentText("Physical")
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
     assert panel.position_label.text() == "Motor location (0–40 mm): 2.000000"
@@ -463,7 +461,6 @@ def test_disconnect_interrupts_labview_inspection_recovery(qtbot, motor_window, 
     monkeypatch.setattr(driver, "FAULT_QUIET_S", 10)
     panel = motor_window(lambda _: MotorSequencer(driver))
     panel.poll_timer.setInterval(60_000)
-    panel.mode_combo.setCurrentText("Physical")
     panel.transport_combo.setCurrentIndex(panel.transport_combo.findData(LABVIEW_INSPECTION))
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
@@ -559,7 +556,6 @@ def test_rejected_connect_cleans_session_and_allows_new_attempt(qtbot, motor_win
         return MotorSequencer(SMC100Motor("COM21", transport_factory=lambda: serial))
 
     panel = motor_window(factory)
-    panel.mode_combo.setCurrentText("Physical")
     panel.transport_combo.setCurrentIndex(1)
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: "Controller command error M" in panel.log.toPlainText()
@@ -581,7 +577,6 @@ def test_motion_profile_serial_fault_requires_explicit_physical_recovery(
                              .1, True, True, True)
     panel = motor_window(lambda _: MotorSequencer(
         SMC100Motor("COM21", profile=reviewed, transport_factory=lambda: serial)))
-    panel.mode_combo.setCurrentText("Physical")
     monkeypatch.setattr(motor_panel_module, "LAB_PROFILE_PATH", "synthetic test profile")
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
@@ -659,11 +654,10 @@ def test_physical_connections_always_use_the_lab_safety_profile(qtbot, motor_win
         MockMotor(MotorLimits(0, 10, 1, 2, 2))))
     assert not hasattr(panel, "profile_edit") and not hasattr(panel, "profile_button")
     assert not hasattr(panel, "settle_spin")  # settle time is lab-wide, not a GUI field
-    panel.mode_combo.setCurrentText("Physical")
     assert "lab safety profile always applied" in panel.banner.text()
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: bool(selections))
     assert selections[0].profile_path == str(LAB_PROFILE_PATH)
     for transport in ("visa", "serial", LABVIEW_INSPECTION):
-        seq = create_sequencer(ConnectionSettings("Physical", "COM21", transport=transport))
+        seq = create_sequencer(ConnectionSettings("COM21", transport=transport))
         assert isinstance(seq.driver, SMC100Motor) and seq.driver.profile == load_lab_profile()

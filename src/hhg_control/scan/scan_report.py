@@ -10,7 +10,7 @@ Definitions (all from the PC's ``perf_counter`` clock):
 * ``arm_to_first_frame_s``: settled -> first frame returned by the SDK
   (file setup, FIFO start and the wait for the first trigger).
 * ``recording_s``: first -> last frame returned (host read times; frame
-  timestamps when those are absent, as for the simulated camera).
+  timestamps when those are absent, as in older files).
 * ``step_wall_s``: move start -> recording stopped and position read back.
 * ``average_fps``: all frames / (first move start -> last recording stopped).
   File closing and integrity checks overlap the next move, so they only count
@@ -79,7 +79,7 @@ def read_step(path: Path | str) -> dict[str, Any]:
         last_ns = _number(last, "host_frame_read_monotonic_ns")
         recording_s = _seconds(last_ns, first_ns)
         if not math.isfinite(recording_s):
-            # No host read times (e.g. the simulated camera): use the frames'
+            # No host read times (e.g. an older file): use the frames'
             # own timestamps in s. They are another clock, so arm time stays n/a.
             recording_s = _number(last, "camera_timestamp") - _number(first, "camera_timestamp")
         move_ns = float(_attr(a, "timing_motor_move_started_perf_ns"))

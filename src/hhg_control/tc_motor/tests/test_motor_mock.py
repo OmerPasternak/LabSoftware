@@ -3,7 +3,7 @@
 import pytest
 
 from hhg_control.tc_motor.drivers.base import MotorError, MotorLimits, MotorSafetyError
-from hhg_control.tc_motor.drivers.mock import MockMotor
+from tests.fakes.motor import MockMotor
 
 
 class Clock:

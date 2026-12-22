@@ -59,7 +59,7 @@ worker while idle. Inspect `manager.pending_recovery_payloads` and
 preview and live acquisitions are blocked while pending recovery remains.
 Unsupported object-valued arrays are retained in RAM; they are never pickled.
 
-For direct driver use without a saving sequencer, the matching physical/mock
+For direct driver use without a saving sequencer, the driver
 interface exposes `pending_acquisition_payloads` and
 `recover_pending_payloads(receive)`. The callback accepts an owned payload;
 ownership is released only after the callback succeeds. The driver issues no

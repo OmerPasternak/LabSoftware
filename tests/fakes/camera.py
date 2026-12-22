@@ -9,9 +9,9 @@ from time import perf_counter_ns as _diagnostic_ns
 from datetime import datetime
 from typing import Tuple, List, Dict, Any
 import numpy as np
-from .base_camera import BaseCamera, CameraSafetyError, ReadoutMode, TriggerMode
-from .camera_defaults import DISCONNECT_EXPOSURE_S, REQUIRED_CAMERA_SETTINGS
-from ...safe_io import check_stack_memory
+from hhg_control.camera.drivers.base_camera import BaseCamera, CameraSafetyError, ReadoutMode, TriggerMode
+from hhg_control.camera.drivers.camera_defaults import DISCONNECT_EXPOSURE_S, REQUIRED_CAMERA_SETTINGS
+from hhg_control.safe_io import check_stack_memory
 
 
 class MockPcoCamera(BaseCamera):

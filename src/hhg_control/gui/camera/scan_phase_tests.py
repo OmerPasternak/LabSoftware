@@ -1,20 +1,18 @@
 """TEMPORARY scan tests in the camera window: one tab per test, one button each.
 
-1. **Offline check**: simulated camera + simulated motor with injected faults
-   (no hardware): STOP/continue, lost motor replies, drift flags, recorder faults.
-2. **ROI speed**: camera only, free-running. Frame rate for several centred ROI
+1. **ROI speed**: camera only, free-running. Frame rate for several centred ROI
    heights (no frames saved), against the USB 3.0 Global Shutter datasheet
    (455 fps at 2560 x 128), and which laser pulses each height could catch.
-3. **Benchmark**: camera + TC motor. Short scans for every combination of step
+2. **Benchmark**: camera + TC motor. Short scans for every combination of step
    size, exposure, frames per step (and trigger mode, free-running by default):
    average FPS, efficiency and per-step overhead. With single values and many
    steps per scan it doubles as an endurance run. "Run long scan" is the
    40 steps x 5000 frames preset (free-running, current ROI and exposure).
    Each run writes one JSON report (``benchmark_report.json`` or
    ``long_scan_report.json``) next to its step files.
-4. **Motor settle**: TC motor only. Recommends the lab-wide settle time from
+3. **Motor settle**: TC motor only. Recommends the lab-wide settle time from
    the actuator's position readback (``hhg_control.scan.settle_test``).
-5. **Saved data**: read-only checks of a measurement folder: why steps failed
+4. **Saved data**: read-only checks of a measurement folder: why steps failed
    pixel verification (``hhg_control.camera.analysis.pixel_diagnosis``) and
    whether the first frames after a move differ (``hhg_control.scan.settle_check``).
 
@@ -22,8 +20,7 @@ Plus the plan B tabs **Disk speed** and **Triggered ROI** (``saving_tests.py``;
 logic in ``hhg_control.scan.disk_speed`` and ``triggered_roi``). Remove them
 with this dialog: ``saving_tests.py``, ``disk_speed.py``, ``triggered_roi.py``.
 
-Remove once scans are validated: delete this file, ``hhg_control/scan/phase_tests.py``,
-``benchmark.py``, ``settle_test.py``, ``roi_speed.py``, ``settle_check.py``, ``BenchmarkTask``
+Remove once scans are validated: delete this file, ``hhg_control/scan/benchmark.py``, ``settle_test.py``, ``roi_speed.py``, ``settle_check.py``, ``BenchmarkTask``
 and ``RoiSpeedTask`` in ``workers.py``, the "Tests" button and the TEMPORARY section of
 ``CameraMainWindow``. Keep ``pixel_diagnosis`` (a general saved-data tool).
 """
@@ -35,7 +32,7 @@ import re
 import threading
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QVBoxLayout,
@@ -96,26 +93,6 @@ def _intro(text: str) -> QLabel:
     return label
 
 
-class OfflineCheckTask(QThread):
-    """Run the offline check off the GUI thread."""
-
-    progress = pyqtSignal(str)
-    done = pyqtSignal(dict)
-    failed = pyqtSignal(str)
-
-    def __init__(self, base_dir: Path) -> None:
-        super().__init__()
-        self.base_dir = base_dir
-
-    def run(self) -> None:
-        from hhg_control.scan.phase_tests import run_phase1
-
-        try:
-            self.done.emit(run_phase1(self.base_dir, progress=self.progress.emit))
-        except Exception as exc:
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
-
-
 class _ProgressRelay(QObject):
     """Carry progress text from worker threads to the dialog (queued signal)."""
 
@@ -128,7 +105,6 @@ class ScanPhaseTestsDialog(QDialog):
     def __init__(self, main_window) -> None:
         super().__init__(main_window)
         self.main_window = main_window
-        self.offline_task: OfflineCheckTask | None = None
         self.analysis_task: MotorCallTask | None = None
         self.setWindowTitle("Scan tests (temporary)")
         self.resize(760, 560)
@@ -137,7 +113,6 @@ class ScanPhaseTestsDialog(QDialog):
         layout.addWidget(self.tabs, stretch=1)
         self._relay = _ProgressRelay()
         self._relay.message.connect(lambda text: self.lbl_result.setText(text))
-        self._build_offline_tab()
         self._build_roi_tab()
         self._build_benchmark_tab()
         self._build_settle_tab()
@@ -149,21 +124,11 @@ class ScanPhaseTestsDialog(QDialog):
         self.lbl_result.setWordWrap(True)
         self.lbl_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.lbl_result)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)  # Enter in a number field must not start a test
         self._update_estimate()
 
     # ---- tabs -----------------------------------------------------------------
-    def _build_offline_tab(self) -> None:
-        tab = QWidget()
-        lay = QVBoxLayout(tab)
-        lay.addWidget(_intro("No hardware. The simulated camera and motor run real scans with injected faults: "
-                             "STOP and continue, a lost motor reply, stage drift and a camera recorder fault. "
-                             "Every case must PASS."))
-        self.btn_offline = QPushButton("Run offline check")
-        self.btn_offline.clicked.connect(self._run_offline)
-        lay.addWidget(self.btn_offline)
-        lay.addStretch(1)
-        self.tabs.addTab(tab, "1. Offline check")
-
     def _build_roi_tab(self) -> None:
         tab = QWidget()
         lay = QGridLayout(tab)
@@ -185,7 +150,7 @@ class ScanPhaseTestsDialog(QDialog):
         lay.addWidget(self.btn_roi_speed, 2, 3)
         self.roi_table = _table(ROI_COLUMNS)
         lay.addWidget(self.roi_table, 3, 0, 1, 4)
-        self.tabs.addTab(tab, "2. ROI speed")
+        self.tabs.addTab(tab, "1. ROI speed")
 
     def _build_benchmark_tab(self) -> None:
         tab = QWidget()
@@ -244,7 +209,7 @@ class ScanPhaseTestsDialog(QDialog):
         self.spn_steps_per_run.valueChanged.connect(self._update_estimate)
         self.chk_free.toggled.connect(self._update_estimate)
         self.chk_triggered.toggled.connect(self._update_estimate)
-        self.tabs.addTab(tab, "3. Benchmark")
+        self.tabs.addTab(tab, "2. Benchmark")
 
     def _build_settle_tab(self) -> None:
         tab = QWidget()
@@ -281,7 +246,7 @@ class ScanPhaseTestsDialog(QDialog):
         st.setRowStretch(4, 1)
         self._settle_stop = threading.Event()
         self._settle_running = False
-        self.tabs.addTab(tab, "4. Motor settle")
+        self.tabs.addTab(tab, "3. Motor settle")
 
     def _build_saved_data_tab(self) -> None:
         tab = QWidget()
@@ -306,12 +271,11 @@ class ScanPhaseTestsDialog(QDialog):
         self.txt_data_result.setReadOnly(True)
         self.txt_data_result.setStyleSheet("font-family: Consolas, monospace; font-size: 10px;")
         lay.addWidget(self.txt_data_result, 3, 0, 1, 4)
-        self.tabs.addTab(tab, "5. Saved data")
+        self.tabs.addTab(tab, "4. Saved data")
 
     # ---- shared -------------------------------------------------------------
     def is_busy(self) -> bool:
-        return (self.offline_task is not None or self.analysis_task is not None
-                or self.saving_tests.is_busy())
+        return self.analysis_task is not None or self.saving_tests.is_busy()
 
     def _modes(self) -> list[TriggerMode]:
         modes = []
@@ -353,40 +317,7 @@ class ScanPhaseTestsDialog(QDialog):
         self.btn_long_scan.setEnabled(True)
         self.btn_roi_speed.setEnabled(True)
 
-    # ---- 1. offline check ------------------------------------------------------
-    def _run_offline(self) -> None:
-        if self.offline_task is not None:
-            return
-        if self.saving_tests.is_busy():  # it writes a small scan folder: keep it off the drive under test
-            self.lbl_result.setText("Wait for the disk test to finish first.")
-            return
-        base = Path(self.main_window.txt_storage_dir.text().strip()).expanduser() / "scan_offline_checks"
-        base.mkdir(parents=True, exist_ok=True)
-        self.lbl_result.setText("Offline check running...")
-        self.btn_offline.setEnabled(False)
-        self.offline_task = OfflineCheckTask(base)
-        self.offline_task.progress.connect(self.lbl_result.setText)
-        self.offline_task.done.connect(self._on_offline_done)
-        self.offline_task.failed.connect(lambda error: self.lbl_result.setText(f"Offline check could not run: {error}"))
-        self.offline_task.finished.connect(self._on_offline_finished)
-        self.offline_task.start()
-
-    def _on_offline_done(self, report: dict) -> None:
-        lines = [f"{'PASS' if case['passed'] else 'FAIL'}  {case['case']}: {case['detail']}"
-                 for case in report["cases"]]
-        verdict = "Offline check: ALL PASSED" if report["passed"] else "Offline check: FAILURES (see report JSON)"
-        self.lbl_result.setText("\n".join([verdict] + lines + [f"Folder: {report['folder']}"]))
-        self.main_window._append_log(f"[SCAN TEST] {verdict} ({report['folder']})")
-
-    def _on_offline_finished(self) -> None:
-        task, self.offline_task = self.offline_task, None
-        if task is not None:
-            task.deleteLater()
-        self.btn_offline.setEnabled(True)
-        if getattr(self.main_window, "_closing", False):
-            self.main_window.close()
-
-    # ---- 2. ROI speed -------------------------------------------------------------
+    # ---- 1. ROI speed -------------------------------------------------------------
     def _run_roi_speed(self) -> None:
         try:
             heights = [int(h) for h in parse_numbers(self.txt_roi_rows.text())]
@@ -407,7 +338,7 @@ class ScanPhaseTestsDialog(QDialog):
         self.show()
         self.raise_()
 
-    # ---- 3. benchmark -------------------------------------------------------------
+    # ---- 2. benchmark -------------------------------------------------------------
     def _run_benchmark(self) -> None:
         try:
             steps_um, exposures_ms, frames = self._settings()
@@ -456,7 +387,7 @@ class ScanPhaseTestsDialog(QDialog):
         self.show()
         self.raise_()
 
-    # ---- 4. motor settle -------------------------------------------------------
+    # ---- 3. motor settle -------------------------------------------------------
     def _toggle_settle_test(self) -> None:
         if self._settle_running:
             self._settle_stop.set()
@@ -489,7 +420,7 @@ class ScanPhaseTestsDialog(QDialog):
         self.show()
         self.raise_()
 
-    # ---- 5. saved data ------------------------------------------------------------
+    # ---- 4. saved data ------------------------------------------------------------
     def _browse_data_folder(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Measurement folder", self.txt_data_folder.text())
         if chosen:

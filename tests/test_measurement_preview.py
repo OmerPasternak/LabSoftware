@@ -6,7 +6,7 @@ import h5py
 import numpy as np
 import pytest
 
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.camera.payload import CameraPayload
 from hhg_control.camera.sequencer.capture_pipeline import BufferedCamera
 from hhg_control.camera.sequencer.measurement_preview import MeasurementPreview

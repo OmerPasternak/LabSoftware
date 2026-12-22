@@ -1,4 +1,4 @@
-"""Independent LTA-HS / SMC100 window with explicit mock/physical selection."""
+"""Independent LTA-HS / SMC100 window for the TC motor."""
 
 import sys
 from datetime import datetime
@@ -19,7 +19,7 @@ from hhg_control.tc_motor.lab_settings import LAB_PROFILE_PATH
 from hhg_control.tc_motor.range_tests import EXPERIMENT_DEFAULTS, experiment_options
 from hhg_control.tc_motor.transport_compare import COMPARE_DEFAULTS
 from hhg_control.tc_motor.scan_test import (
-    ENDURANCE, EXPERIMENT, FINE_SCAN, FREE_RUN, LARGE_STEPS, MOCK_FAULTS, MOTION_TESTS, PACE_MATRIX,
+    ENDURANCE, EXPERIMENT, FINE_SCAN, FREE_RUN, LARGE_STEPS, MOTION_TESTS, PACE_MATRIX,
     RECOVERY_CHECK, SHORT_MOVE, TRANSPORT_COMPARE,
 )
 
@@ -45,7 +45,7 @@ class MotorPanel(QWidget):
     """Thin controls over a background sequencer; never commands a driver itself."""
 
     def __init__(self, *, sequencer_factory=create_sequencer, parent=None):
-        """Build disconnected in mock mode; no hardware discovery or connection."""
+        """Build disconnected; no hardware discovery or connection."""
         super().__init__(parent)
         self.setWindowTitle("TC motor — Newport LTA-HS / SMC100")
         self.resize(720, 780)
@@ -97,10 +97,6 @@ class MotorPanel(QWidget):
 
         connection_group = QGroupBox("Connection")
         form = QFormLayout(connection_group)
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["Mock", "Physical"])
-        self.mode_combo.currentTextChanged.connect(self._mode_changed)
-        form.addRow("Mode", self.mode_combo)
         self.transport_combo = QComboBox()
         self.transport_combo.addItem("VISA", "visa")
         self.transport_combo.addItem("Direct serial (pySerial)", "serial")
@@ -142,7 +138,7 @@ class MotorPanel(QWidget):
         self.identity_label.setWordWrap(True)
         self.state_label = QLabel("No session")
         self.state_label.setWordWrap(True)
-        self.limits_label = QLabel("Mock demonstration limits: 0–10 mm; maximum move 2 mm.")
+        self.limits_label = QLabel("Physical limits: not loaded.")
         self.limits_label.setWordWrap(True)
         layout.addWidget(self.identity_label)
         layout.addWidget(self.state_label)
@@ -154,7 +150,6 @@ class MotorPanel(QWidget):
         self.test_combo.addItem("One-click reply recovery check (offline + 5 min live read-only)",
                                 RECOVERY_CHECK)
         self.test_combo.addItem("Read-only link endurance", ENDURANCE)
-        self.test_combo.addItem("Offline fault containment", MOCK_FAULTS)
         self.test_combo.addItem("Supervised short moves", SHORT_MOVE)
         self.test_combo.addItem("Scan pace and step-size matrix", PACE_MATRIX)
         self.test_combo.addItem("Large steps: 15–35 mm in 0.5 mm steps, up and down", LARGE_STEPS)
@@ -213,40 +208,30 @@ class MotorPanel(QWidget):
         layout.addWidget(self.log)
 
     def _uses_test_mode(self) -> bool:
-        """Identify the physical test-mode selection."""
-        return (self.mode_combo.currentText() == "Physical"
-                and self.transport_combo.currentData() == LABVIEW_INSPECTION)
+        """Identify the test-mode selection."""
+        return self.transport_combo.currentData() == LABVIEW_INSPECTION
 
     def _uses_labview_inspection(self) -> bool:
         """Never: every physical connection now uses the lab safety profile (lab_settings)."""
         return False
 
     def _mode_changed(self, *_args) -> None:
-        """Show explicit mode and prohibit substituting mock limits for physical ones."""
-        physical = self.mode_combo.currentText() == "Physical"
-        if physical:
-            self.banner.setText(
-                f"PHYSICAL — TC MOTOR TEST MODE. Lab safety profile always applied {RANGE_TEXT}. "
-                "Supervise the stage and keep the independent stop available."
-                if self._uses_test_mode() else
-                f"PHYSICAL — lab safety profile always applied {RANGE_TEXT}; identity, units and "
-                "limits are checked on connect. No homing or zeroing."
-            )
-            if not self._connection.has_session:
-                self.limits_label.setText("Physical limits: not loaded. Mock settings do not apply.")
-        else:
-            self.banner.setText("MOCK — synthetic motor only. Demonstration limits: 0–10 mm, "
-                                "1 mm/s, 2 mm/s², maximum 2 mm per move.")
-            if not self._connection.has_session:
-                self.limits_label.setText("Mock demonstration limits: 0–10 mm; maximum move 2 mm.")
+        """Show whether the window is in test mode, and that the lab limits apply."""
+        self.banner.setText(
+            f"PHYSICAL — TC MOTOR TEST MODE. Lab safety profile always applied {RANGE_TEXT}. "
+            "Supervise the stage and keep the independent stop available."
+            if self._uses_test_mode() else
+            f"PHYSICAL — lab safety profile always applied {RANGE_TEXT}; identity, units and "
+            "limits are checked on connect. No homing or zeroing."
+        )
+        if not self._connection.has_session:
+            self.limits_label.setText("Physical limits: not loaded.")
         self._refresh_controls()
 
     def _connect_motor(self) -> None:
         """Submit the explicit selection, with no device discovery or auto-connect."""
-        settings = ConnectionSettings(self.mode_combo.currentText(), f"COM{self.com_port_spin.value()}",
-                                      self.axis_spin.value(),
-                                      str(LAB_PROFILE_PATH) if self.mode_combo.currentText() == "Physical" else "",
-                                      self.transport_combo.currentData())
+        settings = ConnectionSettings(f"COM{self.com_port_spin.value()}", self.axis_spin.value(),
+                                      str(LAB_PROFILE_PATH), self.transport_combo.currentData())
         self.worker.submit("connect", settings)
 
     def _move(self, operation, value) -> None:
@@ -378,11 +363,10 @@ class MotorPanel(QWidget):
         self._refresh_controls()
 
     def _show_info(self, info) -> None:
-        """Display identity returned by the sequencer, including simulation provenance."""
-        prefix = "SIMULATION" if info.simulation else "PHYSICAL"
+        """Display the identity returned by the sequencer."""
         self._units_verified = info.units_verified
         units = "mm verified" if info.units_verified else "mm unverified; inspection only"
-        self.identity_label.setText(f"{prefix} | {info.controller_version} | {info.stage_reference} | "
+        self.identity_label.setText(f"PHYSICAL | {info.controller_version} | {info.stage_reference} | "
                                     f"address {info.axis} | {units}")
         self._append_log(self.identity_label.text())
 
@@ -463,12 +447,11 @@ class MotorPanel(QWidget):
         """Set GUI availability from cached state only."""
         state = self._connection
         editable = not self._working and not state.has_session and not self._closing
-        physical = self.mode_combo.currentText() == "Physical"
         inspection = self._uses_labview_inspection()
         test_mode = self._uses_test_mode()
         test_kind = self.worker.test_kind
-        for widget in (self.mode_combo, self.transport_combo, self.com_port_spin, self.axis_spin):
-            widget.setEnabled(editable and (widget is self.mode_combo or physical))
+        for widget in (self.transport_combo, self.com_port_spin, self.axis_spin):
+            widget.setEnabled(editable)
         self.connect_button.setEnabled(editable)
         self.disconnect_button.setText("Disconnect" if inspection else "Stop && disconnect")
         self.disconnect_button.setEnabled(state.has_session and not self._closing)
@@ -489,7 +472,7 @@ class MotorPanel(QWidget):
         can_choose_test = self.worker.can_submit_test and not self._closing
         self.test_combo.setEnabled(can_choose_test)
         self.test_button.setEnabled(can_choose_test and (
-            selected_test in (MOCK_FAULTS, RECOVERY_CHECK)
+            selected_test == RECOVERY_CHECK
             or (selected_test == TRANSPORT_COMPARE and not state.has_session)
             or (selected_test == ENDURANCE and state.connected and not state.communication_uncertain
                 and not state.polling_paused)
@@ -549,7 +532,7 @@ class MotorPanel(QWidget):
 
 
 def main() -> int:
-    """Launch the independent motor GUI, initially disconnected in mock mode."""
+    """Launch the independent motor GUI, initially disconnected."""
     app = QApplication.instance() or QApplication(sys.argv)
     panel = MotorPanel()
     panel.show()

@@ -10,7 +10,7 @@ import pytest
 from hhg_control.safe_io import filesystem_path
 
 from hhg_control.drivers.base_camera import TriggerMode
-from hhg_control.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.sequencer import capture_pipeline as pipeline
 from hhg_control.sequencer.scan_manager import AcquisitionAborted, AcquisitionBackpressure, CameraScanManager, _Timings
 
@@ -392,27 +392,26 @@ def test_long_run_timing_history_is_bounded_without_losing_totals():
 def test_gui_measurement_button_waits_for_verified_completion(qtbot, camera, tmp_path, monkeypatch):
     from hhg_control.ui.camera.camera_panel import CameraMainWindow
     from PyQt6.QtWidgets import QMessageBox
+    from tests.fakes.window import connect_window
     def unexpected_warning(*args):
         pytest.fail(f"Unexpected GUI warning: {args[1:]}")
     monkeypatch.setattr(QMessageBox, "warning", unexpected_warning)
     window = CameraMainWindow()
     qtbot.addWidget(window)
-    window._on_camera_connected(camera, True, 0.0)
+    connect_window(qtbot, window, camera)
     window.txt_storage_dir.setText(str(tmp_path))
     window.scan_manager.set_storage_dir(tmp_path)
     for widget, value in zip((window.spn_roi_x0, window.spn_roi_y0,
                               window.spn_roi_x1, window.spn_roi_y1), camera.get_roi()):
         widget.setValue(value)
-    # This is an explicitly simulated connection; its development-PC queue
-    # is intentionally smaller than the unchanged 16-GiB physical setting.
-    assert window.scan_manager.writer_queue_byte_budget == 512 * 2**20
+    assert window.scan_manager.writer_queue_byte_budget == 16 * 2**30
     assert not hasattr(window, "spn_writer_buffer_gib")
     window.spn_frames.setValue(9)
     window.spn_num_steps.setValue(2)
     qtbot.waitUntil(lambda: not window._configuration_busy(), timeout=5000)
     window._toggle_measurement_scan()
     qtbot.waitUntil(lambda: window.active_scan_task is None, timeout=15000)
-    assert "[SCAN COMPLETE][SIMULATED]" in window.txt_activity_log.toPlainText()
+    assert "[SCAN COMPLETE][PHYSICAL]" in window.txt_activity_log.toPlainText()
     assert window.scan_manager.last_scan_pipeline["files_verified"] == 2
     assert window.scan_manager.last_scan_pipeline["continuous_recording"]
     rate = window.scan_manager.last_scan_pipeline["durable_fps"]

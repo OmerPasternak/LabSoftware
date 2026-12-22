@@ -1,6 +1,6 @@
 """
 Abstract Base Class defining the universal interface for camera instruments in the lab.
-All camera drivers (real hardware or mocks) must conform strictly to this contract.
+All camera drivers (and the fakes in tests/) must conform strictly to this contract.
 """
 
 from abc import ABC, abstractmethod

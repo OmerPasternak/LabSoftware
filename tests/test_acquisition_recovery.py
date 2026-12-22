@@ -7,7 +7,7 @@ import h5py
 import numpy as np
 import pytest
 
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.camera.drivers import pco_edge
 from hhg_control.camera.sequencer import capture_pipeline as pipeline
 from hhg_control.camera.sequencer.recovery import RecoveryJournal

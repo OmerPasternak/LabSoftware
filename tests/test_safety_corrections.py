@@ -10,7 +10,8 @@ from PyQt6.QtCore import QTimer, QObject, QEvent, Qt
 
 from hhg_control import safe_io
 from hhg_control.drivers.base_camera import CameraSafetyError, ReadoutMode, TriggerMode
-from hhg_control.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
+from tests.fakes.window import connect_window
 from hhg_control.drivers import pco_edge
 from hhg_control.sequencer.scan_manager import CameraScanManager
 from hhg_control.ui.camera.camera_panel import CameraMainWindow
@@ -75,7 +76,7 @@ def test_explicit_none_serial_uses_the_verified_camera_default(monkeypatch):
 def test_gui_connect_worker_fills_an_omitted_physical_serial():
     from hhg_control.ui.camera.workers import CameraConnectTask
 
-    task = CameraConnectTask("physical", 0.001, serial=None)
+    task = CameraConnectTask(0.001, serial=None)
     assert task.serial == pco_edge.DEFAULT_CAMERA_SERIAL
 
 
@@ -150,7 +151,7 @@ def test_slow_commands_keep_gui_responsive_and_block_overlap(qtbot, tmp_path):
     window = CameraMainWindow()
     qtbot.addWidget(window)
     window.scan_manager = CameraScanManager(camera, tmp_path)
-    window._on_camera_connected(camera, True, 0)
+    connect_window(qtbot, window, camera)
     timer = QTimer(window)  # runs on the GUI thread
     timer.timeout.connect(lambda: may_answer and entered.is_set() and answered.set())
     timer.start(10)
@@ -225,13 +226,13 @@ def test_configuration_pauses_live_without_label_flicker(qtbot, tmp_path, change
     window = CameraMainWindow()
     qtbot.addWidget(window)
     window.scan_manager = CameraScanManager(camera, tmp_path)
-    window._on_camera_connected(camera, True, 0)
+    connect_window(qtbot, window, camera)
     window._start_live()
     qtbot.waitUntil(lambda: window._frame_count > 0)
     original = (window.btn_go.text(), window.btn_go.styleSheet(), window.lbl_system_status.text())
     appearances = SettingsAppearanceCounter()
     for field in (window.spn_exposure, window.cmb_readout_mode, window.chk_external_trigger,
-                  window.cmb_camera_source, window.spn_roi_x0, window.spn_roi_x1,
+                  window.btn_disconnect, window.spn_roi_x0, window.spn_roi_x1,
                   window.btn_go, window.btn_take_measurement, window.btn_apply_roi,
                   window.btn_full_sensor, window.btn_draw_roi):
         field.installEventFilter(appearances)
@@ -321,7 +322,7 @@ def test_stop_during_configuration_cancels_live_resume(qtbot, tmp_path):
     window = CameraMainWindow()
     qtbot.addWidget(window)
     window.scan_manager = CameraScanManager(camera, tmp_path)
-    window._on_camera_connected(camera, True, 0)
+    connect_window(qtbot, window, camera)
     window._start_live()
     qtbot.waitUntil(lambda: window._frame_count > 0)
     window.spn_exposure.setValue(20)

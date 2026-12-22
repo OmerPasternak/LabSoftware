@@ -6,16 +6,14 @@ from itertools import product
 from pathlib import Path
 import time
 
-from .drivers.base import MotorError, MotorLimits, MotorSafetyError
-from .drivers.mock import MockMotor
+from .drivers.base import MotorError, MotorSafetyError
 from .reporting import save_setup_report
 from .range_tests import EXPERIMENT, FINE_SCAN, FREE_RUN, LARGE_STEPS, RANGE_TESTS, run_range_test
 from .drivers.smc100 import telemetry_delta, telemetry_snapshot
-from .sequencer import MotionAborted, MotorSequencer
+from .sequencer import MotionAborted
 from .transport_compare import TRANSPORT_COMPARE, run_transport_comparison
 
 ENDURANCE = "link_endurance"
-MOCK_FAULTS = "mock_faults"
 SHORT_MOVE = "short_move"
 PACE_MATRIX = "pace_matrix"
 RECOVERY_CHECK = "reply_recovery_check"
@@ -60,104 +58,29 @@ def _endurance(seq, seconds, poll_s, cancel, report) -> None:
     _check_cancel(cancel)
 
 
-class _FaultMotor(MockMotor):
-    """Mock that loses one reply at a specified motion checkpoint."""
-
-    def __init__(self, fault):
-        """Set a simulated position and an optional single STOP verification failure."""
-        super().__init__(MotorLimits(0, 10, 1, 2, 2), initial_position_mm=5)
-        self.fault = fault
-        self.fail_stop = fault == "unverified_stop"
-        self.dispatched = 0
-        self.stops = 0
-
-    def _lose_reply(self):
-        """Consume the injected fault so a later synthetic read can succeed."""
-        fault, self.fault = self.fault, None
-        raise MotorError(f"Synthetic lost reply: {fault}")
-
-    def move_to(self, target_mm):
-        """Inject loss before or just after one synthetic dispatch."""
-        if self.fault == "before_dispatch":
-            self._lose_reply()
-        super().move_to(target_mm)
-        self.dispatched += 1
-        if self.fault == "after_dispatch":
-            self._lose_reply()
-
-    def get_status(self):
-        """Inject loss during synthetic motion or at READY arrival."""
-        status = super().get_status()
-        fault = ("moving", "unverified_stop") if status.is_moving else ("arrival",)
-        if self.dispatched and self.fault in fault:
-            self._lose_reply()
-        return status
-
-    def stop(self):
-        """Record the commanded synthetic stop."""
-        self.stops += 1
-        if self.fail_stop:
-            self.fail_stop = False
-            raise MotorError("Synthetic STOP verification failed.")
-        super().stop()
-
-
-def _mock_faults(cancel, report) -> None:
-    """Require zero measurements, zero replays and a verified simulated STOP."""
-    results = report["mock_cases"] = []
-    for fault in ("before_dispatch", "after_dispatch", "moving", "arrival", "unverified_stop"):
-        _check_cancel(cancel)
-        motor = _FaultMotor(fault)
-        seq = MotorSequencer(motor)
-        seq.connect()
-        measured = []
-        try:
-            try:
-                seq.scan([5.1, 5.2], measured.append, timeout_s=2, cancel_event=cancel)
-            except MotorError as error:
-                _check_cancel(cancel)
-                stop_error = getattr(error, "stop_cleanup_error", None)
-                stop_handled = (str(stop_error) == "Synthetic STOP verification failed." if fault == "unverified_stop"
-                                else stop_error is None and not motor.get_status().is_moving)
-                passed = (str(error).splitlines()[0] == f"Synthetic lost reply: {fault}"
-                          and stop_handled
-                          and motor.dispatched == (0 if fault == "before_dispatch" else 1)
-                          and motor.stops == 1 and not measured and seq.stop_requested)
-                results.append({"case": fault, "passed": passed, "error": str(error),
-                                "stop_verification_error": str(stop_error) if stop_error else None})
-                if passed:
-                    continue
-            raise MotorError(f"Mock fault containment failed at {fault}.")
-        finally:
-            seq.disconnect()
-
-
 def _recovery_check(seq, cancel, report, progress) -> None:
-    """One click: offline re-ask cases, offline fault containment, then live read-only polling.
+    """One click: offline re-ask cases, then live read-only polling.
 
     The live part runs only on a connected test-mode session. It polls TS/TP
     on one session for RECOVERY_LIVE_SECONDS and records every re-asked reply.
     """
     from .recovery_selftest import run_recovery_selftest
 
-    progress("Recovery check 1/3: offline bad-reply re-ask cases.")
+    progress("Recovery check 1/2: offline bad-reply re-ask cases.")
     cases = report["recovery_selftest"] = run_recovery_selftest(cancel)
     failed = [case["case"] for case in cases if not case["passed"]]
     if failed:
         raise MotorError("Offline re-ask self-check failed: " + "; ".join(failed))
-    progress(f"Recovery check 1/3 passed ({len(cases)} cases).")
-    progress("Recovery check 2/3: offline fault containment.")
-    _mock_faults(cancel, report)
-    progress("Recovery check 2/3 passed.")
+    progress(f"Recovery check 1/2 passed ({len(cases)} cases).")
     if seq is None:
         report["live"] = {"skipped": "Not connected in test mode; connect to include the live part."}
-        progress("Recovery check 3/3 skipped: connect in test mode to include live read-only polling.")
+        progress("Recovery check 2/2 skipped: connect in test mode to include live read-only polling.")
         return
     driver = seq.driver
     start_count = getattr(driver, "reply_recovery_count", 0)
     start_entries = len(getattr(driver, "reply_recoveries", []))
     live = report["live"] = {"duration_s": RECOVERY_LIVE_SECONDS}
-    progress(f"Recovery check 3/3: {RECOVERY_LIVE_SECONDS} s read-only TS/TP polling on the live session.")
+    progress(f"Recovery check 2/2: {RECOVERY_LIVE_SECONDS} s read-only TS/TP polling on the live session.")
     try:
         _endurance(seq, RECOVERY_LIVE_SECONDS, RECOVERY_LIVE_POLL_S, cancel, report)
     finally:
@@ -167,7 +90,7 @@ def _recovery_check(seq, cancel, report, progress) -> None:
         live["recovered_replies"] = getattr(driver, "reply_recovery_count", 0) - start_count
         live["recoveries"] = entries
         live["bad_replies_per_100_pairs"] = (100 * live["recovered_replies"] / pairs) if pairs else None
-    progress(f"Recovery check 3/3 passed: {live['verified_pairs']} status/position pairs, "
+    progress(f"Recovery check 2/2 passed: {live['verified_pairs']} status/position pairs, "
              f"{live['recovered_replies']} bad replies recovered.")
 
 
@@ -183,7 +106,7 @@ def _motion_test(seq, kind, cycles, timeout_s, settle_s, cancel, report, progres
         raise MotorSafetyError("The motor must be at a verified READY position before testing.")
     settings = seq.inspection_settings
     increment = settings.get("SU", 0.0)
-    if not info.simulation and increment <= 0:
+    if increment <= 0:
         raise MotorSafetyError("A verified encoder increment is required for test motion.")
     margin = increment / 2
     conditions = [(0.01, 1.0)] if kind == SHORT_MOVE else [
@@ -277,9 +200,7 @@ def run_motor_test(seq, kind, *, seconds, poll_s, cycles, timeout_s, settle_s,
     telemetry_before = telemetry_snapshot(driver.telemetry) if hasattr(driver, "telemetry") else None
     try:
         _check_cancel(cancel)
-        if kind == MOCK_FAULTS:
-            _mock_faults(cancel, report)
-        elif kind == TRANSPORT_COMPARE:
+        if kind == TRANSPORT_COMPARE:
             run_transport_comparison(options, cancel, report, progress,
                                      checkpoint=lambda: save_setup_report(report, path))
         elif kind == RECOVERY_CHECK:

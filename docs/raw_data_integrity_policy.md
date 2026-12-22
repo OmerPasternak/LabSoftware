@@ -33,9 +33,8 @@ raw data with a derived result or feed analysis corrections into acquisition.
 Display scaling/downsampling must likewise never mutate acquisition buffers.
 Do not introduce additional preprocessing without the user's explicit request.
 
-Physical harmonic detection uses its original y-summed analysis path; the new
-spatial background-rejection step is simulation-only. Synthetic fixtures and
-simulation-specific algorithms must never be substituted into physical data.
+Harmonic detection uses the y-summed analysis path. Synthetic fixtures must never
+be substituted into physical data.
 
 Any future code change must preserve this boundary. If an optimization needs
 changed pixel values or discarded frames, reject that optimization and report

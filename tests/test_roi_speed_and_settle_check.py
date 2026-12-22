@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from hhg_control.camera.drivers.base_camera import TriggerMode
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
 from hhg_control.scan.roi_speed import (
     centred_roi, datasheet_fps, format_roi_speed, measure_roi_speed, pulses_captured,

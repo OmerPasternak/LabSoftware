@@ -76,7 +76,10 @@ class MotorLimits:
 
 @dataclass(frozen=True)
 class MotorInfo:
-    """Identity and connection provenance; simulated identity is always explicit."""
+    """Identity and connection provenance, saved in motor reports.
+
+    ``simulation`` is always False for the real motor; the tests' fake sets it True.
+    """
 
     controller_version: str
     stage_reference: str
@@ -99,7 +102,7 @@ class MotorStatus:
 
 
 class BaseMotor(ABC):
-    """Nonblocking motion interface shared by the physical driver and mock.
+    """Nonblocking motion interface of the motor driver.
 
     One sequencer owns the driver. ``move_to`` starts a move and returns;
     the sequencer polls ``get_status`` with bounded waits and cancellation.
@@ -162,7 +165,7 @@ class BaseMotor(ABC):
 
     @property
     def is_connected(self) -> bool:
-        """Whether this object owns an open controller/mock session."""
+        """Whether this object owns an open controller session."""
         return self._is_connected
 
     @property

@@ -23,8 +23,7 @@ def make_figure(report):
         axis.set(xlabel="Camera delay (ns)", title=f"{limits[0]}–{limits[1]} ns")
         axis.grid(alpha=0.25)
     axes[0].set_ylabel("Average integrated intensity (ADU/image)")
-    simulated = "MOCK" in str(report.get("camera", {}).get("serial_number", ""))
-    figure.suptitle(f"{'SIMULATED — ' if simulated else ''}Camera delay characterization\n"
+    figure.suptitle(f"Camera delay characterization\n"
                    f"{report['frames_per_point']} frames/delay; error bars: sample STDEV")
     return figure
 

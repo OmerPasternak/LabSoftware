@@ -213,27 +213,6 @@ def test_result_window_is_visible_and_show_blocks_child_process(monkeypatch):
         plt.close(figure)
 
 
-@pytest.mark.parametrize('height,amplitude,shots', [(2160,3500,1), (2160,5800,8), (128,3500,8)])
-def test_detector_rejects_spatially_uniform_background_ripples(height, amplitude, shots):
-    """Full-height y sums previously returned 24-27 peaks for eleven lines."""
-    from hhg_control.drivers.mock_camera import MockPcoCamera
-    camera = MockPcoCamera()
-    camera.connect()
-    try:
-        start=(camera.HEIGHT-height)//2
-        signal=camera._gaussian_profile[start:start+height]*amplitude
-        rng=np.random.default_rng(12)
-        image=(camera._dark_bank[:min(4,shots),start:start+height].mean(axis=0)
-               +signal+rng.normal(size=signal.shape)*np.sqrt(signal+36)/np.sqrt(shots))
-        regions, details=detect_harmonic_regions(image, reject_uniform_background=True)
-        assert len(regions) == len(camera.SPECTRAL_PEAKS)
-        for center, _, _ in camera.SPECTRAL_PEAKS:
-            assert any(r['x_start'] <= center < r['x_stop'] for r in regions)
-        assert 'projection' in details['detection_spectrum']
-    finally:
-        camera.close()
-
-
 def test_half_omega_orders_follow_one_odd_reference_right_to_left():
     from hhg_control.analysis.spectral import calibrate_harmonic_orders
     regions=[dict(label='a',x_start=0,x_stop=5), dict(label='b',x_start=15,x_stop=20),
@@ -245,19 +224,10 @@ def test_half_omega_orders_follow_one_odd_reference_right_to_left():
         calibrate_harmonic_orders(regions, 2, 12)
 
 
-def test_background_rejection_is_simulation_only_and_unknown_data_are_physical():
-    from hhg_control.analysis.spectral import is_simulated_spectral_source
-    assert is_simulated_spectral_source(dict(camera_serial='MOCK-EDGE-5501', camera_model='pco.edge 5.5 USB (EMULATOR)'))
-    assert not is_simulated_spectral_source({})
-    assert not is_simulated_spectral_source(dict(camera_serial='61008541', camera_model='pco.edge 5.5'))
-    assert not is_simulated_spectral_source(dict(camera_serial='61008541', camera_model='EMULATOR'))
-    assert not is_simulated_spectral_source(dict(camera_serial='MOCK-EDGE-5501'))
+def test_detection_always_uses_the_y_sum():
     y,x=np.ogrid[:128,:200]
     image=100+1000*np.exp(-.5*((y-64)/15)**2)*np.exp(-.5*((x-90)/8)**2)
-    default, info=detect_harmonic_regions(image)
-    physical, physical_info=detect_harmonic_regions(image, reject_uniform_background=False)
-    assert default == physical
-    assert info == physical_info
+    regions, info=detect_harmonic_regions(image)
+    assert any(r['x_start'] <= 90 < r['x_stop'] for r in regions)
     assert info['detection_spectrum'] == 'y sum'
-    _, simulated_info=detect_harmonic_regions(image, reject_uniform_background=True)
-    assert 'projection' in simulated_info['detection_spectrum']
+    assert info['uniform_background_rejection_enabled'] is False  # saved map layout unchanged

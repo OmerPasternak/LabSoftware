@@ -3,7 +3,7 @@
 It is a copy of ``.venv\\Scripts\\hhg-camera.exe``, the windowless launcher pip
 builds from ``[project.gui-scripts]`` in pyproject.toml. Double-clicking it
 does exactly what ``run_camera_gui.vbs`` does (see hhg_control/app_launch.py):
-the camera GUI opens in the simulated-camera mode, starts in this folder and
+the camera GUI opens disconnected, starts in this folder and
 saves data to ``data`` here by default.
 
 Run once per PC, from the LabSoftware folder, after installing the checkout:

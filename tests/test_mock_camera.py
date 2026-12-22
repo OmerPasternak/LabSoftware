@@ -1,7 +1,7 @@
 import pytest
 import numpy as np
 import time
-from hhg_control.drivers.mock_camera import MockPcoCamera
+from tests.fakes.camera import MockPcoCamera
 
 
 def test_mock_prepares_large_arrays_only_on_connect():
@@ -118,7 +118,7 @@ def test_mock_spectrum_has_separated_bright_weak_peaks_and_noise():
         camera.set_exposure_time(.001)
         frames, metadata = camera.acquire_frames(8)
         mean_image = frames.mean(axis=0)
-        regions, _ = detect_harmonic_regions(mean_image, reject_uniform_background=True)
+        regions, _ = detect_harmonic_regions(mean_image)
         for center in (240, 655, 830, 1040, 1595, 2005, 2240):
             assert any(r['x_start'] <= center < r['x_stop'] for r in regions)
         spectrum = mean_image.sum(axis=0)

@@ -9,7 +9,7 @@
   that does not pass ``settle_s`` reads this value when it runs; a different
   hold must be passed explicitly as ``settle_s=...``. It is deliberately not a
   GUI setting: change it only here, from the settle-time test (camera window,
-  Tests, button 3; hhg_control.scan.settle_test).
+  Tests, tab "Motor settle"; hhg_control.scan.settle_test).
 """
 
 from __future__ import annotations

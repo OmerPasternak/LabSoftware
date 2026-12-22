@@ -2,7 +2,8 @@
 
 Python instrument-control software for the laboratory pco.edge 5.5 camera. The
 project separates camera drivers, scan sequencing and storage, and the PyQt GUI.
-Every hardware-facing implementation has a mock counterpart for offline work.
+The program works with the real instruments only. The offline tests use fakes
+of the same drivers in `tests/fakes/`.
 
 Code is grouped into [`gui`](src/hhg_control/gui/) and
 [`camera`](src/hhg_control/camera/) packages. Shared guidance stays here and in
@@ -31,11 +32,12 @@ Launch the GUI with `.venv\Scripts\hhg-camera.exe` (see
 `run_camera_gui.bat`, or
 `.\.venv\Scripts\python.exe -m hhg_control.ui.camera_gui`. An unqualified
 `python` can import a different checkout if another copy is installed.
-The GUI defaults to the simulated camera. Selecting the physical camera never
-silently falls back to simulated data.
-Press GO to start live view; RUNNING is a status indicator and only STOP ends
-live view. After STOP, choose another camera source; the previous camera is
-disconnected before the next GO connects the selected one.
+The GUI starts disconnected. GO connects the pco.edge and the TC motor and starts
+live view; RUNNING is a status indicator and only STOP ends live view. After
+STOP, **Disconnect** releases the camera and the TC motor without closing the
+window, for example to use LabVIEW, CamWare or the TC motor window.
+The camera keeps its shutter mode when the program closes. Before connecting,
+the mode box shows the mode it was left in; connecting reads the real one.
 The mode selector offers Rolling Shutter and true Global Shutter on the
 pco.edge 5.5 USB. Changing the physical sensor mode reboots the camera; verify
 the selected mode on the camera before an experiment. Global Reset is a distinct
@@ -96,7 +98,7 @@ self-contained feature lives in [`src/HHG analysis`](src/HHG%20analysis/).
 
 Launch `.venv\Scripts\hhg-tc-motor.exe` or
 [run_TC_motor.vbs](src/hhg_control/tc_motor/run_TC_motor.vbs) for the
-independent Newport LTA-HS/SMC100 interface. It starts disconnected in Mock mode.
+independent Newport LTA-HS/SMC100 interface. It starts disconnected.
 
 - [Operator guide](src/hhg_control/tc_motor/docs/motor_smc100.md) covers lab setup,
   serial checks, STOP and physical acceptance.
@@ -134,9 +136,6 @@ completed measurements.
 The GUI activity log reports each scan's active measurement duration after all
 steps are saved. A stopped scan reports elapsed active time, and a resumed scan
 adds subsequent active time without counting the pause.
-Scan log entries identify SIMULATED or PHYSICAL acquisition. Simulated scan
-duration includes synthetic image generation and cannot establish the physical
-camera's maximum frame rate.
 If live view was running when a measurement starts, the GUI pauses its camera
 reader for the scan and restarts live view after a successful measurement. The
 measurement display samples already acquired frames through a single pending
@@ -155,9 +154,8 @@ scan step; changing to a different HDF5 hierarchy would require a reader
 migration and a new schema version.
 
 New scans use uncompressed HDF5 and a bounded writer queue so saving can overlap
-continuous camera acquisition. A simulated camera waits if storage is slower;
-a physical camera stops with a `.partial` file if the queue fills or frame
-integrity fails. Gzip remains available for slower scans. The X/Y fields are
+continuous camera acquisition. The camera stops with a `.partial` file if the
+queue fills or frame integrity fails. Gzip remains available for slower scans. The X/Y fields are
 absolute sensor coordinates (zero-based, upper endpoint excluded). Measurement
 start automatically applies and verifies those bounds; no Apply ROI click is
 needed after editing. Invalid hardware bounds, failed readback, or insufficient

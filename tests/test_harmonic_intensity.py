@@ -98,7 +98,7 @@ def test_single_triggered_reference_can_define_window_before_measurement(tmp_pat
 
 
 def test_mock_triggered_measurement_end_to_end(tmp_path):
-    from hhg_control.camera.drivers.mock_camera import MockPcoCamera
+    from tests.fakes.camera import MockPcoCamera
     from hhg_control.camera.drivers.base_camera import TriggerMode
     from hhg_control.camera.sequencer.scan_manager import CameraScanManager
 

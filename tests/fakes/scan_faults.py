@@ -1,8 +1,8 @@
-"""TEMPORARY offline check for motor scans. Remove with the camera window's test dialog.
+"""Fault cases for motor scans, run by ``tests/test_motor_camera_scan.py``.
 
-The offline check drives the real motor-scan sequencer with the simulated camera and the
-simulated TC motor, injecting the faults the bench must survive. It writes
-only small files inside the folder it is given and sends no hardware command.
+They drive the real motor-scan sequencer with the fake camera and the fake TC
+motor, injecting the faults the bench must survive. They write only small files
+inside the folder they are given and send no hardware command.
 
 Cases:
 * normal: 3 steps; every file complete, verified, with per-step motor metadata.
@@ -15,9 +15,6 @@ Cases:
   in its metadata, its frames are kept, and the scan continues.
 * camera_fault: a recorder error mid-step; the scan stops, earlier files stay
   verified, the partial file is retained and the motor is left READY.
-
-The bench test with the real instruments is the benchmark
-(``hhg_control.scan.benchmark``), started from the same dialog.
 """
 
 from __future__ import annotations
@@ -29,17 +26,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from hhg_control.camera.drivers.mock_camera import MockPcoCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
-from hhg_control.tc_motor.drivers.base import MotorError, MotorLimits
-from hhg_control.tc_motor.drivers.mock import MockMotor
+from hhg_control.scan.motor_scan import MotorScanError, MotorScanPlan, run_motor_camera_scan
+from hhg_control.scan.scan_report import summarize_motor_scan
+from hhg_control.tc_motor.drivers.base import MotorError
 from hhg_control.tc_motor.sequencer import MotorSequencer
 
-from .motor_scan import MotorScanError, MotorScanPlan, run_motor_camera_scan
-from .scan_report import summarize_motor_scan
+from .camera import MockPcoCamera
+from .motor import SIMULATED_SCAN_MOTOR_LIMITS, MockMotor
 
-# Synthetic envelope mirroring the lab profile's numbers; never a physical profile.
-SIMULATED_SCAN_MOTOR_LIMITS = MotorLimits(0.1, 40.0, 5.0, 20.0, 39.9)
 PHASE1_CASES = ("normal", "stop_and_resume", "lost_motor_reply", "drift_flagged", "camera_fault")
 
 
