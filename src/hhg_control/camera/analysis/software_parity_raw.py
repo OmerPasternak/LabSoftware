@@ -6,11 +6,12 @@ section comes first in the report, before any verdict that needs statistics:
 
 * a table of simple numbers per program (average, darkest and brightest pixel,
   pixel noise, total counts, brightest column and row, frame rate);
-* the first image as saved and the average image of each program, side by side
-  on the same grey scale;
-* one row of the first image, and the counts summed over all rows;
-* the total counts of every single image, in recording order;
-* histograms of all pixel values;
+* the first image as saved and the average image of each program on the same
+  grey scale;
+* every 1D graph as a pair, LabVIEW on the left and the new software on the
+  right with the same axes: one row of the first image, the counts summed over
+  all rows, the total counts of every single image, and the histogram of all
+  pixel values;
 * a few pixel values with the MATLAB lines that read them from the files.
 
 ``raw_look.h5`` holds the arrays behind the pictures, for MATLAB.
@@ -24,6 +25,7 @@ reads from both file formats. Units: ADU (camera counts), pixels.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -54,7 +56,8 @@ def _short_name(summary: BlockSummary) -> str:
 
 
 def _name(summary: BlockSummary) -> str:
-    return f"{SOFTWARE_NAMES[summary.block.software]} {_short_name(summary)}"
+    """Program and recording, e.g. "LabVIEW: hhg_1"."""
+    return f"{SOFTWARE_NAMES[summary.block.software]}: {_short_name(summary)}"
 
 
 def counts_per_image(summary: BlockSummary) -> np.ndarray:
@@ -211,118 +214,176 @@ def _style(axis) -> None:
     axis.set_axisbelow(True)
 
 
-def _line_width(software: str) -> float:
-    """LabVIEW is drawn wide with the new software thin on top, so both show when they coincide."""
-    return 3.2 if software == LABVIEW else 1.0
+@dataclass
+class GraphPair:
+    """One 1D graph, drawn once per program next to each other with the same axes."""
+
+    title: str
+    x_label: str
+    y_label: str
+    curves: dict[str, list[tuple[np.ndarray, np.ndarray, str]]] = field(default_factory=dict)  # program -> x, y, name
+    log: bool = False
+    steps: bool = False
+    points: bool = False  # mark every value (few points, e.g. motor positions)
+    one_after_the_other: bool = False  # repeats follow each other along x
+    fits: bool = False  # curves named "fit ..." are drawn as grey lines, the data as points
+
+    def add(self, software: str, x: np.ndarray, y: np.ndarray, name: str) -> None:
+        self.curves.setdefault(software, []).append((np.asarray(x, dtype=float), np.asarray(y, dtype=float), name))
+
+
+def _range(curves: list[tuple[np.ndarray, np.ndarray, str]], axis: int, log: bool = False) -> tuple[float, float]:
+    values = np.concatenate([curve[axis] for curve in curves])
+    values = values[np.isfinite(values) & ((values > 0) | (not log))]
+    return (float(values.min()), float(values.max())) if len(values) else (0.0, 1.0)
+
+
+def _padded(low: float, high: float, log: bool) -> tuple[float, float]:
+    if log:
+        return low / 1.6, high * 1.6
+    margin = 0.05 * (high - low) or max(abs(high) * 0.05, 1.0)
+    return low - margin, high + margin
+
+
+def draw_graph_pairs(pairs: list[GraphPair]):
+    """All 1D graphs of a report in one figure: one row per graph, one column per program.
+
+    Both panels of a row have the same axes, so shapes and heights compare at
+    a glance. Only when one program's values are more than 3 times the other's
+    (LabVIEW images that are sums, for example) does each get its own height,
+    and the titles say so.
+    """
+    from matplotlib.figure import Figure  # no pyplot: works without a display
+
+    programs = [software for software in (LABVIEW, NEW) if any(software in pair.curves for pair in pairs)]
+    figure = Figure(figsize=(14, 2.75 * len(pairs)), constrained_layout=True)
+    axes = figure.subplots(len(pairs), len(programs), squeeze=False)
+    for row, pair in zip(axes, pairs):
+        spans = {software: _range(curves, 1, pair.log) for software, curves in pair.curves.items()}
+        peaks = [abs(span[1]) for span in spans.values()]
+        shared = max(peaks) <= 3 * max(min(peaks), 1e-12)
+        everything = [curve for curves in pair.curves.values() for curve in curves]
+        for axis, software in zip(row, programs):
+            curves = pair.curves.get(software, [])
+            axis.set_title(f"{SOFTWARE_NAMES[software]}: {pair.title}" + ("" if shared else " (own height scale)"),
+                           fontsize=10, loc="left", pad=14 if pair.one_after_the_other and len(curves) > 1 else 6)
+            _style(axis)
+            if not curves:
+                axis.text(0.5, 0.5, "no data", transform=axis.transAxes, ha="center", va="center", color="0.5")
+                continue
+            for number, (x, y, name) in enumerate(curves):
+                look = {"color": SOFTWARE_COLORS[software], "lw": 1.1, "label": name}
+                if pair.points:
+                    look.update(marker="o", ms=3)
+                if pair.fits and name.startswith("fit"):
+                    look.update(color="0.35", marker=None, ls="-" if number < 2 else "--")
+                elif pair.fits:
+                    look.update(marker="o" if number < 2 else "x", ms=4, ls="none")
+                elif not pair.one_after_the_other:
+                    look["ls"] = ("-", "--", ":", "-.")[number % 4]
+                if pair.steps:
+                    axis.step(x, y, where="mid", **look)
+                else:
+                    axis.plot(x, y, **look)
+                if pair.one_after_the_other and len(curves) > 1:
+                    axis.text(float(np.mean(x)), 1.0, name, transform=axis.get_xaxis_transform(), ha="center",
+                              va="bottom", fontsize=8)
+            if pair.log:
+                axis.set_yscale("log")
+            span = _range(everything, 1, pair.log) if shared else spans[software]
+            axis.set_ylim(*_padded(*span, pair.log))
+            low, high = _range(everything, 0)
+            margin = 0.01 * (high - low) if pair.points or pair.fits else 0.0
+            axis.set_xlim(low - margin, high + margin)
+            axis.set_xlabel(pair.x_label)
+            axis.set_ylabel(pair.y_label)
+            if len(curves) > 1 and not pair.one_after_the_other:
+                axis.legend(frameon=False, fontsize=8, ncols=len(curves), loc="lower right",
+                            bbox_to_anchor=(1.0, 1.0), borderaxespad=0.1, handlelength=1.6, columnspacing=1.0)
+    return figure
+
+
+def draw_images(firsts: list[BlockSummary], title: str,
+                columns: tuple[str, str] = ("first image", "average of all images")):
+    """``first_image`` and ``mean_image`` of each program (rows), one grey scale per column.
+
+    When one program's values are more than 3 times the other's, each image
+    gets its own scale, and the titles say so.
+    """
+    from matplotlib.figure import Figure
+
+    figure = Figure(figsize=(14, 3.1 * len(firsts)), constrained_layout=True)
+    axes = figure.subplots(len(firsts), 2, squeeze=False)
+    for column, (what, pick) in enumerate(zip(columns, (lambda s: s.first_image, lambda s: s.mean_image))):
+        scales = [_limits([pick(s)]) for s in firsts]
+        shared = max(high for _, high in scales) <= 3 * max(min(high for _, high in scales), 1e-12)
+        if shared:
+            scales = [_limits([pick(s) for s in firsts])] * len(firsts)
+        for axis, s, (low, high) in zip(axes[:, column], firsts, scales):
+            height, width = s.image_shape
+            shown = axis.imshow(pick(s), cmap="gray", vmin=low, vmax=high, aspect="auto",
+                                interpolation="nearest", extent=(0.5, width + 0.5, height + 0.5, 0.5))
+            axis.set_title(f"{_name(s)}, {what}" + ("" if shared else " (own grey scale)"), fontsize=10)
+            axis.set_xlabel("x (px)")
+            axis.set_ylabel("y (px)")
+            figure.colorbar(shown, ax=axis, label="ADU")
+    figure.suptitle(f"{title}: raw images (brightest 0.2 % shown white)", fontsize=11)
+    return figure
+
+
+def _histogram(group: list[BlockSummary]) -> tuple[np.ndarray, np.ndarray] | None:
+    """Pixel values and how many pixels per image have them, without the brightest 0.01 %."""
+    group = [s for s in group if s.histogram is not None and s.native_frames]
+    if not group:
+        return None
+    counts = np.zeros(max(len(s.histogram) for s in group))
+    for s in group:
+        counts[:len(s.histogram)] += s.histogram
+    counts /= sum(s.native_frames for s in group)
+    stop = int(np.searchsorted(np.cumsum(counts), 0.9999 * counts.sum())) + 1
+    values = np.arange(int(np.flatnonzero(counts)[0]), stop)
+    return values, np.where(counts[values] > 0, counts[values], np.nan)
+
+
+def graph_pairs(summaries: list[BlockSummary], kind: str) -> list[GraphPair]:
+    """The raw 1D graphs of one kind (dark or HHG)."""
+    groups = _groups(summaries, kind)
+    firsts = [group[0] for group in groups.values()]
+    row = _check_positions(summaries, kind)[1 if kind == HHG else 0][0]
+    rows = firsts[0].rows
+    line = GraphPair(f"row y = {row + 1} of the first image", "x (px)", "pixel value (ADU)")
+    columns = GraphPair(f"rows {rows[0] + 1} to {rows[1]} summed, average image", "x (px)", "counts per column (ADU)")
+    every = GraphPair("total counts of every image", "image number", "total counts (ADU)", one_after_the_other=True)
+    histogram = GraphPair("how often each pixel value occurs", "pixel value (ADU)", "pixels per image",
+                          log=True, steps=True)
+    for software, group in groups.items():
+        start = 1
+        for s in group:
+            x = np.arange(1, s.image_shape[1] + 1)
+            if s is group[0] and row < s.image_shape[0]:
+                line.add(software, x, s.first_image[row], _short_name(s))
+            columns.add(software, x, s.spectra.mean(axis=0, dtype=np.float64), _short_name(s))
+            counts = counts_per_image(s)
+            every.add(software, np.arange(start, start + len(counts)), counts, _short_name(s))
+            start += len(counts)
+        values = _histogram(group)
+        if values is not None:
+            histogram.add(software, *values, "")
+    return [pair for pair in (line, columns, every, histogram) if pair.curves]
 
 
 def write_raw_figures(summaries: list[BlockSummary], folder: Path) -> list[str]:
     """Write the raw pictures as PNG and return their file names, in report order."""
-    from matplotlib.figure import Figure  # no pyplot: works without a display
-
     folder.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
-
-    def save(figure, name: str) -> None:
-        figure.savefig(filesystem_path(folder / name), dpi=120)
-        written.append(name)
-
     for kind in (DARK, HHG):
         groups = _groups(summaries, kind)
         if not groups:
             continue
-        firsts = [group[0] for group in groups.values()]
-        figure = Figure(figsize=(14, 3.1 * len(firsts)), constrained_layout=True)
-        axes = figure.subplots(len(firsts), 2, squeeze=False)
-        for column, (title, pick) in enumerate((("first image", lambda s: s.first_image),
-                                                ("average of all images", lambda s: s.mean_image))):
-            low, high = _limits([pick(s) for s in firsts])
-            for axis, s in zip(axes[:, column], firsts):
-                height, width = s.image_shape
-                shown = axis.imshow(pick(s), cmap="gray", vmin=low, vmax=high, aspect="auto",
-                                    interpolation="nearest", extent=(0.5, width + 0.5, height + 0.5, 0.5))
-                axis.set_title(f"{_name(s)}: {title}", fontsize=10)
-                axis.set_xlabel("x (px)")
-                axis.set_ylabel("y (px)")
-            figure.colorbar(shown, ax=axes[:, column], label="ADU")
-        figure.suptitle(f"{KIND_NAMES[kind]}: raw images, same grey scale for both programs (brightest 0.2 % shown white)", fontsize=11)
-        save(figure, f"raw_images_{kind}.png")
-
-        row = _check_positions(summaries, kind)[1 if kind == HHG else 0][0]
-        figure = Figure(figsize=(14, 7), constrained_layout=True)
-        top, bottom = figure.subplots(2, 1)
-        for s in firsts:
-            if row < s.image_shape[0]:
-                top.plot(np.arange(1, s.image_shape[1] + 1), s.first_image[row], label=_name(s),
-                         color=SOFTWARE_COLORS[s.block.software], lw=_line_width(s.block.software))
-        shots = " (different laser shots, so the heights differ)" if kind == HHG and len(firsts) > 1 else ""
-        top.set_title(f"{KIND_NAMES[kind]}: row y = {row + 1} of the first image{shots}", fontsize=10)
-        top.set_ylabel("pixel value (ADU)")
-        for software, group in groups.items():
-            for number, s in enumerate(group):
-                bottom.plot(np.arange(1, s.image_shape[1] + 1), s.spectra.mean(axis=0, dtype=np.float64),
-                            color=SOFTWARE_COLORS[software], lw=_line_width(software), alpha=0.8,
-                            label=SOFTWARE_NAMES[software] if number == 0 else None)
-        bottom.set_title(f"{KIND_NAMES[kind]}: rows {firsts[0].rows[0] + 1} to {firsts[0].rows[1]} summed, "
-                         "average over the images, every recording", fontsize=10)
-        bottom.set_ylabel("counts per column (ADU)")
-        for axis in (top, bottom):
-            axis.set_xlabel("x (px)")
-            _style(axis)
-            axis.legend(frameon=False)
-        save(figure, f"raw_curves_{kind}.png")
-
-    kinds = [kind for kind in (DARK, HHG) if _groups(summaries, kind)]
-    figure = Figure(figsize=(14, 3.4 * len(kinds)), constrained_layout=True)
-    for axis, kind in zip(np.atleast_1d(figure.subplots(len(kinds), 1)), kinds):
-        start = 1
-        used = set()
-        for s in sorted((s for s in summaries if s.block.kind == kind), key=lambda s: s.block.order):
-            counts = counts_per_image(s)
-            software = s.block.software
-            axis.plot(np.arange(start, start + len(counts)), counts, lw=0.9, color=SOFTWARE_COLORS[software],
-                      marker="." if len(counts) < 50 else None,
-                      label=None if software in used else SOFTWARE_NAMES[software])
-            used.add(software)
-            axis.text(start + len(counts) / 2, 1.0, _short_name(s), transform=axis.get_xaxis_transform(),
-                      ha="center", va="bottom", fontsize=8)
-            start += len(counts)
-            axis.axvline(start - 0.5, color="0.7", lw=0.8)
-        axis.set_title(f"{KIND_NAMES[kind]}: total counts of every image, recordings one after the other",
-                       fontsize=10, pad=16)
-        axis.set_xlabel("image number")
-        axis.set_ylabel("total counts (ADU)")
-        _style(axis)
-        axis.legend(frameon=False)
-    save(figure, "raw_counts_per_image.png")
-
-    kinds = [kind for kind in kinds
-             if any(s.histogram is not None for s in summaries if s.block.kind == kind)]
-    if kinds:
-        figure = Figure(figsize=(14, 3.4 * len(kinds)), constrained_layout=True)
-        for axis, kind in zip(np.atleast_1d(figure.subplots(len(kinds), 1)), kinds):
-            limit = 1
-            for software, group in _groups(summaries, kind).items():
-                group = [s for s in group if s.histogram is not None and s.native_frames]
-                if not group:
-                    continue
-                counts = np.zeros(max(len(s.histogram) for s in group))
-                for s in group:
-                    counts[:len(s.histogram)] += s.histogram
-                counts /= sum(s.native_frames for s in group)
-                limit = max(limit, int(np.searchsorted(np.cumsum(counts), 0.9999 * counts.sum())) + 1)
-                axis.step(np.arange(len(counts)), np.where(counts > 0, counts, np.nan), where="mid",
-                          color=SOFTWARE_COLORS[software], lw=_line_width(software),
-                          label=SOFTWARE_NAMES[software])
-            axis.set_xlim(0, limit * 1.05)
-            axis.set_yscale("log")
-            axis.set_title(f"{KIND_NAMES[kind]}: how often each pixel value occurs (brightest 0.01 % cut off)",
-                           fontsize=10)
-            axis.set_xlabel("pixel value (ADU)")
-            axis.set_ylabel("pixels per image")
-            _style(axis)
-            axis.legend(frameon=False)
-        save(figure, "raw_histograms.png")
+        for name, figure in ((f"raw_images_{kind}.png", draw_images([g[0] for g in groups.values()], KIND_NAMES[kind])),
+                             (f"raw_graphs_{kind}.png", draw_graph_pairs(graph_pairs(summaries, kind)))):
+            figure.savefig(filesystem_path(folder / name), dpi=120)
+            written.append(name)
     return written
 
 
@@ -349,8 +410,9 @@ def write_raw_arrays(summaries: list[BlockSummary], path: Path) -> None:
 def raw_look_lines(summaries: list[BlockSummary], figures: list[str]) -> list[str]:
     """The raw section of the report, as Markdown lines."""
     lines = ["## Raw look", "",
-             "Straight from the files: nothing subtracted, normalized, smoothed or lined up. "
-             "Row 1 (camera timestamp) is left out of the numbers.", ""]
+             "Straight from the files: nothing subtracted, normalized, smoothed or lined up. LabVIEW is on the "
+             "left, the new software on the right, with the same axes. Row 1 (camera timestamp) is left out of "
+             "the numbers.", ""]
     for kind in (DARK, HHG):
         lines += _glance_lines(summaries, kind)
     lines += [f"![{name}](figures/{name})" for name in figures] + [""]

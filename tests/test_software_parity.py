@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from hhg_control.camera.analysis import software_parity as parity
-from hhg_control.camera.analysis import software_parity_folders as folders
+from hhg_control.camera.analysis import software_parity_parts as parts
 from hhg_control.camera.drivers.pco_timestamp import encode_bcd_timestamp
 
 HEIGHT, WIDTH = 24, 160
@@ -133,6 +133,7 @@ def _verdicts(results: dict) -> dict[str, str]:
 
 
 def _run(manifest: Path, tmp_path: Path, **overrides):
+    overrides.setdefault("make_figures", False)  # drawn only where the figures matter: it takes seconds
     options = parity.ParityOptions(tolerances=dict(LOOSE), **overrides)
     return parity.run_parity_comparison(manifest, tmp_path / "report", options, log=lambda *_: None)
 
@@ -140,7 +141,7 @@ def _run(manifest: Path, tmp_path: Path, **overrides):
 # --- whole-session behaviour ------------------------------------------------
 
 def test_equivalent_programs_pass_and_report_is_written(tmp_path):
-    results = _run(_session(tmp_path), tmp_path)
+    results = _run(_session(tmp_path), tmp_path, make_figures=True)
     verdicts = _verdicts(results)
     assert results["overall"] == parity.PASS, [c for c in results["checks"] if c["verdict"] != parity.PASS]
     assert verdicts["Image size"] == parity.PASS
@@ -149,8 +150,7 @@ def test_equivalent_programs_pass_and_report_is_written(tmp_path):
     assert verdicts["Frame count and order (New software)"] == parity.PASS
     assert len(results["hhg"]["windows"]) == len(PEAKS_X)
     report = tmp_path / "report"
-    for name in ("report.html", "report.md", "results.json", "harmonic_windows.json", "blocks_used.csv",
-                 "raw_look.h5"):
+    for name in ("report.html", "report.md", "results.json", "harmonic_windows.json", "raw_look.h5"):
         assert (report / name).is_file()
     assert (report / "figures" / "hhg_mean_spectra.png").is_file()
     stored = json.loads((report / "results.json").read_text(encoding="utf-8"))
@@ -160,7 +160,7 @@ def test_equivalent_programs_pass_and_report_is_written(tmp_path):
 
 
 def test_flipped_new_software_images_are_reported(tmp_path):
-    results = _run(_session(tmp_path, new_flip=True), tmp_path)
+    results = _run(_session(tmp_path, new_flip=True), tmp_path, make_figures=True)
     verdicts = _verdicts(results)
     assert verdicts["Orientation and position (HHG spectra)"] == parity.FAIL
     assert verdicts["Orientation (dark fixed pattern)"] == parity.FAIL
@@ -213,7 +213,7 @@ def test_frame_ids_are_checked_when_the_camera_timestamp_is_off(tmp_path):
 
 
 def test_hhg_yields_are_not_dark_subtracted_when_one_program_lacks_darks(tmp_path):
-    results = _run(_session(tmp_path, labview_darks=False), tmp_path)
+    results = _run(_session(tmp_path, labview_darks=False), tmp_path, make_figures=True)
     assert _verdicts(results)["Dark subtraction of HHG data"] == parity.INFO
     assert results["hhg"]["dark_subtracted"] is False
     yields = [row for row in results["metrics"] if row["metric"] == "harmonic_yield_adu"]
@@ -229,7 +229,7 @@ def test_wrong_expected_count_fails(tmp_path):
 
 def test_labview_sums_are_compared_with_summed_new_frames(tmp_path):
     results = _run(_session(tmp_path, labview_sum=4), tmp_path,
-                   labview_image=parity.LabviewImageKind.parse("sum:4"))
+                   labview_image=parity.LabviewImageKind.parse("sum:4"), make_figures=True)
     verdicts = _verdicts(results)
     assert verdicts["Frame count and order (LabVIEW)"] == parity.NOT_CHECKED
     assert verdicts["Frame count and order (New software)"] == parity.PASS
@@ -299,9 +299,10 @@ def test_labview_files_are_ordered_numerically_and_read_unchanged(tmp_path):
         image[1, 3] = 70000 + number  # above 16 bits: kept, not saturated
         image.astype(">u4").tofile(tmp_path / f"run_{number}.bin")
         values[number] = image
-    images, headers = parity.find_labview_images(tmp_path)
+    recording = parity.find_labview_recording(tmp_path)
+    images = recording.images
     assert [path.name for path in images] == ["run_1.bin", "run_2.bin", "run_10.bin"]
-    assert headers == [tmp_path / "run.txt"]
+    assert recording.header == tmp_path / "run.txt"
     read = parity.read_labview_file(images[2], 4, 2)
     assert read.shape == (1, 2, 4) and read.dtype == np.uint32
     np.testing.assert_array_equal(read[0], values[10])
@@ -314,11 +315,46 @@ def test_labview_files_are_ordered_numerically_and_read_unchanged(tmp_path):
         parity.read_labview_file(tmp_path / "short.bin", 4, 2)
 
 
-def test_labview_non_numeric_suffix_is_refused(tmp_path):
-    (tmp_path / "run.txt").write_text("4_2\n")
-    np.zeros((2, 4), dtype=">u4").tofile(tmp_path / "run_final.bin")
-    with pytest.raises(ValueError, match="not a number"):
-        parity.find_labview_images(tmp_path / "run.txt")
+def test_labview_file_names_do_not_matter(tmp_path):
+    image = np.arange(8, dtype=np.uint32).reshape(2, 4)
+    named = tmp_path / "named"  # no number after the header's name: natural name order
+    named.mkdir()
+    (named / "run.txt").write_text("4_2\n")
+    for index, name in enumerate(("run_a10.bin", "run_a2.bin")):
+        (image + index).astype(">u4").tofile(named / name)
+    assert [path.name for path in parity.find_labview_recording(named).images] == ["run_a2.bin", "run_a10.bin"]
+    free = tmp_path / "free"  # images and header with unrelated names, next to an unrelated text file
+    free.mkdir()
+    (free / "size.txt").write_text("4_2\n")
+    (free / "notes.txt").write_text("laser blocked\n")
+    for name in ("x1.bin", "x2.bin"):
+        image.astype(">u4").tofile(free / name)
+    (recording,) = parity.labview_recordings(free)
+    assert recording.header == free / "size.txt" and len(recording.images) == 2
+    (free / "size.txt").unlink()  # no header at all: the size comes from the new software
+    block = parity.Block(1, parity.LABVIEW, parity.DARK, free)
+    with pytest.raises(ValueError, match="labview-shape"):
+        parity.summarize_block(block, parity.ParityOptions())
+    summary = parity.summarize_block(block, parity.ParityOptions(fallback_shape=(4, 2)))
+    np.testing.assert_array_equal(summary.first_frame, image)
+    assert "taken from the new software" in summary.warnings[0] and len(summary.warnings) == 1
+    for old, new in (("x1.bin", "first.bin"), ("x2.bin", "second.bin")):
+        (free / old).rename(free / new)
+    unordered = parity.summarize_block(block, parity.ParityOptions(labview_shape=(4, 2)))
+    assert "only the order of the names" in unordered.warnings[0]
+
+
+def test_several_labview_recordings_in_one_folder_are_kept_apart(tmp_path):
+    for stem in ("scan", "scan_2"):  # scan_2_0.bin also starts with "scan_", scan_20.bin with "scan_2"
+        (tmp_path / f"{stem}.txt").write_text("4_2\n")
+        for index in (0, 2, 20):
+            np.zeros((2, 4), dtype=">u4").tofile(tmp_path / f"{stem}_{index}.bin")
+    found = {recording.path.name: len(recording.images) for recording in parity.labview_recordings(tmp_path)}
+    assert found == {"scan.txt": 3, "scan_2.txt": 3}
+    assert parity.find_labview_recording(tmp_path / "scan_20.bin").header == tmp_path / "scan.txt"
+    assert parity.find_labview_recording(tmp_path / "scan_2_0.bin").header == tmp_path / "scan_2.txt"
+    with pytest.raises(ValueError, match="holds 2 recordings"):
+        parity.find_labview_recording(tmp_path)
 
 
 def test_manifest_validation(tmp_path):
@@ -441,135 +477,189 @@ def test_html_report_rendering():
     assert "<li>item <code>code</code></li>" in page and '<img src="figures/a.png"' in page
 
 
-# --- two-folder mode ----------------------------------------------------------
+# --- parts --------------------------------------------------------------------
 
-def _folder_session(root: Path, *, interleaved: bool = True) -> tuple[Path, Path, list[tuple[str, str]]]:
-    """The 12 blocks saved as in the lab: LabVIEW/<block>/ and New software/<block>/, five minutes apart."""
-    labview, new = root / "LabVIEW", root / "New software"
-    plan = [(software, "dark") for software in DARK_ORDER] + [(software, "hhg") for software in HHG_ORDER]
-    if not interleaved:  # darks first, then all LabVIEW HHG blocks, then all new-software HHG blocks
-        plan = sorted(plan, key=lambda item: (item[1] != "dark", item[0] != "labview"))
-    start = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
-    used: dict[tuple[str, str], int] = {}
-    for order, (software, kind) in enumerate(plan, start=1):
-        recorded = start + timedelta(minutes=5 * order)
-        frames, counters = _frames(order, light=kind == "hhg")
-        used[(software, kind)] = count = used.get((software, kind), 0) + 1
+def _recorded(folder: Path, minute: int) -> None:
+    """Set the file times of a LabVIEW recording."""
+    stamp = (datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc) + timedelta(minutes=minute)).timestamp()
+    for path in folder.iterdir():
+        os.utime(path, (stamp, stamp))
+
+
+def _start_text(minute: int) -> str:
+    return (datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc) + timedelta(minutes=minute)).isoformat()
+
+
+def _meaningless_names(root: Path, *, new_gain: float = 1.0) -> dict[str, Path]:
+    """Dark and HHG of both programs, plus a LabVIEW repeat, in folders whose names say nothing."""
+    plan = {"a1": ("labview", False, 1.0), "a2": ("labview", True, 1.0), "b7": ("new", True, new_gain),
+            "b8": ("new", False, 1.0), "dark blue": ("labview", True, 1.0)}
+    for order, (name, (software, light, gain)) in enumerate(plan.items(), start=1):
+        frames, counters = _frames(order, light=light, gain=gain)
         if software == "new":
-            base = "dark" if kind == "dark" else "HHG Scan"  # the camera GUI's Header field
-            _write_new(new / (base if count == 1 else f"{base}_{count}"), frames, counters, order,
-                       started=recorded.isoformat(), num_frames=FRAMES)
+            _write_new(root / name, frames, counters, order, started=_start_text(5 * order), num_frames=FRAMES)
         else:
-            folder = labview / f"{kind}_{count}"
-            _write_labview(folder, frames)
-            for path in folder.iterdir():
-                os.utime(path, (recorded.timestamp(), recorded.timestamp()))
-    return labview, new, plan
+            _write_labview(root / name, frames)
+            _recorded(root / name, 5 * order)
+    return {name: root / name for name in plan}
 
 
-def test_two_folder_mode_finds_the_blocks_in_recording_order_and_passes(tmp_path):
-    labview, new, plan = _folder_session(tmp_path)
-    found = folders.find_blocks(labview, new)
-    assert [(block.software, block.kind) for block in found.blocks] == plan
-    assert found.notes == []
-    assert all(block.expected_frames == FRAMES for block in found.blocks if block.software == "new")
-    assert "start time in the .h5 file" in found.blocks[1].notes
-    results = folders.run_folder_comparison(labview, new, options=parity.ParityOptions(tolerances=dict(LOOSE)),
-                                            log=lambda *_: None)
-    assert results["overall"] == parity.PASS, [c for c in results["checks"] if c["verdict"] != parity.PASS]
-    output = Path(results["output_dir"])
-    assert output.parent == tmp_path and output.name.startswith("parity_report_")
-    page = (output / "report.html").read_text(encoding="utf-8")
-    assert '<img src="figures/hhg_mean_spectra.png"' in page and '<h2 class="pass">' in page
-    again = parity.read_manifest(output / "blocks_used.csv")
-    assert [(b.order, b.software, b.kind, b.path, b.expected_frames) for b in again] == \
-        [(b.order, b.software, b.kind, b.path, b.expected_frames) for b in found.blocks]
+def _find(*items: tuple[Path, str]) -> list:
+    return [recording for path, software in items for recording in parts.find_recordings(path, software)]
 
 
-def test_two_folder_mode_warns_when_the_programs_are_not_interleaved(tmp_path):
-    labview, new, plan = _folder_session(tmp_path, interleaved=False)
-    found = folders.find_blocks(labview, new)
-    assert [(block.software, block.kind) for block in found.blocks] == plan
-    assert any("not interleaved" in note for note in found.notes)
+def test_parts_go_by_the_box_and_not_by_the_name(tmp_path):
+    at = _meaningless_names(tmp_path)
+    darks = _find((at["a1"], parity.LABVIEW), (at["b8"], parity.NEW))
+    options = parity.ParityOptions(tolerances=dict(LOOSE, harmonic_yield_adu=("rel", 0.2)))
+    dark = parts.run_part("dark", darks, options=options, log=lambda *_: None)
+    assert dark["overall"] == parity.PASS, dark["checks"]
+    assert Path(dark["output_dir"]).parent == tmp_path
+    assert Path(dark["output_dir"]).name.startswith("parity_report_dark_")
+    assert not any("armonic" in check["check"] for check in dark["checks"])
+    # "dark blue" is an HHG recording because it was given to the HHG part.
+    light = _find((at["a2"], parity.LABVIEW), (at["dark blue"], parity.LABVIEW), (at["b7"], parity.NEW))
+    hhg = parts.run_part("hhg", light, darks, options=options, log=lambda *_: None)
+    assert hhg["overall"] == parity.PASS, [c for c in hhg["checks"] if c["verdict"] != parity.PASS]
+    assert hhg["hhg"]["dark_subtracted"] is True
+    about_darks = [check["check"] for check in hhg["checks"] if "dark" in check["check"].lower()]
+    assert about_darks == ["Darks fit the HHG recordings"]  # everything else about darks is in the dark part
+    report = Path(hhg["report_html"]).read_text(encoding="utf-8")
+    assert "raw_graphs_hhg.png" in report and "raw_graphs_dark.png" not in report
 
 
-def test_kind_comes_from_the_folder_name():
-    for name in ("dark", "dark_2", "Darks", "HHG_bg", "bg1", "background", "session/dark_1/scan"):
-        assert folders.kind_from_name(name) == parity.DARK, name
-    for name in ("hhg", "HHG Scan_2", "nobg", "bright", "hhg_05"):
-        assert folders.kind_from_name(name) == parity.HHG, name
+def test_parts_report_differences(tmp_path):
+    at = _meaningless_names(tmp_path, new_gain=1.6)
+    options = parity.ParityOptions(tolerances=dict(LOOSE), make_figures=False)
+    light = _find((at["a2"], parity.LABVIEW), (at["dark blue"], parity.LABVIEW), (at["b7"], parity.NEW))
+    darks = _find((at["a1"], parity.LABVIEW), (at["b8"], parity.NEW))
+    hhg = parts.run_part("hhg", light, darks, options=options, log=lambda *_: None)
+    assert hhg["overall"] == parity.DIFFERENT and parity.DIFFERENT in _metric_verdicts(hhg, "harmonic_yield_adu")
+    assert _verdicts(hhg)["Darks fit the HHG recordings"] == parity.PASS
+    frames, counters = _frames(9, light=False, offset=3.0)
+    _write_new(tmp_path / "c", frames, counters, 9)
+    shifted = _find((at["a1"], parity.LABVIEW), (tmp_path / "c", parity.NEW))
+    dark = parts.run_part("dark", shifted, options=options, log=lambda *_: None)
+    assert dark["overall"] == parity.DIFFERENT and _metric_verdicts(dark, "dark_mean_adu") == {parity.DIFFERENT}
 
 
-def test_two_folder_mode_splits_loose_files_and_falls_back_to_file_times(tmp_path):
-    labview, new = tmp_path / "LV", tmp_path / "NEW"
-    labview.mkdir()
-    base = datetime(2027, 1, 5, 12, 0, tzinfo=timezone.utc).timestamp()
-    for stem, minute in (("scan", 1), ("scan_2", 3)):  # two scans in one folder, names sharing a start
-        (labview / f"{stem}.txt").write_text(f"{WIDTH}_{HEIGHT}\n")
-        frames, _ = _frames(minute, light=True, frames=4)
-        for index, image in enumerate(frames):
-            path = labview / f"{stem}_{index}.bin"
-            image.astype(">u4").tofile(path)
-            os.utime(path, (base + 60 * minute, base + 60 * minute))
-    for name, run, minute in (("a.h5", "r1", 2), ("dark_b.h5", "r2", 4)):  # single-file runs, no start time
-        frames, counters = _frames(minute, light=False, frames=4)
-        _write_new(new, frames, counters, minute, file_name=name, run_id=run)
-        os.utime(new / name, (base + 60 * minute, base + 60 * minute))
-    found = folders.find_blocks(labview, new)
-    assert [(b.software, b.kind, b.path.name) for b in found.blocks] == [
-        ("labview", "hhg", "scan.txt"), ("new", "hhg", "a.h5"), ("labview", "hhg", "scan_2.txt"),
-        ("new", "dark", "dark_b.h5")]
-    assert "file modification time" in found.blocks[1].notes
-    assert len(parity.find_labview_images(labview / "scan.txt")[0]) == 4  # scan_2_*.bin not taken
+def test_a_dark_that_does_not_fit_is_reported_before_it_is_trusted(tmp_path):
+    at = _meaningless_names(tmp_path)
+    options = parity.ParityOptions(tolerances=dict(LOOSE), make_figures=False)
+    light = _find((at["a2"], parity.LABVIEW), (at["b7"], parity.NEW))
+    frames, counters = _frames(8, light=False, skip_at=20)  # a lost frame, and another exposure
+    _write_new(tmp_path / "bad", frames, counters, 8)
+    with h5py.File(tmp_path / "bad" / "step_0000.h5", "r+") as h5:
+        h5.attrs["exposure_time_s"] = 0.002
+    results = parts.run_part("hhg", light, _find((at["a1"], parity.LABVIEW), (tmp_path / "bad", parity.NEW)),
+                             options=options, log=lambda *_: None)
+    detail = next(c for c in results["checks"] if c["check"] == "Darks fit the HHG recordings")
+    assert detail["verdict"] == parity.FAIL and results["overall"] == parity.DIFFERENT
+    assert "1 missing" in detail["detail"] and "exposure 0.002 instead of 0.001" in detail["detail"]
+    ids = [*range(20), *range(21, FRAMES + 1)]  # camera timestamp off: only the saved ids show the lost image
+    frames, _ = _frames(8, light=False, timestamp=False)
+    _write_new(tmp_path / "untimed", frames, ids, 8, timestamp=False)
+    results = parts.run_part("hhg", light, _find((at["a1"], parity.LABVIEW), (tmp_path / "untimed", parity.NEW)),
+                             options=options, log=lambda *_: None)
+    detail = next(c for c in results["checks"] if c["check"] == "Darks fit the HHG recordings")
+    assert detail["verdict"] == parity.FAIL and "irregular frame_id" in detail["detail"]
+    _write_labview(tmp_path / "small", np.zeros((3, HEIGHT, WIDTH // 2), dtype=np.uint32))  # half the width
+    (tmp_path / "small" / "scan.txt").write_text(f"{WIDTH // 2}_{HEIGHT}\n")
+    results = parts.run_part("hhg", light, _find((tmp_path / "small", parity.LABVIEW), (at["b8"], parity.NEW)),
+                             options=options, log=lambda *_: None)
+    assert _verdicts(results)["Darks fit the HHG recordings"] == parity.FAIL
+    assert _verdicts(results)["Dark subtraction of HHG data"] == parity.INFO  # from neither program
 
 
-def test_two_folder_mode_refuses_ambiguous_layouts(tmp_path):
-    labview, new = tmp_path / "a", tmp_path / "b"
-    (labview / "inner").mkdir(parents=True)
-    new.mkdir()
-    with pytest.raises(ValueError, match="at least one"):
-        folders.find_blocks(None, None)
-    with pytest.raises(ValueError, match="separate"):
-        folders.find_blocks(labview, labview)
-    with pytest.raises(ValueError, match="separate"):
-        folders.find_blocks(labview, labview / "inner")
-    with pytest.raises(FileNotFoundError, match="No LabVIEW"):
-        folders.find_blocks(labview, new)
+def test_interrupted_recordings_are_mentioned(tmp_path):
     frames, counters = _frames(1, light=False, frames=4)
-    _write_labview(labview / "hhg_1", frames)
-    with pytest.raises(FileNotFoundError, match="new-software"):
-        folders.find_blocks(labview, new)
-    for name, run in (("x_step_0000.h5", "r1"), ("x_step_0001.h5", "r1"), ("y_step_0000.h5", "r2")):
-        _write_new(new, frames, counters, 1, file_name=name, run_id=run)
-    with pytest.raises(ValueError, match="run_id"):
-        folders.find_blocks(labview, new)
+    for run in ("r1", "r2"):  # two runs in one folder; only r1 was interrupted at its second step
+        _write_new(tmp_path / "mixed", frames, counters, 1, file_name=f"x_{run}_step_0000.h5", run_id=run)
+    (tmp_path / "mixed" / "x_r1_step_0001.h5.partial").write_bytes(b"")
+    (tmp_path / "cut").mkdir()
+    (tmp_path / "cut" / "y_step_0000.h5.partial").write_bytes(b"")
+    problems = {item.files[0].name: parity.summarize_block(block, parity.ParityOptions()).problems
+                for item in parts.find_recordings(tmp_path / "mixed", parity.NEW)
+                for block in parts.make_blocks([item], [], parity.DARK)}
+    assert "interrupted" in problems["x_r1_step_0000.h5"][0] and problems["x_r2_step_0000.h5"] == []
+    assert parts.interrupted_folders(tmp_path) == [tmp_path / "cut"]
+    with pytest.raises(FileNotFoundError, match="interrupted"):
+        parts.find_recordings(tmp_path / "cut", parity.NEW)
 
 
-def test_two_folder_mode_notes_interrupted_files_and_keeps_reports_out_of_the_data(tmp_path):
-    labview, new, _ = _folder_session(tmp_path)
-    (new / "stopped").mkdir()
-    (new / "stopped" / "x_step_0000.h5.partial").write_bytes(b"")
-    found = folders.find_blocks(labview, new)
-    assert len(found.blocks) == 12 and any(".h5.partial" in note for note in found.notes)
+def test_hhg_part_works_without_darks_and_says_so(tmp_path):
+    at = _meaningless_names(tmp_path)
+    light = _find((at["a2"], parity.LABVIEW), (at["b7"], parity.NEW))
+    only_one = _find((at["a1"], parity.LABVIEW))  # a dark from one program only is not used
+    messages: list[str] = []
+    results = parts.run_part("hhg", light, only_one, options=parity.ParityOptions(
+        tolerances=dict(LOOSE), make_figures=False), log=messages.append)
+    assert results["hhg"]["dark_subtracted"] is False
+    assert any("No darks subtracted" in text for text in messages)
+    assert any("One more LabVIEW recording" in text for text in messages)
+
+
+def test_finding_recordings(tmp_path):
+    frames, counters = _frames(1, light=False, frames=4)
+    mixed = tmp_path / "mixed"  # files of two runs in one folder, plus a report folder to skip
+    for name, run, minute in (("x_0.h5", "r1", 9), ("x_1.h5", "r1", 9), ("y.h5", "r2", 3)):
+        _write_new(mixed, frames, counters, 1, file_name=name, run_id=run, started=_start_text(minute))
+    _write_new(mixed / "parity_report_old", frames, counters, 1)
+    found = parts.find_recordings(mixed, parity.NEW)
+    assert [[path.name for path in item.files] for item in found] == [["y.h5"], ["x_0.h5", "x_1.h5"]]  # by time
+    assert found[1].images == 8 and found[1].image_size == (WIDTH, HEIGHT)
+    (picked,) = parts.find_recordings(mixed / "x_1.h5", parity.NEW)  # one file stands for its recording
+    assert picked.files == found[1].files
+    summary = parity.summarize_block(parts.make_blocks([picked], [], parity.DARK)[0], parity.ParityOptions())
+    assert summary.native_frames == 8
+    with pytest.raises(FileNotFoundError, match="LabVIEW images"):
+        parts.find_recordings(mixed, parity.LABVIEW)
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        parts.find_recordings(tmp_path / "nowhere", parity.NEW)
+
+
+def test_recording_order_falls_back_to_file_times(tmp_path):
+    frames, counters = _frames(1, light=False, frames=4)
+    _write_new(tmp_path / "n", frames, counters, 1)  # no start time in the file
+    _recorded(tmp_path / "n", 10)
+    _write_labview(tmp_path / "l", frames)
+    _recorded(tmp_path / "l", 5)
+    blocks = parts.make_blocks(_find((tmp_path / "n", parity.NEW), (tmp_path / "l", parity.LABVIEW)), [], parity.DARK)
+    assert [block.software for block in blocks] == ["labview", "new"]
+    assert "file modification time" in blocks[1].notes
+
+
+def test_reports_stay_out_of_the_data(tmp_path):
+    frames, counters = _frames(1, light=False, frames=4)
+    _write_new(tmp_path / "data", frames, counters, 1)
+    recordings = parts.find_recordings(tmp_path / "data", parity.NEW)
+    assert parts.report_home([tmp_path / "data"]) == tmp_path
+    assert parts.report_home([tmp_path / "data" / "a", tmp_path / "data" / "b"]) == tmp_path / "data"
+    assert parts.report_home([tmp_path / "data", tmp_path / "data" / "b"]) == tmp_path
     with pytest.raises(ValueError, match="inside the data"):
-        folders.run_folder_comparison(labview, new, labview / "report", log=lambda *_: None)
-    assert not (labview / "report").exists()
+        parts.run_part("dark", recordings, output_dir=tmp_path / "data" / "report", log=lambda *_: None)
+    assert not (tmp_path / "data" / "report").exists()
 
 
-def test_cli_asks_for_the_two_folders_and_opens_the_report(tmp_path, capsys):
+def test_camera_restarts_between_step_files_are_not_missing_frames():
+    counters = [1, 2, 3, 1, 2, 3]
+    times = [0, 1000, 2000, 50_000, 51_000, 52_000]
+    info = parity._frame_integrity(counters, times, 6, counters, restarts=[3])
+    assert (info["missing_frames"], info["backward_steps"], info["interval_max_us"]) == (0, 0, 1000)
+    assert info["metadata_frame_id_irregular_steps"] == 0 and info["metadata_matches_image_counter"]
+    assert parity._frame_integrity(counters, times, 6, None)["backward_steps"] == 1
+    assert parity._frame_integrity([1, 2, 4, 1, 2, 3], times, 6, None, restarts=[3])["missing_frames"] == 1
+
+
+def test_cli_parts_and_window(tmp_path):
+    at = _meaningless_names(tmp_path)
     module = _cli()
-    labview, new, _ = _folder_session(tmp_path / "session")
-    tolerances = tmp_path / "tolerances.json"
-    tolerances.write_text(json.dumps({key: list(value) for key, value in LOOSE.items()}), encoding="utf-8")
-    answers = iter([labview, new])
-    shown: list[Path] = []
-    code = module.main(["--no-figures", "--tolerances", str(tolerances)],
-                       ask=lambda *_: next(answers), show=shown.append)
-    assert code == 0, capsys.readouterr()
-    assert len(shown) == 1 and shown[0].name == "report.html" and shown[0].is_file()
-    assert module.main([], ask=lambda *_: None, show=shown.append) == 1  # cancelled: nothing done
-    assert module.main([str(tmp_path / "m.csv"), "--labview", str(labview)]) == 1
-    assert len(shown) == 1
+    assert module.main([], window=lambda: 7) == 7  # no arguments: the window
+    base = ["--no-figures", "--labview", str(at["a1"]), "--new", str(at["b8"])]
+    assert module.main(["--part", "dark", *base, "--output", str(tmp_path / "out")]) == 0
+    assert (tmp_path / "out" / "report.html").is_file()
+    assert module.main(base) == 1  # which part?
+    assert module.main(["--part", "dark", "--new", str(at["b8"]), "--no-figures"]) == 3  # raw look only
 
 
 # --- few recordings, one program, raw look ------------------------------------
@@ -582,7 +672,7 @@ def _metric_verdicts(results: dict, name: str) -> set[str]:
 
 
 def test_one_dark_and_one_hhg_per_program_are_enough_to_compare(tmp_path):
-    results = _run(_session(tmp_path, plan=MINIMUM), tmp_path)
+    results = _run(_session(tmp_path, plan=MINIMUM), tmp_path, make_figures=True)
     assert results["overall"] == parity.PASS, [c for c in results["checks"] if c["verdict"] != parity.PASS]
     assert _metric_verdicts(results, "dark_mean_adu") == {parity.PASS}
     assert _verdicts(results)["Dark map, pixel by pixel"] == parity.PASS
@@ -601,7 +691,7 @@ def test_a_brightness_difference_needs_a_repeat_before_it_is_blamed_on_the_softw
 
 
 def test_darks_alone_give_a_verdict_that_says_so(tmp_path):
-    results = _run(_session(tmp_path / "same", plan=[("labview", "dark"), ("new", "dark")]), tmp_path / "same")
+    results = _run(_session(tmp_path / "same", plan=[("labview", "dark"), ("new", "dark")]), tmp_path / "same", make_figures=True)
     assert results["overall"] == parity.PASS and "darks only" in results["scope"]
     assert "**PASS** (darks only" in (tmp_path / "same" / "report" / "report.md").read_text(encoding="utf-8")
     shifted = _run(_session(tmp_path / "offset", plan=[("labview", "dark"), ("new", "dark")], new_offset=3.0),
@@ -613,7 +703,7 @@ def test_one_recording_from_one_program_gives_the_raw_look(tmp_path):
     frames, counters = _frames(1, light=False)
     recording = tmp_path / "data" / "dark"
     _write_new(recording, frames, counters, 1, num_frames=FRAMES)
-    results = folders.run_folder_comparison(None, recording, log=lambda *_: None)  # the recording's own folder
+    results = parts.run_part("dark", parts.find_recordings(recording, parity.NEW), log=lambda *_: None)
     assert results["overall"] == parity.NOT_COMPARED
     assert _verdicts(results)["Frame count and order (New software)"] == parity.PASS
     assert "Frame count and order (LabVIEW)" not in _verdicts(results)
@@ -639,7 +729,7 @@ def test_raw_look_shows_the_saved_values(tmp_path):
         assert "block_01_labview_dark" in h5
     report = (output / "report.md").read_text(encoding="utf-8")
     y, x = HEIGHT // 2, WIDTH // 2
-    assert f"| New software hhg_03_new | {saved[0, y, x]} at ({x + 1}, {y + 1}) |" in report  # MATLAB counts from 1
+    assert f"| New software: hhg_03_new | {saved[0, y, x]} at ({x + 1}, {y + 1}) |" in report  # MATLAB counts from 1
     assert report.index("## Raw look") < report.index("## Checks")
     summaries = [parity.summarize_block(block, parity.ParityOptions())
                  for block in parity.read_manifest(tmp_path / "manifest.csv")]
@@ -653,10 +743,23 @@ def test_raw_look_shows_the_saved_values(tmp_path):
     assert rows["Brightest column x (px)"]["new"] == column
 
 
-def test_cli_runs_with_one_folder_when_the_other_question_is_cancelled(tmp_path):
-    frames, counters = _frames(1, light=False)
-    _write_new(tmp_path / "New" / "dark", frames, counters, 1)
-    answers = iter([None, tmp_path / "New"])
-    shown: list[Path] = []
-    assert _cli().main(["--no-figures"], ask=lambda *_: next(answers), show=shown.append) == 3
-    assert len(shown) == 1 and shown[0].is_file()
+def test_every_raw_graph_is_a_pair_with_the_same_axes(tmp_path):
+    from hhg_control.camera.analysis import software_parity_raw as raw
+
+    summaries = [parity.summarize_block(block, parity.ParityOptions())
+                 for block in parity.read_manifest(_session(tmp_path, plan=MINIMUM))]
+    pairs = raw.graph_pairs(summaries, parity.HHG)
+    assert len(pairs) == 4 and all(set(pair.curves) == {parity.LABVIEW, parity.NEW} for pair in pairs)
+    axes = raw.draw_graph_pairs(pairs).axes
+    assert len(axes) == 8
+    for left, right in zip(axes[::2], axes[1::2]):
+        assert left.get_title("left").startswith("LabVIEW")
+        assert right.get_title("left").startswith("New software")
+        assert left.get_position().x0 < right.get_position().x0
+        assert left.get_ylim() == right.get_ylim() and left.get_xlim() == right.get_xlim()
+        assert len(left.lines) == len(right.lines) == 1
+    taller = raw.GraphPair("sums", "x", "y")
+    taller.add(parity.LABVIEW, np.arange(3), np.array([1, 2, 100.0]), "a")
+    taller.add(parity.NEW, np.arange(3), np.array([1, 2, 1.0]), "b")
+    left, right = raw.draw_graph_pairs([taller]).axes
+    assert left.get_ylim() != right.get_ylim() and "own height scale" in left.get_title("left")

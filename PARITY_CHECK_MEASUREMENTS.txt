@@ -1,18 +1,18 @@
 PARITY CHECK: LabVIEW vs new software
 
-  1.  LabVIEW        dark_1    laser blocked
-  2.  LabVIEW        hhg_1     normal HHG
-         (close LabVIEW, open the new software)
-  3.  New software   hhg       normal HHG
-  4.  New software   dark      laser blocked
+Double-click run_parity_check.bat. In each box: add recordings, press Compare.
+Names of files and folders do not matter.
 
-  Optional, shows how much the laser drifted:
-  5.  LabVIEW        hhg_2     normal HHG again
+  Box             Record with each program            Same in both programs
+  1. Dark         laser blocked                       exposure, ROI, number of images
+  2. HHG          normal HHG                          (3000 images is plenty)
 
-Same exposure, ROI and number of images every time (3000 is plenty).
+  3. TC dark      laser blocked, TC scan settings     the above, plus start, step
+  4. TC scan      TC scan (100 steps of 0.001 mm)     and number of steps
 
-Save each one in its own subfolder, with "dark" in the name of the darks:
-  D:\parity\LabVIEW\dark_1 ...      D:\parity\New software\dark ...
+One recording per program is enough to compare.
+In boxes 2 and 4, repeat LabVIEW after the new software if you can:
+without that, a brightness difference could just be laser drift.
 
-Then double-click run_parity_check.bat and pick the two folders.
-Only darks, or only one program so far? Run it anyway (Cancel = no folder yet).
+Close one program before opening the other.
+LabVIEW TC files: leave their names as they are (the motor position is in them).

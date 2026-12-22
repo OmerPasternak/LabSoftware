@@ -1,11 +1,12 @@
-# Final verification: new software vs LabVIEW on plain HHG
+# Final verification: new software vs LabVIEW
 
-This checks that the new acquisition software gives the same plain-HHG data as
-the legacy LabVIEW program. The same light is recorded with both programs in
-interleaved blocks, and a script compares them. Each difference is judged
-against the block-to-block scatter of the source, with slow drift removed.
+This checks that the new acquisition software gives the same data as the
+legacy LabVIEW program, for plain HHG and for TC (two-colour) scans. The same
+light is recorded with both programs and compared in four separate parts, each
+with its own report: **Dark**, **HHG**, **TC dark** and **TC scan**.
 
-The script only reads the saved files. It never changes them.
+Everything here only reads the saved files. It never changes them, and it
+never moves the motor.
 
 ## The idea in one paragraph
 
@@ -47,21 +48,16 @@ or FAIL directly.
    **binary**, as the new software does. Both programs' files then carry the
    camera's frame counter in row 0, columns 0–13. The script uses it to find
    missing, repeated or reordered frames.
-4. Make one folder per program, for example `D:\parity\LabVIEW` and
-   `D:\parity\New software`. Every block goes into its own subfolder of its
-   program's folder. Put `dark` (or `bg`) in the name of every dark block;
-   every other block counts as plain HHG. In the new software, set the
-   storage folder to `D:\parity\New software` and type `dark` or `hhg` in
-   **Header:**; each measurement then gets its own subfolder (`dark`,
-   `dark_2`, `hhg`, ...). The printable list of blocks is
-   `PARITY_CHECK_MEASUREMENTS.txt` in the repository root.
-5. The script finds the recording order from the recording times: the start
-   time in each `.h5` file, and the modification time of each LabVIEW image.
-   Both programs run on the lab PC, so both come from the same clock. Copying
-   the files keeps these times; re-saving or exporting them does not.
+4. File and folder names do not matter: the box a recording is added to says
+   what it is. One exception: LabVIEW TC files hold the motor position only in
+   their names, so do not rename those.
+5. The recording order comes from the recording times: the start time in each
+   `.h5` file, and the modification time of each LabVIEW image. Both programs
+   run on the lab PC, so both come from the same clock. Copying the files
+   keeps these times; re-saving or exporting them does not.
 
-   If the folders cannot be laid out like this, write a manifest by hand
-   instead (one row per block, in order):
+   For full control over the order, write a manifest by hand (plain HHG only,
+   one row per recording) and give it to the script:
 
    ```powershell
    .\.venv\Scripts\python.exe scripts\compare_labview_and_new_software.py --write-template D:\parity\manifest.csv
@@ -96,14 +92,23 @@ every time and note how long it takes.
 | Session | Recordings | What it tells you |
 | --- | --- | --- |
 | Raw look | one recording of anything, from one program | what was saved, no comparison |
-| Darks only | 1 dark per program | image size, orientation, bit depth, offset, noise, hot pixels, frame order |
-| **Minimum** | 1 dark + 1 HHG per program (4) | the above, plus harmonic positions, widths, fluctuations. A brightness difference may still be laser drift |
-| **Recommended** | the minimum + LabVIEW HHG again (5) | also separates a brightness difference from drift |
+| Dark | 1 dark per program | image size, orientation, bit depth, offset, noise, hot pixels, frame order |
+| **HHG, minimum** | 1 HHG per program | harmonic positions, widths, fluctuations. A brightness difference may still be laser drift |
+| **HHG, recommended** | LabVIEW, new, LabVIEW again | also separates a brightness difference from drift |
+| TC dark | 1 per program, with the TC scan settings | as Dark, in the TC scan mode |
+| **TC scan, minimum** | 1 scan per program | motor positions, scan direction, oscillation period |
+| **TC scan, recommended** | LabVIEW, new, LabVIEW again | also oscillation depth and shift along the motor axis |
 | Tight limits | 4 darks and 8 HHG, LabVIEW, new, new, LabVIEW, ... (12) | drift fitted and removed; smallest intervals |
 
 Darks: laser blocked, everything else as for HHG. Their order does not matter.
 Use the same number of frames in every recording (3000–5000 at 1 kHz, as for
 real data). More rounds help more than longer recordings.
+
+TC scans: use the same start, step, number of steps and scan direction in both
+programs. About 100 steps of 0.001 mm give 17 oscillations with about 6 points
+each (the old analysis script puts one oscillation at 5.8 µm of motor travel
+for 1600 nm). 200 images per step are plenty; thousands only make the files
+slow to read.
 
 Before you start, check in each program's live view that no pixel saturates.
 The report also counts saturated pixels.
@@ -133,21 +138,29 @@ HHG block and one new-software HHG block.
 
 ## E. Run the comparison
 
-Double-click `run_parity_check.bat` in the repository root. It asks for the
-LabVIEW folder, then the new-software folder, prints the recordings it found
-(order, program, dark or HHG), runs every comparison and opens `report.html`
-in the browser. Check the printed list first. Press Cancel for a program that
-has no data yet; the report then shows the raw look of the other one.
+Double-click `run_parity_check.bat` in the repository root. A window opens
+with one box per part. In each box:
+
+1. Add the LabVIEW recordings on the left and the new-software recordings on
+   the right. **Add folder** adds every recording in the folder and its
+   sub-folders; **Add file** adds the one recording that file belongs to (as
+   picking the `.txt` or `.tcs` in ShowScanGUI). The list shows exactly what
+   will be compared; **Remove** takes entries off the list.
+2. Press **Compare**. The report opens in the browser. With recordings from
+   one program only, the button says **Show raw look** and nothing is compared.
+
+The HHG and TC scan boxes subtract the darks listed in the box to their left,
+from both programs or from neither, and say so; untick the box to switch that
+off.
 
 The same from PowerShell, with options:
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\compare_labview_and_new_software.py --labview D:\parity\LabVIEW --new "D:\parity\New software" --harmonics D:\parity\harmonics.json --tolerances D:\parity\tolerances.json --open
+.\.venv\Scripts\python.exe scripts\compare_labview_and_new_software.py --part hhg --labview D:\a D:\b --new D:\c --labview-dark D:\d --new-dark D:\e --harmonics D:\harmonics.json --tolerances D:\tolerances.json --open
 ```
 
-Options also pass through the launcher, for example
-`run_parity_check.bat --labview-image sum:10`. With a hand-written manifest,
-give its path instead of `--labview`/`--new`.
+Each path is a folder or any file of a recording. `--part` is `dark`, `hhg`,
+`tc-dark` or `tc-scan`.
 
 - `--labview-image`: what one LabVIEW image holds (part A, step 2). If the
   LabVIEW dark level comes out a whole multiple of the new one, the report
@@ -161,18 +174,17 @@ give its path instead of `--labview`/`--new`.
 - `--labview-shape WIDTH HEIGHT`: only if the `.txt` header cannot be read.
 - `--no-drift-model`: compare plain means (not recommended).
 
-The report goes to a new folder `parity_report_<UTC time>` next to the two
-program folders (or next to the manifest):
+The report goes to a new folder `parity_report_<part>_<UTC time>` next to the
+data:
 
 - `report.html`: the raw look, then the checks and every figure, on one page;
 - `report.md`: the same as text;
 - `raw_look.h5`: the arrays behind the raw pictures, per recording (MATLAB:
-  `h5read('raw_look.h5', '/block_01_labview_dark/average_image')`);
+  `h5read('raw_look.h5', '/block_01_labview_dark/average_image')`; TC scans:
+  `/scan_01_labview/counts_by_column`, the raw scan map, and `motor_position_mm`);
 - `figures/`: the graphs as PNG;
 - `results.json`: every number (MATLAB: `jsondecode(fileread('results.json'))`);
-- `harmonic_windows.json`: the windows used;
-- `blocks_used.csv`: the blocks with their kind and order. To correct one,
-  edit this file and give it to the script as a manifest.
+- `harmonic_windows.json`: the windows used (HHG).
 
 Notes about the recordings (no dark from one program, HHG not interleaved)
 appear at the top of the report. The exit code is 0 for PASS, 2 for DIFFERENT
@@ -180,18 +192,29 @@ or FAIL, 3 for INCONCLUSIVE or NOT COMPARED, and 1 for an error.
 
 ## What the raw look shows
 
-Nothing is subtracted, normalized, smoothed or lined up. Per program: average,
-darkest and brightest pixel, pixel noise, total counts, brightest column and
-row, frame rate; the first image as saved and the average image on one grey
-scale; one row of the first image; the counts summed over the rows; the total
-counts of every single image; and histograms of all pixel values. A few pixel
-values come with the MATLAB lines that read them from the saved files.
+Nothing is subtracted, normalized, smoothed or lined up. Every graph is a pair
+with the same axes, LabVIEW on the left and the new software on the right. If
+one program's values are more than 3 times the other's (LabVIEW sums), each
+side gets its own scale and the titles say so.
+
+- **Numbers:** average, darkest and brightest pixel, pixel noise, total counts,
+  brightest column and row, frame rate.
+- **Images:** the first image as saved and the average image.
+- **Graphs:** one row of the first image; the counts summed over the rows; the
+  total counts of every single image; the histogram of all pixel values.
+- **TC scans:** the map of x pixel against motor position; against motor
+  position, the total counts and the counts in the three brightest harmonics'
+  columns; the average spectrum; the motor position at every step.
+
+A few pixel values come with the MATLAB lines that read them from the saved
+files.
 
 ## What the report checks
 
 | Check | How | Catches |
 | --- | --- | --- |
 | Image size | rows × columns per program | different ROI or binning |
+| Darks fit (HHG, TC scan) | the darks to subtract: complete, no lost images, same image size, exposure, ROI, pixel rate and readout as the light recordings | a wrong or damaged dark |
 | Orientation and position (HHG) | best flip and shift between mean spectra (x and y) | mirrored, transposed or shifted images |
 | Orientation (dark fixed pattern) | correlation of the per-pixel dark maps as saved vs flipped | mirrored images, even without light |
 | Frame count and order | `expected_frames`, the in-image camera counter, the `frame_id` metadata | dropped, repeated or reordered frames |
@@ -207,6 +230,22 @@ values come with the MATLAB lines that read them from the saved files.
 | Harmonics above noise | count with yield above 5 × the dark noise in that window | cutoff differences |
 | Saturated pixels | fraction at or above `--saturation-adu` | different gain or bit alignment |
 
+TC scans have the image-size and orientation checks above, and:
+
+| Check | How | Catches |
+| --- | --- | --- |
+| Motor positions | commanded positions of both programs, step by step, within 0.5 µm | wrong start or step, missing steps |
+| Motor reached its positions (new software) | position read before each recording against the commanded one | moves that did not finish |
+| Scan direction | position against time | a reversed scan |
+| Files and image order | camera counter within each motor step, requested against saved images, motor movement while recording | lost images, a moving motor |
+| Oscillation period | a line plus a cosine fitted to each harmonic's counts | wrong motor units or step size; laser drift cannot cause it |
+| Oscillation depth | amplitude / mean of the same fit | recording before the motor settled, images saved at the wrong step |
+| Shift along the motor axis | position of the maximum, relative to the first LabVIEW scan | motor offset, backlash |
+
+The period, depth and shift do not depend on whether a LabVIEW image is a
+single image, a sum or an average. If no motor position can be read from
+LabVIEW's file names, the scans are compared by step number.
+
 ## Tolerances (suggested; agree before measuring)
 
 | Name | Default | Meaning |
@@ -221,6 +260,9 @@ values come with the MATLAB lines that read them from the saved files.
 | `harmonic_lag1_autocorrelation`, `total_lag1_autocorrelation` | ±0.15 | correlation of consecutive images (mixing 13 % of the neighbouring frame gives 0.15; 3000 images resolve about ±0.06) |
 | `harmonics_above_noise` | ±1 | cutoff |
 | `saturated_pixel_fraction` | ±1e-4 | |
+| `tc_period_um` | ±2 % | oscillation period in µm of motor travel |
+| `tc_depth` | ±0.05 | oscillation amplitude / mean |
+| `tc_shift_um` | ±0.5 µm | shift along the motor axis (about a tenth of a period) |
 | `dark_map_rms_ratio` | ≤ 1.5 | between-program over within-program RMS |
 | `pearson_matrix_ratio` | ≤ 1.5 | the same for the harmonic correlation matrix |
 | `hot_pixel_jaccard` | ≥ 0.5 | overlap of hot-pixel positions |
@@ -249,5 +291,4 @@ flip used to line the programs up are applied to copies, never to the files.
 Pixels in row 0, columns 0–13 (the camera timestamp) are left out of the
 per-pixel dark comparisons, and row 0 is left out of the spectra by default.
 
-Not covered: two-colour scans and motor steps (repeat the frame checks on a
-short two-colour scan later), and the MATLAB analysis chain (part D, by hand).
+Not covered: the MATLAB analysis chain (part D, by hand).

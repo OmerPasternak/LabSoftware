@@ -1,7 +1,7 @@
 @echo off
-rem LabVIEW vs new software parity check. Double-click and pick the two folders.
+rem LabVIEW vs new software check: opens the window with the four boxes.
 rem What to measure first: PARITY_CHECK_MEASUREMENTS.txt (this folder).
-rem Extra options pass through, e.g.  run_parity_check.bat --labview-image sum:10
+rem Without the window:  run_parity_check.bat --part dark --labview FOLDER --new FOLDER
 setlocal
 set "PYTHONIOENCODING=utf-8"
 
@@ -15,6 +15,8 @@ if not exist "%PARITY_PYTHON%" (
 )
 
 "%PARITY_PYTHON%" "%~dp0scripts\compare_labview_and_new_software.py" %*
-echo.
-pause
+if errorlevel 1 (
+    echo.
+    pause
+)
 endlocal

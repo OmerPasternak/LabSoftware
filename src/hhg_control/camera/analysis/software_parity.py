@@ -15,9 +15,11 @@ Inputs
 ------
 * New software: completed schema-2.0 ``.h5`` step files (``/images`` uint16
   ``[frame, y, x]``), one block = one file or one measurement folder.
-* LabVIEW: the legacy formats the lab-PC ShowScanGUI reads: a ``<name>.txt``
-  header with ``<name>_<number>.bin`` images, or ``.pic`` images each with a
-  ``.txt`` header of the same name. Pixels are big-endian uint32, x fastest
+* LabVIEW: the legacy formats the lab-PC ShowScanGUI reads: ``.bin`` images
+  with a ``.txt`` (or, for TC scans, ``.tcs``) header that gives the image
+  size, or ``.pic`` images each with a ``.txt`` header. The file names only
+  matter for telling several recordings in one folder apart, and for the
+  image order. Pixels are big-endian uint32, x fastest
   (MATLAB ``fread(fid, [width height], 'uint32', 0, 'b')``). The values are
   kept as uint32 here; values above 65535, which ShowScanGUI would saturate,
   are counted and reported.
@@ -30,7 +32,6 @@ correlations dimensionless, frame intervals in microseconds.
 from __future__ import annotations
 
 import csv
-import glob
 import html
 import json
 import math
@@ -95,6 +96,10 @@ DEFAULT_TOLERANCES: dict[str, tuple[str, float]] = {
     "total_lag1_autocorrelation": ("abs", 0.15),
     "harmonics_above_noise": ("abs", 1.0),
     "saturated_pixel_fraction": ("abs", 1e-4),
+    # TC scan (software_parity_tc.py): one value per harmonic, from a cosine fit.
+    "tc_period_um": ("rel", 0.02),
+    "tc_depth": ("abs", 0.05),
+    "tc_shift_um": ("abs", 0.5),
     "dark_map_rms_ratio": ("max", 1.5),
     "pearson_matrix_ratio": ("max", 1.5),
     "hot_pixel_jaccard": ("min", 0.5),
@@ -116,6 +121,9 @@ METRIC_UNITS = {
     "total_lag1_autocorrelation": "r",
     "harmonics_above_noise": "count",
     "saturated_pixel_fraction": "fraction",
+    "tc_period_um": "µm",
+    "tc_depth": "amplitude/mean",
+    "tc_shift_um": "µm",
 }
 
 # Two-sided 95 % Student-t quantiles; a degree of freedom between table
@@ -163,6 +171,7 @@ class ParityOptions:
 
     labview_image: LabviewImageKind = LabviewImageKind()
     labview_shape: tuple[int, int] | None = None  # (width, height) override
+    fallback_shape: tuple[int, int] | None = None  # (width, height) if no LabVIEW header gives the size
     rows: tuple[int, int] | None = None  # zero-based half-open y range for spectra
     harmonics_path: Path | None = None
     saturation_adu: float = 65535.0
@@ -170,6 +179,7 @@ class ParityOptions:
     drift_model: bool = True
     batch_size: int = 16
     make_figures: bool = True
+    focus: str | None = None  # "dark" or "hhg": report on that kind only (darks still get subtracted)
 
 
 @dataclass(frozen=True)
@@ -182,10 +192,16 @@ class Block:
     path: Path
     expected_frames: int | None = None
     notes: str = ""
+    files: tuple[Path, ...] = ()  # the recording's data files, if known; else found from ``path``
+    header: Path | None = None  # LabVIEW .txt/.tcs header, if known
 
     @property
     def name(self) -> str:
         return f"#{self.order} {SOFTWARE_NAMES[self.software]} {self.kind}"
+
+    @property
+    def data_folder(self) -> Path:
+        return self.path if self.path.is_dir() else self.path.parent
 
 
 def read_manifest(manifest_path: str | Path) -> list[Block]:
@@ -301,60 +317,109 @@ def _natural_key(path: Path) -> list[Any]:
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", path.name)]
 
 
-def _scan_images(header: Path) -> list[Path]:
-    """The ``<stem>_<number>.bin`` files of one LabVIEW scan, sorted by number."""
-    stem = header.stem
-    found = []
-    for path in header.parent.glob(f"{glob.escape(stem)}_*.bin"):
-        suffix = path.name[len(stem) + 1:-4]
-        if not _NUMBER.match(suffix):
-            owner = header.parent / f"{path.stem.rsplit('_', 1)[0]}.txt"
-            if owner != header and filesystem_path(owner).exists():
-                continue  # belongs to the longer-named scan, e.g. scan_2_1.bin to scan_2.txt
-            raise ValueError(
-                f"{path.name}: the part after '{stem}_' is not a number, so the recording order is unknown."
-            )
-        found.append((float(suffix), path))
-    values = [value for value, _ in found]
-    if len(set(values)) != len(values):
-        raise ValueError(f"{header.name}: two .bin files carry the same number; the order is ambiguous.")
-    return [path for _, path in sorted(found, key=lambda item: item[0])]
+LABVIEW_HEADERS = (".txt", ".tcs")  # .tcs: two-colour (TC) scans
 
 
-def find_labview_images(path: str | Path) -> tuple[list[Path], list[Path]]:
-    """Return ``(image files in recording order, their .txt headers)`` for a LabVIEW block.
+@dataclass(frozen=True)
+class LabviewRecording:
+    """The files of one LabVIEW recording: its images in order and its header, if any."""
 
-    ``path`` may be a scan header (``.txt``), a single ``.pic`` image, or a
-    folder holding exactly one scan (``.txt`` + ``.bin``) or only ``.pic``
-    images (ordered by natural name order: ``img2`` before ``img10``).
+    path: Path  # the folder if it holds nothing else, otherwise the header or first image
+    header: Path | None
+    images: tuple[Path, ...]
+
+
+def _image_order(images: list[Path], stem: str) -> list[Path]:
+    """Images by the number after the header's name; by natural name order if that is not a number."""
+    numbers = [image.stem[len(stem):].lstrip("_") for image in images]
+    if all(_NUMBER.match(number) for number in numbers) and len({float(n) for n in numbers}) == len(images):
+        return [image for _, image in sorted(zip(map(float, numbers), images))]
+    return sorted(images, key=_natural_key)
+
+
+def _gives_size(header: Path) -> bool:
+    try:
+        parse_labview_shape(header)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def labview_recordings(folder: str | Path) -> list[LabviewRecording]:
+    """Every LabVIEW recording directly inside ``folder``, whatever the files are called.
+
+    ``.bin`` files named ``<header>_...`` belong to that header (the longest
+    header name wins, so ``scan_2_1.bin`` belongs to ``scan_2.txt`` and
+    ``scan_2.bin`` to ``scan.txt``); without such a header, any header whose
+    name they start with. ``.bin`` files that match no header form one recording
+    together. All ``.pic`` images form one recording.
     """
+    folder = Path(folder)
+    files = sorted((path for path in folder.iterdir() if path.is_file()), key=_natural_key)
+    headers = [path for path in files if path.suffix.lower() in LABVIEW_HEADERS]
+    claimed: dict[Path, list[Path]] = {}
+    loose: list[Path] = []
+    for image in (path for path in files if path.suffix.lower() == ".bin"):
+        owners = [header for header in headers if image.stem.startswith(f"{header.stem}_")] \
+            or [header for header in headers if image.stem.startswith(header.stem)]
+        if owners:
+            claimed.setdefault(max(owners, key=lambda h: (len(h.stem), h.suffix.lower() == ".tcs")), []).append(image)
+        else:
+            loose.append(image)
+    groups: list[tuple[Path | None, list[Path]]] = [
+        (header, _image_order(images, header.stem)) for header, images in claimed.items()]
+    if loose:
+        free = [header for header in headers if header not in claimed and _gives_size(header)]
+        groups.append((free[0] if len(free) == 1 else None, loose))
+    pictures = [path for path in files if path.suffix.lower() == ".pic"]
+    if pictures:
+        groups.append((None, pictures))
+    if len(groups) == 1:
+        return [LabviewRecording(folder, groups[0][0], tuple(groups[0][1]))]
+    return [LabviewRecording(header or images[0], header, tuple(images)) for header, images in groups]
+
+
+def find_labview_recording(path: str | Path) -> LabviewRecording:
+    """The one recording at ``path``: a folder holding just one, its header, or any of its images."""
     target = Path(path)
-    if target.is_file():
-        suffix = target.suffix.lower()
-        if suffix == ".txt":
-            images = _scan_images(target)
-            if not images:
-                raise FileNotFoundError(f"No {target.stem}_*.bin images next to {target}.")
-            return images, [target]
-        if suffix == ".pic":
-            return [target], [target.with_suffix(".txt")]
-        raise ValueError(f"{target}: give a LabVIEW folder, a scan .txt header or a .pic image.")
-    scans = []
-    for header in sorted(target.glob("*.txt")):
-        images = _scan_images(header)
-        if images:
-            scans.append((header, images))
-    pictures = sorted(target.glob("*.pic"), key=_natural_key)
-    if len(scans) == 1 and not pictures:
-        return scans[0][1], [scans[0][0]]
-    if pictures and not scans:
-        return pictures, [picture.with_suffix(".txt") for picture in pictures]
-    if not scans and not pictures:
-        raise FileNotFoundError(f"No LabVIEW images (.txt + .bin scan or .pic files) in {target}.")
-    raise ValueError(
-        f"{target} holds {len(scans)} scans and {len(pictures)} .pic files; "
-        "point the manifest at one scan's .txt header instead."
-    )
+    if target.is_dir():
+        found = labview_recordings(target)
+        if not found:
+            raise FileNotFoundError(f"No LabVIEW images (.bin or .pic files) in {target}.")
+        if len(found) > 1:
+            raise ValueError(f"{target} holds {len(found)} recordings; choose the header (.txt or .tcs) "
+                             "or an image of one of them.")
+        return found[0]
+    if target.suffix.lower() not in (*LABVIEW_HEADERS, ".bin", ".pic"):
+        raise ValueError(f"{target.name} is not a LabVIEW header (.txt, .tcs) or image (.bin, .pic).")
+    for recording in labview_recordings(target.parent):
+        if target == recording.header or target in recording.images:
+            return recording
+    raise FileNotFoundError(f"No LabVIEW images belong to {target}.")
+
+
+def labview_image_size(recording: LabviewRecording, options: ParityOptions) -> tuple[int, int, str]:
+    """``(width, height, note)`` in pixels: the user's size, else the header's, else the new software's."""
+    if options.labview_shape is not None:
+        return (*options.labview_shape, "")
+    headers = [recording.header] if recording.header is not None else [
+        image.with_suffix(".txt") for image in recording.images if image.suffix.lower() == ".pic"]
+    problem = "it has no header"
+    shapes = set()
+    for header in headers:
+        try:
+            shapes.add(parse_labview_shape(header))
+        except (OSError, ValueError) as exc:
+            problem = str(exc)
+    if len(shapes) == 1:
+        return (*shapes.pop(), "")
+    if len(shapes) > 1:
+        raise ValueError(f"{recording.path.name}: the headers give different image sizes {sorted(shapes)}.")
+    if options.fallback_shape is not None:
+        width, height = options.fallback_shape
+        return width, height, f"image size {width} x {height} taken from the new software ({problem})"
+    raise ValueError(f"{recording.path.name}: LabVIEW image size unknown ({problem}). "
+                     "Give it with --labview-shape WIDTH HEIGHT.")
 
 
 def read_labview_file(path: str | Path, width: int, height: int) -> np.ndarray:
@@ -391,6 +456,8 @@ class _Source:
     problems: list[str]
     warnings: list[str]
     total_images: int  # images in the files, before any grouping into sums/means
+    restarts: list[int] = field(default_factory=list)  # images at which the camera was started again
+    counters_continuous: bool = True  # False: one image per motor position, so no frame-order check
 
 
 _NEW_SETTINGS = ("exposure_time_s", "exposure_time_requested_s", "roi_bounds", "readout_mode",
@@ -411,13 +478,19 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def interrupted_files(block: Block, files: list[Path]) -> list[Path]:
+    """The ``.h5.partial`` files of this recording; in a folder shared by several runs, only those of its run."""
+    runs = {path.name.split("_step_")[0] for path in files}  # <experiment>_<run id>
+    return [path for path in sorted(block.data_folder.glob("*.h5.partial"))
+            if block.path.is_dir() or path.name.split("_step_")[0] in runs]
+
+
 def _open_new_block(block: Block, batch_size: int) -> _Source:
-    folder = block.path if block.path.is_dir() else block.path.parent
-    files = [block.path] if block.path.is_file() else sorted(block.path.glob("*.h5"))
+    files = list(block.files) or ([block.path] if block.path.is_file() else sorted(block.path.glob("*.h5")))
     if not files:
         raise FileNotFoundError(f"{block.name}: no completed .h5 files in {block.path}.")
     problems: list[str] = []
-    partials = sorted(folder.glob("*.h5.partial")) if block.path.is_dir() else []
+    partials = interrupted_files(block, files)
     if partials:
         problems.append(f"{len(partials)} interrupted .h5.partial file(s) in the folder")
     metas = [(path, get_scan_metadata(path)) for path in files]
@@ -426,10 +499,13 @@ def _open_new_block(block: Block, batch_size: int) -> _Source:
     frame_ids: list[int] = []
     ids_complete = True
     total_images = 0
+    restarts: list[int] = []
     for path, meta in metas:
         shape = tuple(meta.get("dataset_shape", ()))
         if len(shape) != 3:
             raise ValueError(f"{path.name}: /images is not [frame, y, x].")
+        if total_images:
+            restarts.append(total_images)
         total_images += int(shape[0])
         if meta.get("dataset_dtype") != "uint16":
             problems.append(f"{path.name}: /images dtype is {meta.get('dataset_dtype')}, not uint16")
@@ -461,24 +537,26 @@ def _open_new_block(block: Block, batch_size: int) -> _Source:
             yield from iter_scan_step_frames(path, batch_size=batch_size)
 
     return _Source(batches(), True, settings, "", [str(path) for path in ordered],
-                   frame_ids if ids_complete else None, problems, [], total_images)
+                   frame_ids if ids_complete else None, problems, [], total_images, restarts)
 
 
 def _open_labview_block(block: Block, options: ParityOptions) -> _Source:
-    images, headers = find_labview_images(block.path)
-    if options.labview_shape is not None:
-        width, height = options.labview_shape
-    else:
-        shapes = {parse_labview_shape(header) for header in headers}
-        if len(shapes) != 1:
-            raise ValueError(f"{block.name}: the .txt headers give different image sizes {sorted(shapes)}.")
-        width, height = shapes.pop()
+    recording = LabviewRecording(block.path, block.header, block.files) if block.files \
+        else find_labview_recording(block.path)
+    images = recording.images
+    width, height, size_note = labview_image_size(recording, options)
+    header = recording.header or images[0].with_suffix(".txt")
     header_text = ""
-    if filesystem_path(headers[0]).exists():
-        with open(filesystem_path(headers[0]), encoding="latin-1") as handle:
+    if filesystem_path(header).exists():
+        with open(filesystem_path(header), encoding="latin-1") as handle:
             header_text = "\n".join(handle.read().splitlines()[:40])
     settings = {"image_width_px": width, "image_height_px": height,
-                "header_file": str(headers[0]), "image_files": len(images)}
+                "header_file": str(header) if header_text else "none", "image_files": len(images)}
+    notes = [size_note] if size_note else []
+    endings = [re.search(r"(\d+)$", image.stem) for image in images]
+    if header.suffix.lower() != ".tcs" and len({int(e.group(1)) for e in endings if e}) < len(images):
+        notes.append("the file names do not end in different numbers, so the image order (drift, correlation of "
+                     "consecutive images) is only the order of the names")
     total_images = sum(os.path.getsize(filesystem_path(image)) // (width * height * 4) for image in images)
 
     def batches() -> Iterator[np.ndarray]:
@@ -486,7 +564,8 @@ def _open_labview_block(block: Block, options: ParityOptions) -> _Source:
             yield read_labview_file(image, width, height)
 
     return _Source(batches(), options.labview_image.mode == "single", settings, header_text,
-                   [str(image) for image in images], None, [], [], total_images)
+                   [str(image) for image in images], None, [], notes, total_images,
+                   counters_continuous=header.suffix.lower() != ".tcs")
 
 
 def _part_index(images: np.ndarray, total: int) -> np.ndarray:
@@ -584,16 +663,23 @@ def _resolve_rows(rows: tuple[int, int] | None, height: int) -> tuple[int, int]:
 
 
 def _frame_integrity(counters: list[int], times_us: list[int], frames: int,
-                     frame_ids: list[int] | None) -> dict[str, Any]:
+                     frame_ids: list[int] | None, restarts: list[int] | None = None) -> dict[str, Any]:
+    """Gaps, repeats and reordering in the camera counter and the saved frame ids.
+
+    Steps across ``restarts`` (the camera was started again, for example at
+    the next motor position) are left out: the counter may jump there.
+    """
     result: dict[str, Any] = {"frames": frames, "timestamps_decoded": len(counters)}
     result["timestamps_available"] = frames > 0 and len(counters) == frames
-    if result["timestamps_available"] and frames > 1:
-        steps = np.diff(np.asarray(counters, dtype=np.int64))
+    inside = np.ones(max(frames - 1, 0), dtype=bool)
+    inside[[start - 1 for start in restarts or []]] = False
+    if result["timestamps_available"] and inside.any():
+        steps = np.diff(np.asarray(counters, dtype=np.int64))[inside]
         result["counter_gaps"] = int(np.sum(steps > 1))
         result["missing_frames"] = int(np.sum(steps[steps > 1] - 1))
         result["duplicated_frames"] = int(np.sum(steps == 0))
         result["backward_steps"] = int(np.sum(steps < 0))
-        intervals = np.diff(np.asarray(times_us, dtype=np.int64)).astype(float)
+        intervals = np.diff(np.asarray(times_us, dtype=np.int64))[inside].astype(float)
         median = float(np.median(intervals))
         result["interval_median_us"] = median
         result["interval_max_us"] = float(np.max(intervals))
@@ -601,11 +687,11 @@ def _frame_integrity(counters: list[int], times_us: list[int], frames: int,
         result["long_intervals"] = int(np.sum(intervals > 1.5 * median)) if median > 0 else None
         result["intervals_us"] = intervals
     if frame_ids is not None and len(frame_ids) == frames and frames > 1:
-        id_steps = np.diff(np.asarray(frame_ids, dtype=np.int64))
+        id_steps = np.diff(np.asarray(frame_ids, dtype=np.int64))[inside]
         result["metadata_frame_id_irregular_steps"] = int(np.sum(id_steps != 1))
         if result["timestamps_available"]:
             offsets = np.asarray(frame_ids, dtype=np.int64) - np.asarray(counters, dtype=np.int64)
-            result["metadata_matches_image_counter"] = bool(np.all(offsets == offsets[0]))
+            result["metadata_matches_image_counter"] = bool(np.all(np.diff(offsets)[inside] == 0))
     return result
 
 
@@ -674,7 +760,7 @@ def summarize_block(block: Block, options: ParityOptions) -> BlockSummary:
             native += len(batch)
             native_pixels += batch.size
             saturated += int(np.count_nonzero(batch >= options.saturation_adu))
-            if shape[1] >= TIMESTAMP_PIXELS:
+            if shape[1] >= TIMESTAMP_PIXELS and source.counters_continuous:
                 for frame in batch:
                     decoded = decode_bcd_timestamp(frame[0, :TIMESTAMP_PIXELS])
                     if decoded is not None:
@@ -710,7 +796,8 @@ def summarize_block(block: Block, options: ParityOptions) -> BlockSummary:
                         "left out of the image comparison (they are still in the saved file)")
     if above_uint16:
         notes.append(f"{above_uint16} pixel value(s) above 65535 (ShowScanGUI's reader would saturate them)")
-    integrity = _frame_integrity(counters, times_us, native, source.frame_ids) if source.native_single \
+    integrity = _frame_integrity(counters, times_us, native, source.frame_ids, source.restarts) \
+        if source.native_single \
         else {"frames": None, "timestamps_available": False,
               "note": "LabVIEW images are sums/means; single-frame checks do not apply"}
     expected = block.expected_frames
@@ -975,7 +1062,16 @@ def _parts(summary: BlockSummary) -> list[BlockSummary]:
 
 
 def _compare_metric(blocks: list[BlockSummary], values: list[float], key: str, label: str,
-                    options: ParityOptions, errors: list[tuple[float, int]] | None = None) -> dict[str, Any]:
+                    options: ParityOptions, errors: list[tuple[float, int]] | None = None,
+                    drift_excluded: bool | None = None) -> dict[str, Any]:
+    """Compare one per-recording value between the programs and judge the difference.
+
+    ``errors``: standard error and degrees of freedom of each value from inside
+    its recording, used when there are too few recordings for a drift fit.
+    ``drift_excluded``: whether laser drift can be ruled out as the cause of a
+    difference (default: for darks, or when one program was recorded before
+    and after the other).
+    """
     orders = np.array([summary.block.order for summary in blocks], dtype=float)
     is_new = np.array([summary.block.software == NEW for summary in blocks], dtype=float)
     array = np.asarray(values, dtype=float)
@@ -987,7 +1083,8 @@ def _compare_metric(blocks: list[BlockSummary], values: list[float], key: str, l
     verdict, low, high = judge_difference(estimate["delta"], estimate["se"], estimate["dof"], tolerance)
     reason = ""
     if estimate["dof"] < 2 and errors is not None:
-        drift_excluded = blocks[0].block.kind == DARK or _programs_alternate(blocks)
+        if drift_excluded is None:
+            drift_excluded = blocks[0].block.kind == DARK or _programs_alternate(blocks)
         few = judge_few_recordings(array, is_new, errors, tolerance, drift_excluded)
         estimate.update(delta=few["delta"], model=few["model"], dof=few["dof"])
         verdict, low, high, reason = few["verdict"], few["ci95_low"], few["ci95_high"], few["reason"]
@@ -1189,11 +1286,54 @@ def _psd(series: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
     return np.fft.rfftfreq(length), power
 
 
+def focused(summaries: list[BlockSummary], options: ParityOptions) -> list[BlockSummary]:
+    """The recordings the report is about: all of them, or only those of ``options.focus``."""
+    return [s for s in summaries if options.focus in (None, s.block.kind)]
+
+
+_DARK_MUST_MATCH = {"exposure_time_s": "exposure", "roi_bounds": "ROI", "camera_pixel_rate_hz": "pixel rate",
+                    "readout_mode": "readout mode", "camera_noise_filter": "noise filter"}
+
+
+def subtracted_dark_problems(darks: list[BlockSummary], light: list[Any]) -> list[str]:
+    """Why the darks do not fit the light recordings of the same program (empty: they do).
+
+    Checks the darks' own files and frame order, the image size, and, for the
+    new software, exposure, ROI, pixel rate, readout mode and noise filter. ``light`` items
+    need ``block``, ``image_shape`` and ``settings``.
+    """
+    problems = []
+    for dark in darks:
+        info = dark.integrity
+        found = list(dark.problems)
+        lost = info.get("missing_frames", 0) + info.get("duplicated_frames", 0) + info.get("backward_steps", 0)
+        if lost:
+            found.append(f"{lost} missing, repeated or reordered image(s)")
+        elif info.get("metadata_frame_id_irregular_steps"):  # the camera timestamp may be off
+            found.append(f"{info['metadata_frame_id_irregular_steps']} irregular frame_id step(s)")
+        if info.get("metadata_matches_image_counter") is False:
+            found.append("frame metadata ids disagree with the in-image counter")
+        if info.get("count_matches_expected") is False:
+            found.append("not all requested images were saved")
+        for other in (item for item in light if item.block.software == dark.block.software):
+            if other.image_shape != dark.image_shape:
+                found.append(f"image size {dark.image_shape} instead of {other.image_shape} (rows, columns)")
+            for key, label in _DARK_MUST_MATCH.items():
+                mine, theirs = dark.settings.get(key), other.settings.get(key)
+                same = mine == theirs or (isinstance(mine, float) and isinstance(theirs, float)
+                                          and math.isclose(mine, theirs, rel_tol=1e-3))
+                if mine is not None and theirs is not None and not same:
+                    found.append(f"{label} {mine} instead of {theirs}")
+        problems += [f"{dark.block.name}: {text}" for text in dict.fromkeys(found)]
+    return problems
+
+
 def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dict[str, Any]:
     """Run every comparison on summarized blocks; return a JSON-friendly result."""
     checks: list[dict[str, Any]] = []
     results: dict[str, Any] = {"checks": checks}
     by_kind = {kind: [s for s in summaries if s.block.kind == kind] for kind in (DARK, HHG)}
+    summaries = focused(summaries, options)
     programs = {s.block.software for s in summaries}
 
     def add_check(name: str, verdict: str, detail: str) -> None:
@@ -1242,8 +1382,8 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
                       f"best x match: flipped={found_x['flipped']}, shift={found_x['shift']} px "
                       f"(r = {found_x['r']:.4f}); best y match: flipped={found_y['flipped']}, "
                       f"shift={found_y['shift']} px. The harmonic comparisons below use the x match.")
-    else:
-        add_check("Orientation and position (HHG spectra)", NOT_CHECKED, "needs HHG blocks from both programs")
+    elif options.focus != DARK:
+        add_check("Orientation and position (HHG spectra)", NOT_CHECKED, "needs HHG recordings from both programs")
     geometry["applied_x_alignment"] = alignment
     results["geometry"] = geometry
 
@@ -1320,7 +1460,9 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
             continue
         noise_by_label: dict[str, float] = {}
         dark_entries[software] = {"image": pooled, "blocks": group, "window_noise": noise_by_label}
-    if {s.block.software for s in darks} == {LABVIEW, NEW}:
+    if options.focus == HHG:
+        pass  # the darks have their own part; here they are only subtracted
+    elif {s.block.software for s in darks} == {LABVIEW, NEW}:
         dark_values = {"dark_mean_adu": [], "dark_noise_adu": []}
         dark_errors: dict[str, list[tuple[float, int]]] = {"dark_mean_adu": [], "dark_noise_adu": []}
         for s in darks:
@@ -1398,7 +1540,7 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
                 add_check("Bit depth (dark value histogram)", NOT_CHECKED, "needs single-frame dark blocks from both programs")
             results["dark_histograms"] = {k: v for k, v in histograms.items()}
     else:
-        add_check("Dark frames", NOT_CHECKED, "needs dark blocks from both programs")
+        add_check("Dark frames", NOT_CHECKED, "needs darks from both programs")
     results["dark"] = dark_info
 
     # 5. HHG ----------------------------------------------------------------
@@ -1423,10 +1565,16 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
         hhg_info["reference_spectrum"] = reference
         # Subtract darks from both programs or from neither, so yields compare like with like.
         hhg_darks = dark_entries if set(dark_entries) == {LABVIEW, NEW} else {}
+        if hhg_darks:
+            unfit = subtracted_dark_problems(darks, hhg)
+            if any(s.image_shape != dark_entries[s.block.software]["image"].shape for s in hhg):
+                hhg_darks = {}  # from both programs or from neither
+            add_check("Darks fit the HHG recordings", FAIL if unfit else PASS,
+                      "; ".join(unfit) if unfit else "complete, same image size and camera settings")
         hhg_info["dark_subtracted"] = bool(hhg_darks)
         if not hhg_darks:
             add_check("Dark subtraction of HHG data", INFO,
-                      "not applied: dark blocks are missing for one or both programs, so yields include the dark level")
+                      "not applied: usable darks are missing for one or both programs, so yields include the dark level")
         for software, entry in hhg_darks.items():
             # Noise of each window sum in single dark images, for "above noise".
             spectra = []
@@ -1526,8 +1674,8 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
                 for s, metrics in zip(hhg, per_block)]
         else:
             add_check("Harmonic windows", FAIL, "no harmonics found; pass reviewed windows with --harmonics")
-    else:
-        add_check("HHG comparison", NOT_CHECKED, "needs HHG blocks from both programs")
+    elif options.focus != DARK:
+        add_check("HHG comparison", NOT_CHECKED, "needs HHG recordings from both programs")
     results["hhg"] = hhg_info
 
     # Metric verdicts -------------------------------------------------------
@@ -1551,10 +1699,12 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
         add_check(f"Metric {metric}", verdict, detail)
 
     verdicts = [check["verdict"] for check in checks]
-    compared = [kind for kind in (DARK, HHG) if {s.block.software for s in by_kind[kind]} == {LABVIEW, NEW}]
-    results["scope"] = {(DARK, HHG): "", (DARK,): "darks only, HHG not compared yet",
-                        (HHG,): "HHG only, no darks from both programs"}.get(
-                            tuple(compared), "no dark or HHG recordings from both programs to compare")
+    compared = [kind for kind in (DARK, HHG) if options.focus in (None, kind)
+                and {s.block.software for s in by_kind[kind]} == {LABVIEW, NEW}]
+    results["scope"] = "" if options.focus is not None else {
+        (DARK, HHG): "", (DARK,): "darks only, HHG not compared yet",
+        (HHG,): "HHG only, no darks from both programs"}.get(
+            tuple(compared), "no dark or HHG recordings from both programs to compare")
     if FAIL in verdicts or DIFFERENT in verdicts:
         overall = DIFFERENT if len(programs) == 2 else FAIL
     elif not compared:
@@ -1597,7 +1747,8 @@ def _fmt(value: Any, digits: int = 4) -> str:
     return str(value)
 
 
-def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folder: Path) -> list[str]:
+def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folder: Path,
+                   options: ParityOptions) -> list[str]:
     from matplotlib.figure import Figure  # no pyplot: works without a display
 
     folder.mkdir(parents=True, exist_ok=True)
@@ -1611,7 +1762,8 @@ def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folde
 
     darks = [s for s in summaries if s.block.kind == DARK]
     maps = {software: _pooled_mean_image([s for s in darks if s.block.software == software]) for software in (LABVIEW, NEW)}
-    if maps[LABVIEW] is not None and maps[NEW] is not None and maps[LABVIEW].shape == maps[NEW].shape:
+    if options.focus != HHG and maps[LABVIEW] is not None and maps[NEW] is not None \
+            and maps[LABVIEW].shape == maps[NEW].shape:
         figure = Figure(figsize=(14, 4), constrained_layout=True)
         axes = figure.subplots(1, 3)
         lv, new = _masked(maps[LABVIEW]), _masked(maps[NEW])
@@ -1656,7 +1808,7 @@ def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folde
             spectra, _, shift = _apply_x_alignment(s, alignment)
             mean = spectra.mean(axis=0)
             dark_map = maps.get(s.block.software)
-            if dark_map is not None and dark_map.shape == s.mean_image.shape:
+            if hhg.get("dark_subtracted") and dark_map is not None and dark_map.shape == s.mean_image.shape:
                 if s.block.software == LABVIEW and alignment.get("flipped"):
                     dark_map = dark_map[:, ::-1]
                 mean = mean - dark_map[s.rows[0]:s.rows[1]].sum(axis=0)
@@ -1670,7 +1822,7 @@ def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folde
         axis.plot([], [], color=colors[LABVIEW], label="LabVIEW blocks")
         axis.plot([], [], color=colors[NEW], label="New-software blocks")
         axis.set_xlabel("x (px, new-software coordinates)")
-        axis.set_ylabel("mean spectrum - dark, / its sum")
+        axis.set_ylabel(f"mean spectrum{' - dark' if hhg.get('dark_subtracted') else ''}, / its sum")
         axis.set_title("Mean x spectra per block (shaded: harmonic windows)", pad=14)
         axis.legend()
         save(figure, "hhg_mean_spectra.png")
@@ -1748,6 +1900,7 @@ def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folde
         axis.set_title("Fluctuation spectrum of the total harmonic yield")
         axis.legend()
         save(figure, "psd.png")
+    summaries = focused(summaries, options)
     intervals = {software: np.concatenate([s.integrity["intervals_us"] for s in summaries
                                            if s.block.software == software and "intervals_us" in s.integrity])
                  for software in (LABVIEW, NEW)
@@ -1776,10 +1929,10 @@ _VERDICT_MEANING = {
 
 
 def _markdown(summaries: list[BlockSummary], results: dict[str, Any], options: ParityOptions,
-              source: list[str], figures: list[str], notes: list[str], raw: list[str]) -> str:
+              source: list[str], figures: list[str], notes: list[str], raw: list[str], title: str) -> str:
     overall, scope = results["overall"], results["scope"]
     lines = [
-        "# LabVIEW vs new software: plain-HHG parity report", "",
+        f"# LabVIEW vs new software: {title}", "",
         f"## Overall verdict: **{overall}**" + (f" ({scope})" if scope and overall != NOT_COMPARED else ""), "",
         f"{overall}: {_VERDICT_MEANING[overall]}", "",
     ]
@@ -1849,8 +2002,8 @@ def _markdown(summaries: list[BlockSummary], results: dict[str, Any], options: P
         f"- Saturation level: {options.saturation_adu:g} ADU",
     ]
     lines += ["", "## Not covered by this report", "",
-              "- The analysis chain (old vs new ShowScanGUI on the same files): see the checklist, part D.",
-              "- Two-colour scans and motor steps.", ""]
+              "- The analysis chain (old vs new ShowScanGUI on the same files): see "
+              "docs/software_parity_verification.md.", ""]
     return "\n".join(lines)
 
 
@@ -1962,28 +2115,36 @@ def markdown_report_to_html(markdown: str, title: str = "Parity report") -> str:
             + "\n".join(body) + "\n</body></html>\n")
 
 
-def write_blocks_csv(blocks: list[Block], path: str | Path) -> Path:
-    """Write the blocks in manifest format, with absolute paths; never overwrites.
-
-    The file can be edited and passed back to the script as a manifest, for
-    example to correct a block's kind or order and rerun.
-    """
-    target = Path(path)
-    with open(filesystem_path(target), "x", encoding="utf-8", newline="") as handle:
-        handle.write("# Blocks used for this report, in recording order. To rerun with changes, edit this file\n"
-                     "# and give it to scripts/compare_labview_and_new_software.py as the manifest.\n")
-        writer = csv.writer(handle)
-        writer.writerow(MANIFEST_COLUMNS)
-        for block in blocks:
-            writer.writerow([block.order, block.software, block.kind, os.path.abspath(block.path),
-                             "" if block.expected_frames is None else block.expected_frames, block.notes])
-    return target
-
-
-def default_report_folder(parent: str | Path) -> Path:
-    """A new ``parity_report_<UTC time>`` folder name inside ``parent`` (not created here)."""
+def default_report_folder(parent: str | Path, part: str = "") -> Path:
+    """A new ``parity_report_[<part>_]<UTC time>`` folder name inside ``parent`` (not created here)."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return unique_output(Path(parent) / f"parity_report_{stamp}")
+    return unique_output(Path(parent) / f"parity_report_{part}{'_' if part else ''}{stamp}")
+
+
+def check_report_folder(output: Path, data_folders: list[Path]) -> None:
+    """Refuse a report folder that is not empty or lies inside a recording's data."""
+    if filesystem_path(output).exists() and any(filesystem_path(output).iterdir()):
+        raise FileExistsError(f"Output folder {output} is not empty; choose a new one.")
+    absolute = Path(os.path.abspath(output))
+    for folder in data_folders:
+        root = Path(os.path.abspath(folder))
+        if absolute == root or root in absolute.parents:
+            raise ValueError(f"Output folder {output} lies inside the data folder {folder}; "
+                             "put the report outside the data folders.")
+
+
+def write_report_pages(output: Path, report: str, title: str) -> None:
+    """Write the Markdown report and the same as one HTML page; never overwrites."""
+    with open(filesystem_path(output / "report.md"), "x", encoding="utf-8") as handle:
+        handle.write(report)
+    with open(filesystem_path(output / "report.html"), "x", encoding="utf-8") as handle:
+        handle.write(markdown_report_to_html(report, title))
+
+
+def write_results_json(output: Path, stored: dict[str, Any]) -> None:
+    """Write every number of the report as JSON (MATLAB: jsondecode); never overwrites."""
+    with open(filesystem_path(output / "results.json"), "x", encoding="utf-8") as handle:
+        json.dump(_json_ready(stored), handle, indent=2, ensure_ascii=False)
 
 
 def run_parity_comparison(manifest_path: str | Path, output_dir: str | Path | None = None,
@@ -2001,15 +2162,14 @@ def run_parity_comparison(manifest_path: str | Path, output_dir: str | Path | No
 
 def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: ParityOptions | None = None, *,
                       source: list[str] | None = None, notes: list[str] | None = None,
-                      protected: list[Path] | None = None, log=print) -> dict[str, Any]:
+                      title: str = "plain HHG", log=print) -> dict[str, Any]:
     """Compare blocks (already in recording order) and write the report folder.
 
     Writes ``report.html`` (open in a browser: the raw look first, then the
     checks and all figures), ``report.md``, ``raw_look.h5`` (arrays behind the
-    raw pictures), ``results.json``, ``harmonic_windows.json``,
-    ``blocks_used.csv`` and ``figures/*.png`` into ``output_dir``, which must
-    be new or empty and may not lie inside a block's data or inside a
-    ``protected`` folder. ``source`` lines say where the blocks came from and
+    raw pictures), ``results.json``, ``harmonic_windows.json`` (HHG only) and
+    ``figures/*.png`` into ``output_dir``, which must be new or empty and may
+    not lie inside a block's data. ``source`` lines say where the blocks came from and
     ``notes`` are warnings about the block list; both go to the top of the
     report. Returns the results dictionary, including ``overall``,
     ``output_dir`` and ``report_html``.
@@ -2018,16 +2178,7 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
     source = list(source or [])
     notes = list(notes or [])
     output = Path(output_dir)
-    if filesystem_path(output).exists() and any(filesystem_path(output).iterdir()):
-        raise FileExistsError(f"Output folder {output} is not empty; choose a new one.")
-    absolute_output = Path(os.path.abspath(output))
-    roots = [(block.name, block.path if block.path.is_dir() else block.path.parent) for block in blocks]
-    roots += [(f"the folder {folder}", Path(folder)) for folder in protected or []]
-    for name, root in roots:
-        data_root = Path(os.path.abspath(root))
-        if absolute_output == data_root or data_root in absolute_output.parents:
-            raise ValueError(f"Output folder {output} lies inside the data of {name}; "
-                             "put the report outside the data folders.")
+    check_report_folder(output, [block.data_folder for block in blocks])
     summaries = []
     for block in blocks:
         log(f"Reading {block.name}: {block.path}")
@@ -2037,15 +2188,12 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
     filesystem_path(output).mkdir(parents=True, exist_ok=True)
     from .software_parity_raw import raw_look_lines, write_raw_arrays, write_raw_figures  # it imports this module
 
-    raw_figures = write_raw_figures(summaries, output / "figures") if options.make_figures else []
-    figures = _write_figures(summaries, results, output / "figures") if options.make_figures else []
-    write_raw_arrays(summaries, output / "raw_look.h5")
-    report = _markdown(summaries, results, options, source, figures, notes, raw_look_lines(summaries, raw_figures))
-    with open(filesystem_path(output / "report.md"), "x", encoding="utf-8") as handle:
-        handle.write(report)
-    with open(filesystem_path(output / "report.html"), "x", encoding="utf-8") as handle:
-        handle.write(markdown_report_to_html(report, f"Parity report: {results['overall']}"))
-    write_blocks_csv(blocks, output / "blocks_used.csv")
+    shown = focused(summaries, options)
+    raw_figures = write_raw_figures(shown, output / "figures") if options.make_figures else []
+    figures = _write_figures(summaries, results, output / "figures", options) if options.make_figures else []
+    write_raw_arrays(shown, output / "raw_look.h5")
+    report = _markdown(summaries, results, options, source, figures, notes, raw_look_lines(shown, raw_figures), title)
+    write_report_pages(output, report, f"{title}: {results['overall']}")
     stored = {key: value for key, value in results.items() if key not in ("dark_histograms",)}
     stored["source"] = source
     stored["notes"] = notes
@@ -2059,11 +2207,11 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
                          "problems": s.problems, "warnings": s.warnings} for s in summaries]
     for row in stored.get("integrity", []):
         row.pop("intervals_us", None)
-    with open(filesystem_path(output / "results.json"), "x", encoding="utf-8") as handle:
-        json.dump(_json_ready(stored), handle, indent=2, ensure_ascii=False)
-    with open(filesystem_path(output / "harmonic_windows.json"), "x", encoding="utf-8") as handle:
-        json.dump(_json_ready({"source": results.get("hhg", {}).get("windows_source"),
-                               "harmonics": results.get("hhg", {}).get("windows", [])}), handle, indent=2)
+    write_results_json(output, stored)
+    if results.get("hhg", {}).get("windows"):
+        with open(filesystem_path(output / "harmonic_windows.json"), "x", encoding="utf-8") as handle:
+            json.dump(_json_ready({"source": results["hhg"]["windows_source"],
+                                   "harmonics": results["hhg"]["windows"]}), handle, indent=2)
     results["output_dir"] = str(output)
     results["report_html"] = str(output / "report.html")
     log(f"Overall verdict: {results['overall']}")
