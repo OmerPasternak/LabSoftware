@@ -23,6 +23,10 @@ own folder and let this module find the blocks:
   from one clock. Copying files keeps their modification time; re-saving or
   exporting them does not.
 
+One of the two folders may be missing (``None``): the report then shows the raw
+look and the file checks of the program that is there. The folder given may
+also be a single recording itself; its own name then sets the kind.
+
 Everything here only reads the data folders. The report goes into a new
 ``parity_report_<UTC time>`` folder next to the two folders (their common
 parent folder), written by :func:`software_parity.run_parity_blocks`.
@@ -74,8 +78,8 @@ class FoundBlock:
 class FolderPlan:
     """The blocks found in the two folders, in recording order, plus notes about them."""
 
-    labview_folder: Path
-    new_folder: Path
+    labview_folder: Path | None
+    new_folder: Path | None
     blocks: list[Block]
     found: list[FoundBlock]
     notes: list[str]
@@ -110,7 +114,12 @@ def _folders(root: Path) -> Iterator[Path]:
 
 
 def _relative_name(path: Path, root: Path) -> str:
-    """The block's path below its program folder, without a file extension (for the kind)."""
+    """The block's path below its program folder, without a file extension (for the kind).
+
+    When the program folder is itself the recording, that is the folder's name.
+    """
+    if path == root:
+        return Path(os.path.abspath(root)).name
     relative = path.relative_to(root)
     return str(relative.with_suffix("") if path.is_file() else relative)
 
@@ -194,57 +203,60 @@ def _find_labview_blocks(root: Path, notes: list[str]) -> list[FoundBlock]:
 
 
 def _layout_notes(found: list[FoundBlock]) -> list[str]:
-    """Warnings about the block list that make the verdicts weaker (not errors)."""
+    """What the recordings cannot show yet, in one line each (not errors)."""
+    if len({item.software for item in found}) < 2:
+        only = SOFTWARE_NAMES[found[0].software]
+        return [f"Only {only} recordings: nothing to compare yet."]
     notes = []
-    for kind, label in ((DARK, "dark"), (HHG, "HHG")):
-        counts = {software: sum(1 for item in found if item.kind == kind and item.software == software)
-                  for software in (LABVIEW, NEW)}
-        if kind == DARK:
-            if not any(counts.values()):
-                notes.append("No dark blocks found (no folder name has 'dark' or 'bg'): the dark checks are "
-                             "skipped and the HHG data are compared without dark subtraction.")
-            elif not all(counts.values()):
-                missing = SOFTWARE_NAMES[LABVIEW if not counts[LABVIEW] else NEW]
-                notes.append(f"No dark blocks from {missing}: the dark checks are skipped and the HHG data "
-                             "are compared without dark subtraction.")
-            continue
-        for software, count in counts.items():
-            if count < 2:
-                notes.append(f"Only {count} {label} block(s) from {SOFTWARE_NAMES[software]}: at least two per "
-                             "program are needed for an uncertainty, so most HHG verdicts will be INCONCLUSIVE.")
+    counts = {(item.software, kind): sum(1 for other in found if (other.software, other.kind) == (item.software, kind))
+              for item in found for kind in (DARK, HHG)}
+    darks = [counts[(software, DARK)] for software in (LABVIEW, NEW)]
+    hhg = [counts[(software, HHG)] for software in (LABVIEW, NEW)]
+    if any(hhg) and not all(darks):
+        missing = " or ".join(SOFTWARE_NAMES[software] for software, count in zip((LABVIEW, NEW), darks) if not count)
+        notes.append(f"No dark from {missing}: the HHG data are compared without dark subtraction.")
+    if any(hhg) and not all(hhg):
+        notes.append(f"No HHG from {SOFTWARE_NAMES[LABVIEW if not hhg[0] else NEW]} yet: only the raw look shows it.")
     sequence = [item.software for item in found if item.kind == HHG]
     switches = sum(1 for before, after in zip(sequence, sequence[1:]) if before != after)
-    if len(set(sequence)) == 2 and len(sequence) > 2 and switches == 1:
-        notes.append("The HHG blocks were recorded as all of one program, then all of the other (not "
-                     "interleaved). Source drift then looks like a software difference, and the verdicts rest "
-                     "entirely on the straight-line drift model. Interleave next time: LabVIEW, new, new, "
-                     "LabVIEW, ...")
+    if all(hhg) and switches < 2:
+        notes.append("The HHG recordings are not interleaved, so a brightness difference may be laser drift. One more "
+                     f"{SOFTWARE_NAMES[sequence[0]]} HHG recording now, after the others, would tell them apart.")
     return notes
 
 
-def find_blocks(labview_folder: str | Path, new_folder: str | Path) -> FolderPlan:
-    """Find every block in the two program folders and put them in recording order.
+def find_blocks(labview_folder: str | Path | None, new_folder: str | Path | None) -> FolderPlan:
+    """Find every block in the program folders and put them in recording order.
 
+    Either folder may be None (no data from that program yet), not both.
     Raises ``FileNotFoundError`` when a folder is missing or holds no images of
     its program, and ``ValueError`` when the folders overlap or a folder mixes
     blocks in a way that cannot be split safely.
     """
-    labview, new = Path(labview_folder), Path(new_folder)
+    labview = Path(labview_folder) if labview_folder is not None else None
+    new = Path(new_folder) if new_folder is not None else None
+    if labview is None and new is None:
+        raise ValueError("Give at least one folder.")
     for folder, label in ((labview, "LabVIEW"), (new, "new-software")):
-        if not filesystem_path(folder).is_dir():
+        if folder is not None and not filesystem_path(folder).is_dir():
             raise FileNotFoundError(f"The {label} folder {folder} does not exist.")
-    lv_abs, new_abs = Path(os.path.abspath(labview)), Path(os.path.abspath(new))
-    if lv_abs == new_abs or lv_abs in new_abs.parents or new_abs in lv_abs.parents:
-        raise ValueError("The LabVIEW and new-software folders must be two separate folders, neither inside "
-                         "the other.")
+    if labview is not None and new is not None:
+        lv_abs, new_abs = Path(os.path.abspath(labview)), Path(os.path.abspath(new))
+        if lv_abs == new_abs or lv_abs in new_abs.parents or new_abs in lv_abs.parents:
+            raise ValueError("The LabVIEW and new-software folders must be two separate folders, neither inside "
+                             "the other.")
     notes: list[str] = []
-    found_lv = _find_labview_blocks(labview, notes)
-    found_new = _find_new_blocks(new, notes)
-    if not found_lv:
-        raise FileNotFoundError(f"No LabVIEW images (.txt + <name>_<n>.bin scans, or .pic files) in {labview}.")
-    if not found_new:
-        raise FileNotFoundError(f"No completed new-software .h5 files in {new}.")
-    found = sorted(found_lv + found_new, key=lambda item: (item.recorded, item.software, str(item.path).lower()))
+    found: list[FoundBlock] = []
+    if labview is not None:
+        found += _find_labview_blocks(labview, notes)
+        if not found:
+            raise FileNotFoundError(f"No LabVIEW images (.txt + <name>_<n>.bin scans, or .pic files) in {labview}.")
+    if new is not None:
+        found_new = _find_new_blocks(new, notes)
+        if not found_new:
+            raise FileNotFoundError(f"No completed new-software .h5 files in {new}.")
+        found += found_new
+    found.sort(key=lambda item: (item.recorded, item.software, str(item.path).lower()))
     blocks = [Block(order, item.software, item.kind, item.path, item.expected_frames,
                     f"recorded {item.recorded:%Y-%m-%d %H:%M:%S} UTC ({item.time_source})")
               for order, item in enumerate(found, start=1)]
@@ -252,36 +264,39 @@ def find_blocks(labview_folder: str | Path, new_folder: str | Path) -> FolderPla
 
 
 def report_parent(plan: FolderPlan) -> Path:
-    """Where the report folder goes: the folder that holds both program folders.
+    """Where the report folder goes: the folder that holds the program folder(s).
 
-    On different drives there is no such folder; then it is the folder that
-    holds the new-software folder.
+    On different drives no folder holds both; then it is the one that holds
+    the new-software folder.
     """
-    lv_abs, new_abs = os.path.abspath(plan.labview_folder), os.path.abspath(plan.new_folder)
+    folders = [os.path.abspath(folder) for folder in (plan.labview_folder, plan.new_folder) if folder is not None]
+    if len(folders) == 1:
+        return Path(folders[0]).parent
     try:
-        return Path(os.path.commonpath([lv_abs, new_abs]))
+        return Path(os.path.commonpath(folders))
     except ValueError:
-        return Path(new_abs).parent
+        return Path(folders[-1]).parent
 
 
-def run_folder_comparison(labview_folder: str | Path, new_folder: str | Path,
+def run_folder_comparison(labview_folder: str | Path | None, new_folder: str | Path | None,
                           output_dir: str | Path | None = None, options: ParityOptions | None = None,
                           log=print) -> dict[str, Any]:
     """Find the blocks in the two folders, compare the programs and write the report.
 
-    The report folder defaults to a new ``parity_report_<UTC time>`` next to
+    With one folder (the other ``None``) the report holds the raw look and the
+    file checks only, and ``overall`` is ``NOT COMPARED``. The report folder defaults to a new ``parity_report_<UTC time>`` next to
     the two folders. Returns the results dictionary (``overall``,
     ``output_dir``, ``report_html``, ...).
     """
     plan = find_blocks(labview_folder, new_folder)
-    log(f"Found {len(plan.blocks)} blocks, in recording order:")
+    log(f"Found {len(plan.blocks)} recording(s), in recording order:")
     log(plan.describe())
     for note in plan.notes:
         log(f"Note: {note}")
     output = Path(output_dir) if output_dir is not None else default_report_folder(report_parent(plan))
-    source = [f"LabVIEW folder: `{plan.labview_folder}`",
-              f"New-software folder: `{plan.new_folder}`",
-              "Blocks, their kind (dark if the name has 'dark' or 'bg') and their order (recording time) were "
-              "found from the folders; the list is in `blocks_used.csv`."]
+    source = [f"{label} folder: `{folder}`" if folder is not None else f"{label} folder: none given"
+              for label, folder in (("LabVIEW", plan.labview_folder), ("New-software", plan.new_folder))]
+    source.append("Kind (dark if the name has 'dark' or 'bg') and order (recording time) were found from the "
+                  "folders; the list is in `blocks_used.csv`.")
     return run_parity_blocks(plan.blocks, output, options, source=source, notes=plan.notes,
-                             protected=[plan.labview_folder, plan.new_folder], log=log)
+                             protected=[f for f in (plan.labview_folder, plan.new_folder) if f is not None], log=log)

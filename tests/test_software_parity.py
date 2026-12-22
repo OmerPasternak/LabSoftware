@@ -23,8 +23,8 @@ HHG_ORDER = ("labview", "new", "new", "labview", "labview", "new", "new", "labvi
 # The synthetic blocks are short, so shot-noise-limited quantities get loose limits;
 # the tests check the machinery, not the lab's acceptance values.
 LOOSE = dict(parity.DEFAULT_TOLERANCES, harmonic_rel_fluctuation=("rel", 0.6),
-             total_rel_fluctuation=("rel", 0.6), harmonic_lag1_autocorrelation=("abs", 0.5),
-             total_lag1_autocorrelation=("abs", 0.5), harmonic_yield_adu=("rel", 0.1),
+             total_rel_fluctuation=("rel", 0.6), harmonic_lag1_autocorrelation=("abs", 1.0),
+             total_lag1_autocorrelation=("abs", 1.0), harmonic_yield_adu=("rel", 0.1),
              total_yield_adu=("rel", 0.1), harmonic_width_y_px=("abs", 0.8),
              harmonic_centroid_y_px=("abs", 0.8))
 
@@ -99,10 +99,11 @@ def _write_labview(folder: Path, images: np.ndarray, *, three_numbers: bool = Fa
 
 def _session(tmp_path: Path, *, new_offset: float = 0.0, new_flip: bool = False, labview_sum: int | None = None,
              new_skip_block: int | None = None, expected: int | None = FRAMES, new_timestamp: bool = True,
-             labview_darks: bool = True, new_gain: float = 1.0) -> Path:
-    """Write a full interleaved session (4 dark + 8 HHG blocks) and its manifest."""
+             labview_darks: bool = True, new_gain: float = 1.0,
+             plan: list[tuple[str, str]] | None = None) -> Path:
+    """Write a session (default: 4 dark + 8 HHG blocks, interleaved) and its manifest."""
     rows = ["order,software,kind,path,expected_frames,notes"]
-    plan = [(software, "dark") for software in DARK_ORDER] + [(software, "hhg") for software in HHG_ORDER]
+    plan = plan or [(software, "dark") for software in DARK_ORDER] + [(software, "hhg") for software in HHG_ORDER]
     for order, (software, kind) in enumerate(plan, start=1):
         new = software == "new"
         frames, counters = _frames(order, light=kind == "hhg", offset=new_offset if new else 0.0,
@@ -148,7 +149,8 @@ def test_equivalent_programs_pass_and_report_is_written(tmp_path):
     assert verdicts["Frame count and order (New software)"] == parity.PASS
     assert len(results["hhg"]["windows"]) == len(PEAKS_X)
     report = tmp_path / "report"
-    for name in ("report.html", "report.md", "results.json", "harmonic_windows.json", "blocks_used.csv"):
+    for name in ("report.html", "report.md", "results.json", "harmonic_windows.json", "blocks_used.csv",
+                 "raw_look.h5"):
         assert (report / name).is_file()
     assert (report / "figures" / "hhg_mean_spectra.png").is_file()
     stored = json.loads((report / "results.json").read_text(encoding="utf-8"))
@@ -382,6 +384,14 @@ def test_drift_model_recovers_the_difference_under_a_linear_drift():
     assert drift["se"] < plain["se"]
 
 
+def test_lag1_correlation_sees_mixed_frames():
+    clean = np.random.default_rng(3).normal(10.0, 1.0, 20_000)
+    assert abs(parity._lag1(clean)) < 0.03
+    share = 0.13  # each image holds 13 % of the previous one
+    mixed = (1 - share) * clean[1:] + share * clean[:-1]
+    assert parity._lag1(mixed) == pytest.approx(share * (1 - share) / (share ** 2 + (1 - share) ** 2), abs=0.03)
+
+
 def test_judge_difference_verdicts():
     assert parity.judge_difference(0.01, 0.01, 6, 0.1)[0] == parity.PASS
     assert parity.judge_difference(0.5, 0.01, 6, 0.1)[0] == parity.DIFFERENT
@@ -517,6 +527,8 @@ def test_two_folder_mode_refuses_ambiguous_layouts(tmp_path):
     labview, new = tmp_path / "a", tmp_path / "b"
     (labview / "inner").mkdir(parents=True)
     new.mkdir()
+    with pytest.raises(ValueError, match="at least one"):
+        folders.find_blocks(None, None)
     with pytest.raises(ValueError, match="separate"):
         folders.find_blocks(labview, labview)
     with pytest.raises(ValueError, match="separate"):
@@ -558,3 +570,93 @@ def test_cli_asks_for_the_two_folders_and_opens_the_report(tmp_path, capsys):
     assert module.main([], ask=lambda *_: None, show=shown.append) == 1  # cancelled: nothing done
     assert module.main([str(tmp_path / "m.csv"), "--labview", str(labview)]) == 1
     assert len(shown) == 1
+
+
+# --- few recordings, one program, raw look ------------------------------------
+
+MINIMUM = [("labview", "dark"), ("labview", "hhg"), ("new", "hhg"), ("new", "dark")]
+
+
+def _metric_verdicts(results: dict, name: str) -> set[str]:
+    return {row["verdict"] for row in results["metrics"] if row["metric"] == name}
+
+
+def test_one_dark_and_one_hhg_per_program_are_enough_to_compare(tmp_path):
+    results = _run(_session(tmp_path, plan=MINIMUM), tmp_path)
+    assert results["overall"] == parity.PASS, [c for c in results["checks"] if c["verdict"] != parity.PASS]
+    assert _metric_verdicts(results, "dark_mean_adu") == {parity.PASS}
+    assert _verdicts(results)["Dark map, pixel by pixel"] == parity.PASS
+    assert {row["model"] for row in results["metrics"]} == {"scatter inside each recording"}
+
+
+def test_a_brightness_difference_needs_a_repeat_before_it_is_blamed_on_the_software(tmp_path):
+    once = _run(_session(tmp_path / "once", plan=MINIMUM, new_gain=1.6), tmp_path / "once")
+    assert _metric_verdicts(once, "harmonic_yield_adu") == {parity.INCONCLUSIVE}
+    detail = next(c["detail"] for c in once["checks"] if c["check"] == "Metric harmonic_yield_adu")
+    assert "laser drift" in detail and once["overall"] == parity.INCONCLUSIVE
+    repeated = _run(_session(tmp_path / "again", plan=MINIMUM + [("labview", "hhg")], new_gain=1.6),
+                    tmp_path / "again")
+    assert parity.DIFFERENT in _metric_verdicts(repeated, "harmonic_yield_adu")
+    assert repeated["overall"] == parity.DIFFERENT
+
+
+def test_darks_alone_give_a_verdict_that_says_so(tmp_path):
+    results = _run(_session(tmp_path / "same", plan=[("labview", "dark"), ("new", "dark")]), tmp_path / "same")
+    assert results["overall"] == parity.PASS and "darks only" in results["scope"]
+    assert "**PASS** (darks only" in (tmp_path / "same" / "report" / "report.md").read_text(encoding="utf-8")
+    shifted = _run(_session(tmp_path / "offset", plan=[("labview", "dark"), ("new", "dark")], new_offset=3.0),
+                   tmp_path / "offset")
+    assert _metric_verdicts(shifted, "dark_mean_adu") == {parity.DIFFERENT}  # a dark level does not drift like a laser
+
+
+def test_one_recording_from_one_program_gives_the_raw_look(tmp_path):
+    frames, counters = _frames(1, light=False)
+    recording = tmp_path / "data" / "dark"
+    _write_new(recording, frames, counters, 1, num_frames=FRAMES)
+    results = folders.run_folder_comparison(None, recording, log=lambda *_: None)  # the recording's own folder
+    assert results["overall"] == parity.NOT_COMPARED
+    assert _verdicts(results)["Frame count and order (New software)"] == parity.PASS
+    assert "Frame count and order (LabVIEW)" not in _verdicts(results)
+    output = Path(results["output_dir"])
+    assert output.parent == tmp_path / "data"
+    report = (output / "report.md").read_text(encoding="utf-8")
+    assert "raw_images_dark.png" in report and "h5read(" in report
+
+
+def test_raw_look_shows_the_saved_values(tmp_path):
+    from hhg_control.camera.analysis import software_parity_raw as raw
+
+    results = _run(_session(tmp_path, plan=MINIMUM, new_offset=5.0), tmp_path, make_figures=False)
+    output = Path(results["output_dir"])
+    with h5py.File(tmp_path / "hhg_03_new" / "step_0000.h5", "r") as h5:
+        saved = h5["images"][:]
+    with h5py.File(output / "raw_look.h5", "r") as h5:
+        block = h5["block_03_new_hhg"]
+        np.testing.assert_array_equal(block["first_image"][:], saved[0])
+        assert block["first_image"].dtype == np.uint16
+        np.testing.assert_allclose(block["average_image"][:], saved.mean(axis=0))
+        np.testing.assert_allclose(block["counts_per_image"][:], saved[:, 1:].sum(axis=(1, 2)), rtol=1e-6)
+        assert "block_01_labview_dark" in h5
+    report = (output / "report.md").read_text(encoding="utf-8")
+    y, x = HEIGHT // 2, WIDTH // 2
+    assert f"| New software hhg_03_new | {saved[0, y, x]} at ({x + 1}, {y + 1}) |" in report  # MATLAB counts from 1
+    assert report.index("## Raw look") < report.index("## Checks")
+    summaries = [parity.summarize_block(block, parity.ParityOptions())
+                 for block in parity.read_manifest(tmp_path / "manifest.csv")]
+    rows = {row["quantity"]: row for row in raw.glance_rows(summaries, parity.HHG)}
+    assert rows["Brightest pixel (ADU)"]["new"] == saved[:, 1:].max()
+    assert rows["Darkest pixel (ADU)"]["new"] == saved[:, 1:].min()
+    assert rows["Average pixel (ADU)"]["new"] == pytest.approx(saved[:, 1:].mean())
+    new_hhg = next(s for s in summaries if (s.block.software, s.block.kind) == ("new", "hhg"))
+    np.testing.assert_array_equal(new_hhg.histogram, np.bincount(saved[:, 1:].ravel()))  # no timestamp pixels
+    column = int(saved[:, 1:].sum(axis=(0, 1)).argmax()) + 1
+    assert rows["Brightest column x (px)"]["new"] == column
+
+
+def test_cli_runs_with_one_folder_when_the_other_question_is_cancelled(tmp_path):
+    frames, counters = _frames(1, light=False)
+    _write_new(tmp_path / "New" / "dark", frames, counters, 1)
+    answers = iter([None, tmp_path / "New"])
+    shown: list[Path] = []
+    assert _cli().main(["--no-figures"], ask=lambda *_: next(answers), show=shown.append) == 3
+    assert len(shown) == 1 and shown[0].is_file()

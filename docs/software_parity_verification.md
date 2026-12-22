@@ -11,10 +11,15 @@ The script only reads the saved files. It never changes them.
 
 The camera can be driven by only one program at a time, so the two programs
 never see the same laser shots. Laser and gas-jet drift are usually much larger
-than any software effect. The two programs therefore alternate, LabVIEW, new,
-new, LabVIEW, ... (an "ABBA" order). Each quantity is measured per block and
-fitted as `value = a + b·(block order) + Δ·(new software)`. The drift term `b`
-absorbs slow changes. `Δ` is the program difference, with a 95 % interval.
+than any software effect. The report therefore starts with a **raw look**
+(pictures, curves and simple numbers, with nothing subtracted or fitted), and
+then compares each quantity as `Δ` = new − LabVIEW with a 95 % interval:
+
+- **Fewer than 5 recordings of a kind:** each recording is split into 4
+  consecutive parts. The interval is the scatter between the parts, plus half
+  the difference between repeats of the same program.
+- **5 or more:** a fit over the recordings, `value = a + b·(order) + Δ·(new
+  software)`. The drift term `b` absorbs slow changes.
 
 - **PASS:** the whole interval lies inside the tolerance agreed beforehand.
 - **DIFFERENT:** the interval excludes zero and `Δ` exceeds the tolerance.
@@ -88,36 +93,17 @@ every time and note how long it takes.
 
 ## C. The measurements
 
-Use the same number of frames in every block. The suggested number is the one
-used for real data (3000–5000 frames at 1 kHz). Save every block into its own
-subfolder (part A, step 4) and note anything unusual, such as a laser hiccup,
-on paper.
+| Session | Recordings | What it tells you |
+| --- | --- | --- |
+| Raw look | one recording of anything, from one program | what was saved, no comparison |
+| Darks only | 1 dark per program | image size, orientation, bit depth, offset, noise, hot pixels, frame order |
+| **Minimum** | 1 dark + 1 HHG per program (4) | the above, plus harmonic positions, widths, fluctuations. A brightness difference may still be laser drift |
+| **Recommended** | the minimum + LabVIEW HHG again (5) | also separates a brightness difference from drift |
+| Tight limits | 4 darks and 8 HHG, LabVIEW, new, new, LabVIEW, ... (12) | drift fitted and removed; smallest intervals |
 
-**Session 1, dark** (laser blocked, everything else as for HHG):
-
-| Order | Program |
-| --- | --- |
-| 1 | LabVIEW |
-| 2 | new |
-| 3 | new |
-| 4 | LabVIEW |
-
-**Session 2, plain HHG** (standard conditions, no harmonic saturated):
-
-| Order | Program |
-| --- | --- |
-| 5 | LabVIEW |
-| 6 | new |
-| 7 | new |
-| 8 | LabVIEW |
-| 9 | LabVIEW |
-| 10 | new |
-| 11 | new |
-| 12 | LabVIEW |
-
-More rounds narrow the intervals. If the source drifts a lot, add rounds rather
-than longer blocks. Optionally record two more darks at the end (LabVIEW, new),
-to check that the dark level did not drift.
+Darks: laser blocked, everything else as for HHG. Their order does not matter.
+Use the same number of frames in every recording (3000–5000 at 1 kHz, as for
+real data). More rounds help more than longer recordings.
 
 Before you start, check in each program's live view that no pixel saturates.
 The report also counts saturated pixels.
@@ -148,9 +134,10 @@ HHG block and one new-software HHG block.
 ## E. Run the comparison
 
 Double-click `run_parity_check.bat` in the repository root. It asks for the
-LabVIEW folder, then the new-software folder, prints the blocks it found
+LabVIEW folder, then the new-software folder, prints the recordings it found
 (order, program, dark or HHG), runs every comparison and opens `report.html`
-in the browser. Check the printed block list first.
+in the browser. Check the printed list first. Press Cancel for a program that
+has no data yet; the report then shows the raw look of the other one.
 
 The same from PowerShell, with options:
 
@@ -177,17 +164,28 @@ give its path instead of `--labview`/`--new`.
 The report goes to a new folder `parity_report_<UTC time>` next to the two
 program folders (or next to the manifest):
 
-- `report.html`: verdicts, tables and every figure on one page (any browser);
+- `report.html`: the raw look, then the checks and every figure, on one page;
 - `report.md`: the same as text;
+- `raw_look.h5`: the arrays behind the raw pictures, per recording (MATLAB:
+  `h5read('raw_look.h5', '/block_01_labview_dark/average_image')`);
 - `figures/`: the graphs as PNG;
 - `results.json`: every number (MATLAB: `jsondecode(fileread('results.json'))`);
 - `harmonic_windows.json`: the windows used;
 - `blocks_used.csv`: the blocks with their kind and order. To correct one,
   edit this file and give it to the script as a manifest.
 
-Warnings about the block list (too few blocks, darks from one program only,
-blocks not interleaved) appear at the top of the report. The exit code is 0
-for PASS, 2 for DIFFERENT, 3 for INCONCLUSIVE and 1 for an error.
+Notes about the recordings (no dark from one program, HHG not interleaved)
+appear at the top of the report. The exit code is 0 for PASS, 2 for DIFFERENT
+or FAIL, 3 for INCONCLUSIVE or NOT COMPARED, and 1 for an error.
+
+## What the raw look shows
+
+Nothing is subtracted, normalized, smoothed or lined up. Per program: average,
+darkest and brightest pixel, pixel noise, total counts, brightest column and
+row, frame rate; the first image as saved and the average image on one grey
+scale; one row of the first image; the counts summed over the rows; the total
+counts of every single image; and histograms of all pixel values. A few pixel
+values come with the MATLAB lines that read them from the saved files.
 
 ## What the report checks
 
@@ -220,7 +218,7 @@ for PASS, 2 for DIFFERENT, 3 for INCONCLUSIVE and 1 for an error.
 | `harmonic_width_x_px` | ±0.3 px | rms width along the spectrum |
 | `harmonic_centroid_y_px`, `harmonic_width_y_px` | ±0.5 px | vertical (divergence) profile |
 | `harmonic_rel_fluctuation`, `total_rel_fluctuation` | ±10 % | std/mean of the per-image yield |
-| `harmonic_lag1_autocorrelation`, `total_lag1_autocorrelation` | ±0.05 | correlation of consecutive images |
+| `harmonic_lag1_autocorrelation`, `total_lag1_autocorrelation` | ±0.15 | correlation of consecutive images (mixing 13 % of the neighbouring frame gives 0.15; 3000 images resolve about ±0.06) |
 | `harmonics_above_noise` | ±1 | cutoff |
 | `saturated_pixel_fraction` | ±1e-4 | |
 | `dark_map_rms_ratio` | ≤ 1.5 | between-program over within-program RMS |
@@ -241,8 +239,10 @@ A plain number keeps the kind (abs/rel) and changes the value.
   orange and blue points separate consistently, the difference is real. If
   one block is an outlier (a laser hiccup), note it, and consider repeating
   that round.
-- **INCONCLUSIVE:** the source scattered too much for the tolerance. Add
-  rounds, or check that the tolerance is realistic.
+- **INCONCLUSIVE:** the source scattered too much for the tolerance, or a
+  brightness difference may be laser drift (the check says so). Record the
+  first program's HHG once more, add rounds, or check that the tolerance is
+  realistic.
 
 The analysis is a derived copy. Dark subtraction, sums over windows and the
 flip used to line the programs up are applied to copies, never to the files.

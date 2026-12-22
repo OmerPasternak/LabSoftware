@@ -4,7 +4,9 @@ Easiest: double-click run_parity_check.bat (repo root), or run this script
 with no arguments. It asks for the folder with all LabVIEW measurements and
 the folder with all new-software measurements (one subfolder per block; names
 with "dark" or "bg" are dark blocks), finds the recording order from the file
-times, runs every comparison and opens report.html in the browser. The list of
+times, runs every comparison and opens report.html in the browser. Cancel one
+of the two questions if that program has no data yet: the report then shows
+the raw look of what is there. Darks alone work too. The list of
 measurements to take is PARITY_CHECK_MEASUREMENTS.txt (repo root); the full
 procedure is docs/software_parity_verification.md. The data are only read.
 
@@ -12,7 +14,7 @@ procedure is docs/software_parity_verification.md. The data are only read.
     python scripts/compare_labview_and_new_software.py --labview D:/parity/LabVIEW --new "D:/parity/New software"
     python scripts/compare_labview_and_new_software.py D:/parity/manifest.csv      (hand-written block list)
 
-Exit code: 0 overall PASS, 1 error, 2 DIFFERENT, 3 INCONCLUSIVE.
+Exit code: 0 overall PASS, 1 error, 2 DIFFERENT or FAIL, 3 INCONCLUSIVE or NOT COMPARED.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from hhg_control.camera.analysis.software_parity import (  # noqa: E402
     DIFFERENT,
+    FAIL,
     PASS,
     LabviewImageKind,
     ParityOptions,
@@ -37,7 +40,7 @@ from hhg_control.camera.analysis.software_parity import (  # noqa: E402
 )
 from hhg_control.camera.analysis.software_parity_folders import run_folder_comparison  # noqa: E402
 
-EXIT_CODES = {PASS: 0, DIFFERENT: 2}
+EXIT_CODES = {PASS: 0, DIFFERENT: 2, FAIL: 2}
 MEASUREMENT_LIST = REPO_ROOT / "PARITY_CHECK_MEASUREMENTS.txt"
 _qt_app = None  # the dialog's QApplication must stay alive while it is shown
 
@@ -132,17 +135,16 @@ def main(argv: list[str] | None = None, ask=ask_for_folder, show=open_report) ->
                 print("LabVIEW vs new software: plain-HHG parity check")
                 print(f"Measurement list: {MEASUREMENT_LIST}")
             if labview is None:
-                labview = ask("Choose the folder with ALL LabVIEW measurements")
-                if labview is None:
-                    print("No folder chosen; nothing done.")
-                    return 1
-                print(f"  LabVIEW: {labview}")
+                labview = ask("LabVIEW measurements folder (Cancel if there are none yet)",
+                              None if new is None else new.parent)
+                print(f"  LabVIEW: {labview or 'none'}")
             if new is None:
-                new = ask("Choose the folder with ALL new-software measurements", labview.parent)
-                if new is None:
-                    print("No folder chosen; nothing done.")
-                    return 1
-                print(f"  New software: {new}")
+                new = ask("New-software measurements folder (Cancel if there are none yet)",
+                          None if labview is None else labview.parent)
+                print(f"  New software: {new or 'none'}")
+            if labview is None and new is None:
+                print("No folder chosen; nothing done.")
+                return 1
             results = run_folder_comparison(labview, new, args.output, options)
     except Exception as exc:
         print(f"[ERROR] Parity comparison failed: {exc}", file=sys.stderr)

@@ -1,32 +1,18 @@
-PARITY CHECK - LabVIEW vs new software, plain HHG: measurement list
-==================================================================
-Record the 12 blocks in this order, then double-click run_parity_check.bat.
+PARITY CHECK: LabVIEW vs new software
 
-Folders: LabVIEW       -> D:\parity\LabVIEW\<name>
-         New software  -> D:\parity\New software\<name>
-         (new software: set that storage folder, type the name in "Header:";
-          it numbers repeats itself: dark, dark_2, ...)
-A name with "dark" = dark block; any other name = HHG block.
+  1.  LabVIEW        dark_1    laser blocked
+  2.  LabVIEW        hhg_1     normal HHG
+         (close LabVIEW, open the new software)
+  3.  New software   hhg       normal HHG
+  4.  New software   dark      laser blocked
 
-Every block: 3000 frames, same exposure / ROI / pixel rate / trigger,
-timestamp binary, noise filter off, no saturated pixel.
+  Optional, shows how much the laser drifted:
+  5.  LabVIEW        hhg_2     normal HHG again
 
- #  Program       Name     What
- 1  LabVIEW       dark_1   dark: laser blocked, everything else as for HHG
- 2  New software  dark     dark
- 3  New software  dark_2   dark
- 4  LabVIEW       dark_2   dark
- 5  LabVIEW       hhg_1    plain HHG, standard conditions
- 6  New software  hhg      plain HHG
- 7  New software  hhg_2    plain HHG
- 8  LabVIEW       hhg_2    plain HHG
- 9  LabVIEW       hhg_3    plain HHG
-10  New software  hhg_3    plain HHG
-11  New software  hhg_4    plain HHG
-12  LabVIEW       hhg_4    plain HHG
+Same exposure, ROI and number of images every time (3000 is plenty).
 
-Change nothing on laser, gas or detector during the session.
-Close one program completely before opening the other.
-Do not re-save or export the files afterwards (copying is fine).
-More rounds (LabVIEW, new, new, LabVIEW) sharpen the result.
-Details: docs\software_parity_verification.md
+Save each one in its own subfolder, with "dark" in the name of the darks:
+  D:\parity\LabVIEW\dark_1 ...      D:\parity\New software\dark ...
+
+Then double-click run_parity_check.bat and pick the two folders.
+Only darks, or only one program so far? Run it anyway (Cancel = no folder yet).

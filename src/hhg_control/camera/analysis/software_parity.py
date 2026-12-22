@@ -37,7 +37,7 @@ import math
 import os
 import re
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -53,6 +53,7 @@ from .spectral import load_harmonic_regions
 LABVIEW = "labview"
 NEW = "new"
 SOFTWARE_NAMES = {LABVIEW: "LabVIEW", NEW: "New software"}
+SOFTWARE_COLORS = {LABVIEW: "#f47230", NEW: "#257de0"}  # colour-blind-safe pair, used in every figure
 DARK = "dark"
 HHG = "hhg"
 
@@ -62,6 +63,11 @@ FAIL = "FAIL"
 INCONCLUSIVE = "INCONCLUSIVE"
 NOT_CHECKED = "NOT CHECKED"
 INFO = "INFO"
+NOT_COMPARED = "NOT COMPARED"  # overall verdict when only one program's data were given
+
+# Each recording is also split into this many consecutive parts. With too few
+# recordings for a drift fit, the scatter between the parts is the error bar.
+RECORDING_PARTS = 4
 
 _SOFTWARE_ALIASES = {"labview": LABVIEW, "lv": LABVIEW, "old": LABVIEW, "new": NEW, "python": NEW}
 _KIND_ALIASES = {"dark": DARK, "background": DARK, "bg": DARK, "hhg": HHG, "signal": HHG}
@@ -83,8 +89,10 @@ DEFAULT_TOLERANCES: dict[str, tuple[str, float]] = {
     "harmonic_width_y_px": ("abs", 0.5),
     "harmonic_rel_fluctuation": ("rel", 0.10),
     "total_rel_fluctuation": ("rel", 0.10),
-    "harmonic_lag1_autocorrelation": ("abs", 0.05),
-    "total_lag1_autocorrelation": ("abs", 0.05),
+    # One 3000-image recording fixes a lag-1 correlation only to about +-0.02 (1 sigma), so a
+    # tighter limit could never pass. 0.15 is what mixing 13 % of a neighbouring frame gives.
+    "harmonic_lag1_autocorrelation": ("abs", 0.15),
+    "total_lag1_autocorrelation": ("abs", 0.15),
     "harmonics_above_noise": ("abs", 1.0),
     "saturated_pixel_fraction": ("abs", 1e-4),
     "dark_map_rms_ratio": ("max", 1.5),
@@ -382,6 +390,7 @@ class _Source:
     frame_ids: list[int] | None
     problems: list[str]
     warnings: list[str]
+    total_images: int  # images in the files, before any grouping into sums/means
 
 
 _NEW_SETTINGS = ("exposure_time_s", "exposure_time_requested_s", "roi_bounds", "readout_mode",
@@ -416,10 +425,12 @@ def _open_new_block(block: Block, batch_size: int) -> _Source:
     settings: dict[str, Any] = {}
     frame_ids: list[int] = []
     ids_complete = True
+    total_images = 0
     for path, meta in metas:
         shape = tuple(meta.get("dataset_shape", ()))
         if len(shape) != 3:
             raise ValueError(f"{path.name}: /images is not [frame, y, x].")
+        total_images += int(shape[0])
         if meta.get("dataset_dtype") != "uint16":
             problems.append(f"{path.name}: /images dtype is {meta.get('dataset_dtype')}, not uint16")
         if "complete" in meta and not bool(meta["complete"]):
@@ -450,7 +461,7 @@ def _open_new_block(block: Block, batch_size: int) -> _Source:
             yield from iter_scan_step_frames(path, batch_size=batch_size)
 
     return _Source(batches(), True, settings, "", [str(path) for path in ordered],
-                   frame_ids if ids_complete else None, problems, [])
+                   frame_ids if ids_complete else None, problems, [], total_images)
 
 
 def _open_labview_block(block: Block, options: ParityOptions) -> _Source:
@@ -468,13 +479,41 @@ def _open_labview_block(block: Block, options: ParityOptions) -> _Source:
             header_text = "\n".join(handle.read().splitlines()[:40])
     settings = {"image_width_px": width, "image_height_px": height,
                 "header_file": str(headers[0]), "image_files": len(images)}
+    total_images = sum(os.path.getsize(filesystem_path(image)) // (width * height * 4) for image in images)
 
     def batches() -> Iterator[np.ndarray]:
         for image in images:
             yield read_labview_file(image, width, height)
 
     return _Source(batches(), options.labview_image.mode == "single", settings, header_text,
-                   [str(image) for image in images], None, [], [])
+                   [str(image) for image in images], None, [], [], total_images)
+
+
+def _part_index(images: np.ndarray, total: int) -> np.ndarray:
+    """Which consecutive part (0 .. RECORDING_PARTS-1) of a ``total``-image recording each image is in."""
+    parts = min(RECORDING_PARTS, max(1, total))
+    return np.minimum(images * parts // max(1, total), parts - 1)
+
+
+class _PartMeans:
+    """Mean image of each consecutive part of a recording (float64 sums, float32 result)."""
+
+    def __init__(self, total: int) -> None:
+        self.total = total
+        self.seen = 0
+        self.sums: dict[int, np.ndarray] = {}
+        self.counts: dict[int, int] = {}
+
+    def add(self, images: np.ndarray) -> None:
+        index = _part_index(np.arange(self.seen, self.seen + len(images)), self.total)
+        self.seen += len(images)
+        for part in np.unique(index).tolist():
+            chosen = images[index == part]
+            self.sums[part] = self.sums.get(part, 0.0) + chosen.sum(axis=0)
+            self.counts[part] = self.counts.get(part, 0) + len(chosen)
+
+    def means(self) -> list[np.ndarray]:
+        return [(self.sums[part] / self.counts[part]).astype(np.float32) for part in sorted(self.sums)]
 
 
 class _Moments:
@@ -529,6 +568,10 @@ class BlockSummary:
     files: list[str]
     problems: list[str]
     warnings: list[str]
+    first_frame: np.ndarray  # first image in the first file, exactly as saved
+    first_image: np.ndarray  # first image compared (a sum/mean of N frames when LabVIEW saves those)
+    min_value: float
+    part_images: list[np.ndarray]  # mean image of each consecutive part of the recording
 
 
 def _resolve_rows(rows: tuple[int, int] | None, height: int) -> tuple[int, int]:
@@ -588,7 +631,11 @@ def summarize_block(block: Block, options: ParityOptions) -> BlockSummary:
         else _open_labview_block(block, options)
     group = options.labview_image if block.software == NEW and options.labview_image.mode != "single" else None
     moments = _Moments()
+    part_means = _PartMeans(source.total_images // (group.frames if group else 1))
     spectra: list[np.ndarray] = []
+    first_frame: np.ndarray | None = None
+    first_image: np.ndarray | None = None
+    min_value = math.inf
     counters: list[int] = []
     times_us: list[int] = []
     histogram = np.zeros(0, dtype=np.int64)
@@ -604,7 +651,11 @@ def summarize_block(block: Block, options: ParityOptions) -> BlockSummary:
     in_group = 0
 
     def add_images(images: np.ndarray) -> None:
+        nonlocal first_image
+        if first_image is None:
+            first_image = images[0].copy()
         moments.add(images)
+        part_means.add(images)
         spectra.append(images[:, rows[0]:rows[1], :].sum(axis=1).astype(np.float32))
 
     for batch in _working_chunks(source.batches):
@@ -613,7 +664,11 @@ def summarize_block(block: Block, options: ParityOptions) -> BlockSummary:
             rows = _resolve_rows(options.rows, shape[0])
         elif (int(batch.shape[1]), int(batch.shape[2])) != shape:
             raise ValueError(f"{block.name}: image size changes inside the block.")
-        max_value = max(max_value, float(batch.max()))
+        if first_frame is None:
+            first_frame = np.array(batch[0], copy=True)
+        picture = batch[:, 1:, :] if shape[0] > 1 else batch  # row 0 holds the camera timestamp
+        max_value = max(max_value, float(picture.max()))
+        min_value = min(min_value, float(picture.min()))
         above_uint16 += int(np.count_nonzero(batch > 65535))
         if source.native_single:
             native += len(batch)
@@ -626,11 +681,11 @@ def summarize_block(block: Block, options: ParityOptions) -> BlockSummary:
                         counters.append(decoded[0])
                         times_us.append(decoded[1])
             if histogram_ok:
-                top = int(batch.max())
+                top = int(picture.max())
                 if top >= 2 ** 20:
                     histogram_ok = False
                 else:
-                    counts = np.bincount(batch.ravel(), minlength=top + 1)
+                    counts = np.bincount(picture.ravel(), minlength=top + 1)
                     if len(counts) > len(histogram):
                         counts[:len(histogram)] += histogram
                         histogram = counts
@@ -669,7 +724,8 @@ def summarize_block(block: Block, options: ParityOptions) -> BlockSummary:
         saturated_fraction=(saturated / native_pixels) if source.native_single and native_pixels else None,
         histogram=histogram if histogram_ok and len(histogram) else None, integrity=integrity,
         settings=source.settings, header_text=source.header_text, files=source.files,
-        problems=source.problems, warnings=notes,
+        problems=source.problems, warnings=notes, first_frame=first_frame, first_image=first_image,
+        min_value=min_value, part_images=part_means.means(),
     )
 
 
@@ -737,6 +793,54 @@ def judge_difference(delta: float, se: float, dof: int, tolerance: float) -> tup
     if (low > 0 or high < 0) and abs(delta) > tolerance:
         return DIFFERENT, low, high
     return INCONCLUSIVE, low, high
+
+
+def _part_error(values: list[float]) -> tuple[float, int]:
+    """Standard error of a recording's value from its consecutive parts, and its degrees of freedom."""
+    array = np.asarray([value for value in values if math.isfinite(value)], dtype=float)
+    if len(array) < 2 or len(array) < len(values):
+        return math.nan, 0
+    return float(array.std(ddof=1) / math.sqrt(len(array))), len(array) - 1
+
+
+def judge_few_recordings(values: np.ndarray, is_new: np.ndarray, errors: list[tuple[float, int]],
+                         tolerance: float, drift_excluded: bool) -> dict[str, Any]:
+    """Compare the programs when there are too few recordings for a drift fit.
+
+    ``delta`` is the plain difference of the program means. Its 95 % interval
+    has two parts: the scatter inside each recording (``errors``: standard
+    error and degrees of freedom per recording), plus half the largest
+    difference between repeats of the same program. One recording per program
+    says nothing about drift between recordings, so a difference beyond the
+    tolerance only counts as DIFFERENT when ``drift_excluded`` is true (dark
+    data, or one program recorded before and after the other).
+    """
+    result: dict[str, Any] = {"delta": math.nan, "ci95_low": math.nan, "ci95_high": math.nan, "dof": 0,
+                              "model": "scatter inside each recording", "verdict": INCONCLUSIVE, "reason": ""}
+    variance, dof, repeat, means = 0.0, 0, 0.0, []
+    for flag in (0, 1):
+        chosen = np.flatnonzero((is_new == flag) & np.isfinite(values))
+        if not len(chosen):
+            return result
+        means.append(float(values[chosen].mean()))
+        variance += sum(errors[i][0] ** 2 for i in chosen) / len(chosen) ** 2
+        dof += sum(errors[i][1] for i in chosen)
+        repeat = max(repeat, float(np.ptp(values[chosen])) / 2)
+    delta = means[1] - means[0]
+    result.update(delta=delta, dof=dof)
+    if not math.isfinite(variance) or dof < 1 or not math.isfinite(tolerance):
+        return result
+    half = t_quantile_975(dof) * math.sqrt(variance) + repeat
+    low, high = delta - half, delta + half
+    result.update(ci95_low=low, ci95_high=high)
+    if -tolerance <= low and high <= tolerance:
+        result["verdict"] = PASS
+    elif (low > 0 or high < 0) and abs(delta) > tolerance:
+        if drift_excluded:
+            result["verdict"] = DIFFERENT
+        else:
+            result["reason"] = "differs, but laser drift between the recordings could explain it"
+    return result
 
 
 def _quiet_nanmean(arrays: list[np.ndarray]) -> np.ndarray:
@@ -857,8 +961,21 @@ def _tolerance_value(options: ParityOptions, key: str, labview_mean: float) -> f
     return float(value)
 
 
+def _programs_alternate(blocks: list[BlockSummary]) -> bool:
+    """True when one program was recorded before and after the other, so drift can be told apart."""
+    order = [s.block.software for s in sorted(blocks, key=lambda s: s.block.order)]
+    return sum(1 for before, after in zip(order, order[1:]) if before != after) >= 2
+
+
+def _parts(summary: BlockSummary) -> list[BlockSummary]:
+    """The recording split into consecutive parts, each with its own spectra and mean image."""
+    index = _part_index(np.arange(len(summary.spectra)), len(summary.spectra))
+    return [replace(summary, spectra=summary.spectra[index == part], mean_image=image)
+            for part, image in enumerate(summary.part_images)]
+
+
 def _compare_metric(blocks: list[BlockSummary], values: list[float], key: str, label: str,
-                    options: ParityOptions) -> dict[str, Any]:
+                    options: ParityOptions, errors: list[tuple[float, int]] | None = None) -> dict[str, Any]:
     orders = np.array([summary.block.order for summary in blocks], dtype=float)
     is_new = np.array([summary.block.software == NEW for summary in blocks], dtype=float)
     array = np.asarray(values, dtype=float)
@@ -868,12 +985,18 @@ def _compare_metric(blocks: list[BlockSummary], values: list[float], key: str, l
     lv_mean = float(lv_values.mean()) if len(lv_values) else math.nan
     tolerance = _tolerance_value(options, key, lv_mean)
     verdict, low, high = judge_difference(estimate["delta"], estimate["se"], estimate["dof"], tolerance)
+    reason = ""
+    if estimate["dof"] < 2 and errors is not None:
+        drift_excluded = blocks[0].block.kind == DARK or _programs_alternate(blocks)
+        few = judge_few_recordings(array, is_new, errors, tolerance, drift_excluded)
+        estimate.update(delta=few["delta"], model=few["model"], dof=few["dof"])
+        verdict, low, high, reason = few["verdict"], few["ci95_low"], few["ci95_high"], few["reason"]
     return {
         "metric": key, "label": label, "unit": METRIC_UNITS.get(key, ""),
         "labview_mean": lv_mean, "new_mean": float(new_values.mean()) if len(new_values) else math.nan,
         "delta": estimate["delta"], "ci95_low": low, "ci95_high": high, "tolerance": tolerance,
         "model": estimate["model"], "dof": estimate["dof"], "n_labview": estimate["n_labview"],
-        "n_new": estimate["n_new"], "verdict": verdict,
+        "n_new": estimate["n_new"], "verdict": verdict, "reason": reason,
         "per_block": {str(summary.block.order): float(value) for summary, value in zip(blocks, array)},
     }
 
@@ -1071,6 +1194,7 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
     checks: list[dict[str, Any]] = []
     results: dict[str, Any] = {"checks": checks}
     by_kind = {kind: [s for s in summaries if s.block.kind == kind] for kind in (DARK, HHG)}
+    programs = {s.block.software for s in summaries}
 
     def add_check(name: str, verdict: str, detail: str) -> None:
         checks.append({"check": name, "verdict": verdict, "detail": detail})
@@ -1080,7 +1204,9 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
               for software in (LABVIEW, NEW)}
     geometry: dict[str, Any] = {"shapes_yx": {k: [list(v) for v in vals] for k, vals in shapes.items()}}
     same_shape = len(shapes[LABVIEW]) == 1 and shapes[LABVIEW] == shapes[NEW]
-    if same_shape:
+    if len(programs) < 2:
+        add_check("Image size", NOT_CHECKED, "needs both programs")
+    elif same_shape:
         add_check("Image size", PASS, f"both programs saved {shapes[NEW][0][0]} x {shapes[NEW][0][1]} (rows x columns)")
     else:
         add_check("Image size", FAIL, f"LabVIEW {shapes[LABVIEW]} vs new {shapes[NEW]} (rows x columns); "
@@ -1125,6 +1251,8 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
     integrity_rows = []
     for software in (LABVIEW, NEW):
         group = [s for s in summaries if s.block.software == software]
+        if not group:
+            continue
         problems = []
         checked = 0
         for s in group:
@@ -1169,7 +1297,9 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
         "labview": {s.block.name: {**s.settings, "header_text": s.header_text}
                     for s in summaries if s.block.software == LABVIEW},
     }
-    if differing:
+    if not new_settings:
+        pass  # no new-software data in this session
+    elif differing:
         add_check("New-software settings constant", FAIL, "differ between blocks: " + ", ".join(differing))
     else:
         add_check("New-software settings constant", PASS, "exposure, ROI, readout and timestamp mode identical in every block")
@@ -1192,13 +1322,19 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
         dark_entries[software] = {"image": pooled, "blocks": group, "window_noise": noise_by_label}
     if {s.block.software for s in darks} == {LABVIEW, NEW}:
         dark_values = {"dark_mean_adu": [], "dark_noise_adu": []}
+        dark_errors: dict[str, list[tuple[float, int]]] = {"dark_mean_adu": [], "dark_noise_adu": []}
         for s in darks:
             masked = _masked(s.mean_image)
             dark_values["dark_mean_adu"].append(float(np.nanmean(masked)))
             noise = _masked(np.sqrt(s.variance_image)) if s.variance_image is not None else None
             dark_values["dark_noise_adu"].append(float(np.nanmedian(noise)) if noise is not None else math.nan)
+            dark_errors["dark_mean_adu"].append(_part_error([float(np.nanmean(_masked(i))) for i in s.part_images]))
+            # Sampling error of a median over many pixels, each a standard deviation of N images.
+            dark_errors["dark_noise_adu"].append(
+                (1.25 * dark_values["dark_noise_adu"][-1] / math.sqrt(2 * (s.images - 1) * masked.size),
+                 s.images - 1) if s.images > 1 else (math.nan, 0))
         for key, values in dark_values.items():
-            metric_rows.append(_compare_metric(darks, values, key, "whole image", options))
+            metric_rows.append(_compare_metric(darks, values, key, "whole image", options, dark_errors[key]))
         hint = _labview_sum_hint(metric_rows[-2], options)
         if hint:
             add_check("LabVIEW image kind", INFO, hint)
@@ -1233,6 +1369,9 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
                     add_check("Hot pixels at the same places", INFO, "no hot pixels found in either program")
                 same = [(s.block.software, _masked(s.mean_image)) for s in darks if s.image_shape == lv_map.shape]
                 ratio = _pair_ratio(same, lambda a, b: _rms(a - b))
+                if not ratio["within_pairs"]:  # one dark per program: compare parts of the recordings
+                    same = [(s.block.software, _masked(image)) for s in darks for image in s.part_images]
+                    ratio = _pair_ratio(same, lambda a, b: _rms(a - b))
                 dark_info["map_rms"] = ratio
                 add_check("Dark map, pixel by pixel", _limit_verdict(ratio["ratio"], options, "dark_map_rms_ratio"),
                           f"RMS difference between programs {ratio['between_median']:.3f} ADU vs within one "
@@ -1309,6 +1448,11 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
                 metrics, yields = _harmonic_block_metrics(s, windows, hhg_darks, alignment)
                 per_block.append(metrics)
                 yields_by_block.append(yields)
+            # Few recordings: the scatter between the parts of each one gives the error bars.
+            part_metrics = None
+            if len(hhg) < 5:
+                part_metrics = [[_harmonic_block_metrics(part, windows, hhg_darks, alignment)[0]
+                                 for part in _parts(s)] for s in hhg]
             keys = sorted({key for metrics in per_block for key in metrics},
                           key=lambda item: (item[0], [w["label"] for w in windows].index(item[1])
                                             if item[1] in [w["label"] for w in windows] else -1))
@@ -1317,22 +1461,35 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
                 measured = {s.block.software for s, v in zip(hhg, values) if math.isfinite(v)}
                 if measured != {LABVIEW, NEW}:
                     continue  # e.g. saturation, unknown for LabVIEW sums
-                metric_rows.append(_compare_metric(hhg, values, key, label, options))
-            matrices = []
-            for s, yields in zip(hhg, yields_by_block):
+                errors = None
+                if part_metrics is not None:
+                    errors = [_part_error([part.get((key, label), math.nan) for part in parts])
+                              for parts in part_metrics]
+                metric_rows.append(_compare_metric(hhg, values, key, label, options, errors))
+
+            def correlation_matrix(yields: np.ndarray) -> np.ndarray | None:
                 usable = np.all(np.isfinite(yields), axis=0)
-                if usable.sum() >= 2 and len(yields) >= 3:
-                    with np.errstate(invalid="ignore", divide="ignore"):
-                        matrix = np.full((len(windows), len(windows)), np.nan)
-                        sub = np.corrcoef(yields[:, usable].T)
-                        index = np.flatnonzero(usable)
-                        matrix[np.ix_(index, index)] = sub
-                    matrices.append((s.block.software, matrix))
+                if usable.sum() < 2 or len(yields) < 3:
+                    return None
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    matrix = np.full((len(windows), len(windows)), np.nan)
+                    index = np.flatnonzero(usable)
+                    matrix[np.ix_(index, index)] = np.corrcoef(yields[:, usable].T)
+                return matrix
+
+            matrices = [(s.block.software, matrix) for s, yields in zip(hhg, yields_by_block)
+                        if (matrix := correlation_matrix(yields)) is not None]
             if matrices:
                 def matrix_distance(a, b):
                     off = ~np.eye(a.shape[0], dtype=bool)
                     return float(np.nanmean(np.abs(a[off] - b[off])))
                 ratio = _pair_ratio(matrices, matrix_distance)
+                if not ratio["within_pairs"]:  # one recording per program: compare parts of the recordings
+                    pieces = [(s.block.software, matrix) for s, yields in zip(hhg, yields_by_block)
+                              for part in range(RECORDING_PARTS)
+                              if (matrix := correlation_matrix(
+                                  yields[_part_index(np.arange(len(yields)), len(yields)) == part])) is not None]
+                    ratio = _pair_ratio(pieces, matrix_distance)
                 hhg_info["pearson_matrix"] = ratio
                 hhg_info["pearson_mean"] = {
                     software: _quiet_nanmean([m for sw, m in matrices if sw == software])
@@ -1388,11 +1545,20 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions) -> dic
             verdict = INCONCLUSIVE
         labels = [f"{row['label']} ({row['verdict']})" for row in rows if row["verdict"] != PASS]
         detail = f"{len(rows)} value(s); " + ("all within tolerance" if verdict == PASS else "not passing: " + ", ".join(labels[:8]))
+        reasons = sorted({row["reason"] for row in rows if row["reason"]})
+        if reasons:
+            detail += ". " + "; ".join(reasons)
         add_check(f"Metric {metric}", verdict, detail)
 
     verdicts = [check["verdict"] for check in checks]
+    compared = [kind for kind in (DARK, HHG) if {s.block.software for s in by_kind[kind]} == {LABVIEW, NEW}]
+    results["scope"] = {(DARK, HHG): "", (DARK,): "darks only, HHG not compared yet",
+                        (HHG,): "HHG only, no darks from both programs"}.get(
+                            tuple(compared), "no dark or HHG recordings from both programs to compare")
     if FAIL in verdicts or DIFFERENT in verdicts:
-        overall = DIFFERENT
+        overall = DIFFERENT if len(programs) == 2 else FAIL
+    elif not compared:
+        overall = NOT_COMPARED
     elif INCONCLUSIVE in verdicts:
         overall = INCONCLUSIVE
     else:
@@ -1435,7 +1601,7 @@ def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folde
     from matplotlib.figure import Figure  # no pyplot: works without a display
 
     folder.mkdir(parents=True, exist_ok=True)
-    colors = {LABVIEW: "tab:orange", NEW: "tab:blue"}
+    colors = SOFTWARE_COLORS
     written: list[str] = []
 
     def save(figure, name):
@@ -1600,24 +1766,27 @@ def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folde
     return written
 
 
+_VERDICT_MEANING = {
+    PASS: "every check agrees within its tolerance.",
+    DIFFERENT: "at least one check found a real difference, or failed outright.",
+    INCONCLUSIVE: "nothing failed, but some differences are too uncertain to call. The raw look still stands on its own.",
+    FAIL: "a check on this program's own files failed.",
+    NOT_COMPARED: "there is nothing to compare yet. The raw look shows what was recorded.",
+}
+
+
 def _markdown(summaries: list[BlockSummary], results: dict[str, Any], options: ParityOptions,
-              source: list[str], figures: list[str], notes: list[str]) -> str:
+              source: list[str], figures: list[str], notes: list[str], raw: list[str]) -> str:
+    overall, scope = results["overall"], results["scope"]
     lines = [
         "# LabVIEW vs new software: plain-HHG parity report", "",
-        f"- Created: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
-        *[f"- {line}" for line in source],
-        f"- LabVIEW images: {options.labview_image.describe()}",
-        f"- Spectra sum rows: {'1 to the last row (row 0 holds the camera timestamp)' if options.rows is None else f'[{options.rows[0]}, {options.rows[1]})'}",
-        f"- Drift model: {'linear drift over the session removed' if options.drift_model else 'off'}",
-        f"- Saturation level: {options.saturation_adu:g} ADU", "",
-        f"## Overall verdict: **{results['overall']}**", "",
-        "PASS: every check passed. DIFFERENT: at least one check found a real difference, or failed outright. "
-        "INCONCLUSIVE: nothing failed, but some differences could not be pinned down well enough "
-        "(take more blocks, or check the tolerances).", "",
+        f"## Overall verdict: **{overall}**" + (f" ({scope})" if scope and overall != NOT_COMPARED else ""), "",
+        f"{overall}: {_VERDICT_MEANING[overall]}", "",
     ]
     if notes:
-        lines += ["Notes on the blocks:", ""] + [f"- {note}" for note in notes] + [""]
-    lines += ["| Check | Verdict | Detail |", "| --- | --- | --- |"]
+        lines += ["Notes on the recordings:", ""] + [f"- {note}" for note in notes] + [""]
+    lines += raw
+    lines += ["## Checks", "", "| Check | Verdict | Detail |", "| --- | --- | --- |"]
     for check in results["checks"]:
         lines.append(f"| {check['check']} | **{check['verdict']}** | {check['detail'].replace('|', '/')} |")
     lines += ["", "## Blocks", "",
@@ -1638,10 +1807,13 @@ def _markdown(summaries: list[BlockSummary], results: dict[str, Any], options: P
                      f"{_fmt(row.get('timestamps_decoded'))} | {_fmt(row.get('missing_frames'))} | "
                      f"{_fmt(row.get('duplicated_frames'))} | {_fmt(row.get('backward_steps'))} | "
                      f"{_fmt(row.get('interval_median_us'), 6)} | {_fmt(row.get('interval_max_us'), 6)} |")
-    lines += ["", "## Camera settings", "", "New software (read back from the camera, per block):", ""]
+    lines += ["", "## Camera settings", ""]
+    if results["settings"]["new"]:
+        lines += ["New software (read back from the camera, per block):", ""]
     for name, settings in results["settings"]["new"].items():
         lines.append(f"- {name}: " + ", ".join(f"{k} = {v}" for k, v in settings.items()))
-    lines += ["", "LabVIEW (from the .txt header; compare by eye with the values above):", ""]
+    if results["settings"]["labview"]:
+        lines += ["", "LabVIEW (from the .txt header; compare by eye with the new software's values):", ""]
     for name, settings in results["settings"]["labview"].items():
         lines.append(f"- {name}: {settings['image_width_px']} x {settings['image_height_px']} px, "
                      f"{settings['image_files']} file(s), header `{settings['header_file']}`")
@@ -1653,18 +1825,29 @@ def _markdown(summaries: list[BlockSummary], results: dict[str, Any], options: P
         lines += ["", "## Harmonic windows", "", f"Source: {hhg['windows_source']}. Zero-based, half-open, "
                   "new-software x pixels.", "", "| Label | x_start | x_stop |", "| --- | --- | --- |"]
         lines += [f"| {w['label']} | {w['x_start']} | {w['x_stop']} |" for w in hhg["windows"]]
-    lines += ["", "## Metrics (new - LabVIEW)", "",
-              "Each value is measured per block, then compared with a fit that removes a linear drift over the "
-              "session. The 95 % interval must lie inside the tolerance for PASS.", "",
-              "| Metric | Label | Unit | LabVIEW mean | New mean | Difference | 95 % interval | Tolerance | Blocks (LV/new) | Verdict |",
-              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    if results["metrics"]:
+        lines += ["", "## Metrics (new - LabVIEW)", "",
+                  "The 95 % interval must lie inside the tolerance for PASS. With 5 or more recordings of a kind it "
+                  "comes from a fit that removes a linear drift over the session; with fewer, from the scatter "
+                  "inside each recording plus the difference between repeats.", "",
+                  "| Metric | Label | Unit | LabVIEW mean | New mean | Difference | 95 % interval | Tolerance | Blocks (LV/new) | Verdict |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for row in results["metrics"]:
         lines.append(f"| {row['metric']} | {row['label']} | {row['unit']} | {_fmt(row['labview_mean'])} | "
                      f"{_fmt(row['new_mean'])} | {_fmt(row['delta'])} | [{_fmt(row['ci95_low'])}, "
                      f"{_fmt(row['ci95_high'])}] | ±{_fmt(row['tolerance'])} | {row['n_labview']}/{row['n_new']} | "
                      f"{row['verdict']} |")
     if figures:
-        lines += ["", "## Figures", ""] + [f"![{name}](figures/{name})" for name in figures]
+        lines += ["", "## Figures of the checks", ""] + [f"![{name}](figures/{name})" for name in figures]
+    lines += [
+        "", "## How this report was made", "",
+        f"- Created: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+        *[f"- {line}" for line in source],
+        f"- LabVIEW images: {options.labview_image.describe()}",
+        f"- Spectra sum rows: {'1 to the last row (row 0 holds the camera timestamp)' if options.rows is None else f'[{options.rows[0]}, {options.rows[1]})'}",
+        f"- Drift model (5 or more recordings of a kind): {'linear drift removed' if options.drift_model else 'off'}",
+        f"- Saturation level: {options.saturation_adu:g} ADU",
+    ]
     lines += ["", "## Not covered by this report", "",
               "- The analysis chain (old vs new ShowScanGUI on the same files): see the checklist, part D.",
               "- Two-colour scans and motor steps.", ""]
@@ -1751,8 +1934,8 @@ def markdown_report_to_html(markdown: str, title: str = "Parity report") -> str:
         if heading:
             flush()
             level, text = len(heading.group(1)), heading.group(2)
-            verdict = next((v for v in (PASS, DIFFERENT, INCONCLUSIVE) if text.startswith("Overall verdict")
-                            and v in text), None)
+            verdict = next((v for v in (PASS, DIFFERENT, INCONCLUSIVE, FAIL)
+                            if text.startswith(f"Overall verdict: **{v}**")), None)
             css = f' class="{_VERDICT_CLASSES[verdict]}"' if verdict else ""
             body.append(f"<h{level}{css}>{_inline_html(text)}</h{level}>")
         elif image:
@@ -1821,8 +2004,9 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
                       protected: list[Path] | None = None, log=print) -> dict[str, Any]:
     """Compare blocks (already in recording order) and write the report folder.
 
-    Writes ``report.html`` (open in a browser: tables and all figures),
-    ``report.md``, ``results.json``, ``harmonic_windows.json``,
+    Writes ``report.html`` (open in a browser: the raw look first, then the
+    checks and all figures), ``report.md``, ``raw_look.h5`` (arrays behind the
+    raw pictures), ``results.json``, ``harmonic_windows.json``,
     ``blocks_used.csv`` and ``figures/*.png`` into ``output_dir``, which must
     be new or empty and may not lie inside a block's data or inside a
     ``protected`` folder. ``source`` lines say where the blocks came from and
@@ -1851,8 +2035,12 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
     log("Comparing ...")
     results = compare_blocks(summaries, options)
     filesystem_path(output).mkdir(parents=True, exist_ok=True)
+    from .software_parity_raw import raw_look_lines, write_raw_arrays, write_raw_figures  # it imports this module
+
+    raw_figures = write_raw_figures(summaries, output / "figures") if options.make_figures else []
     figures = _write_figures(summaries, results, output / "figures") if options.make_figures else []
-    report = _markdown(summaries, results, options, source, figures, notes)
+    write_raw_arrays(summaries, output / "raw_look.h5")
+    report = _markdown(summaries, results, options, source, figures, notes, raw_look_lines(summaries, raw_figures))
     with open(filesystem_path(output / "report.md"), "x", encoding="utf-8") as handle:
         handle.write(report)
     with open(filesystem_path(output / "report.html"), "x", encoding="utf-8") as handle:
