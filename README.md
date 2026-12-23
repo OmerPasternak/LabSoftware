@@ -162,8 +162,9 @@ needed after editing. Invalid hardware bounds, failed readback, or insufficient
 storage still prevent acquisition.
 **Take Measurement** moves the TC motor to Start at once, from wherever it is, then
 to every step, and records there (Start and End are positions in mm between 0 and
-40). It asks only when the motor cannot do the scan. **Record without moving**, the
-button next to it, uses Start/Step only as labels.
+40). For a single position, use 1 step. It asks only when the motor cannot do the scan
+(not connected, or outside that range); you can then record without moving, with
+Start/Step only as labels.
 **Show ROI** only zooms the display to the entered bounds. **Full Sensor** only
 shows the full sensor coordinates and preserves the X/Y acquisition fields.
 Both view buttons work during measurement without changing its frozen ROI.

@@ -228,7 +228,6 @@ class CameraMainWindow(QMainWindow):
         self._motor_poll_failed = False
         self._run_moves_motor = False  # whether the current (or paused) measurement moves the motor
         self._measure_when_motor_ready = False  # Take Measurement was clicked while it was connecting
-        self._waiting_measurement_moves = True  # False if that click was "Record without moving"
         self._motor_poll_timer = QTimer(self)
         self._motor_poll_timer.setInterval(MOTOR_POSITION_REFRESH_MS)
         self._motor_poll_timer.timeout.connect(self._poll_motor_position)
@@ -314,7 +313,7 @@ class CameraMainWindow(QMainWindow):
         inputs = (self.spn_exposure, self.cmb_readout_mode, self.chk_external_trigger,
                   self.btn_disconnect, self.spn_roi_x0, self.spn_roi_x1,
                   self.spn_roi_y0, self.spn_roi_y1, self.btn_go,
-                  self.btn_take_measurement, self.btn_record_without_moving, self.btn_apply_roi,
+                  self.btn_take_measurement, self.btn_apply_roi,
                   self.btn_full_sensor, self.btn_draw_roi)
         self._command_inputs = set(inputs)
         for control in inputs:
@@ -814,24 +813,21 @@ class CameraMainWindow(QMainWindow):
         self.btn_take_measurement.setToolTip(
             "Start the scan. The TC motor moves to Start at once, from wherever it is, and then to "
             "each step in mm. Arrival is confirmed, it settles for the lab-wide settle time and the "
-            "position is read back before and after every step's recording."
+            "position is read back before and after every step's recording.\n"
+            "To record at one position only, use 1 step."
         )
         self.btn_take_measurement.clicked.connect(self._toggle_measurement_scan)
         scan_btn_row.addWidget(self.btn_take_measurement, stretch=3)
-
-        self.btn_record_without_moving = QPushButton("Record without moving")
-        self.btn_record_without_moving.setStyleSheet("QPushButton { font-size: 11px; padding: 6px; }")
-        self.btn_record_without_moving.setToolTip(
-            "Record the same steps with the TC motor standing still: Start/Step are only labels "
-            "(one recording spans all steps)."
-        )
-        self.btn_record_without_moving.clicked.connect(lambda: self._toggle_measurement_scan(move=False))
-        scan_btn_row.addWidget(self.btn_record_without_moving, stretch=2)
 
         self.btn_cut_measurement = QPushButton("Cut")
         self.btn_cut_measurement.setStyleSheet(
             "QPushButton { font-weight: bold; font-size: 11px; background-color: #6c757d; color: white; padding: 6px; }"
         )
+        # Keep its place empty when hidden: otherwise Take Measurement widens into it, and
+        # the second click of a double-click on Cut would start the motor.
+        cut_policy = self.btn_cut_measurement.sizePolicy()
+        cut_policy.setRetainSizeWhenHidden(True)
+        self.btn_cut_measurement.setSizePolicy(cut_policy)
         self.btn_cut_measurement.setVisible(False)
         self.btn_cut_measurement.clicked.connect(self._cut_measurement)
         scan_btn_row.addWidget(self.btn_cut_measurement, stretch=1)
@@ -1035,8 +1031,6 @@ class CameraMainWindow(QMainWindow):
         # Param does not apply to a motor scan; editing it would drop a paused one.
         self.txt_scan_param.setReadOnly(
             self._run_moves_motor and (self._paused_step is not None or self.active_scan_task is not None))
-        # A paused measurement continues the way it was started, so there is no choice then.
-        self.btn_record_without_moving.setVisible(self.active_scan_task is None and self._paused_step is None)
         # A paused (resumable) scan also blocks manual moves, as it blocks the tests.
         can_move = idle and self.motor is not None and self._paused_step is None
         for control in self._motor_move_controls:
@@ -1183,7 +1177,7 @@ class CameraMainWindow(QMainWindow):
             QTimer.singleShot(100, self._start_waiting_measurement)
             return
         self._measure_when_motor_ready = False
-        self._toggle_measurement_scan(move=self._waiting_measurement_moves)
+        self._toggle_measurement_scan()
 
     def _connect_motor(self) -> None:
         """Connect the TC motor (called whenever the camera connects).
@@ -1751,7 +1745,7 @@ class CameraMainWindow(QMainWindow):
                 self._set_go_button_style(active=False)
                 if not self._hardware_state_unknown:
                     self.lbl_system_status.setText("Status: Live Paused")
-        for control in (self.btn_go, self.btn_take_measurement, self.btn_record_without_moving,
+        for control in (self.btn_go, self.btn_take_measurement,
                         self.btn_apply_roi, self.btn_full_sensor, self.btn_draw_roi):
             control.setEnabled(not self._hardware_state_unknown)
         self.spn_exposure.setEnabled(not self._hardware_state_unknown)
@@ -3196,19 +3190,10 @@ class CameraMainWindow(QMainWindow):
                 os.path.normcase(os.path.abspath(os.path.expanduser(self.txt_storage_dir.text().strip()))),
                 tuple(self._scan_metadata_values().items()))
 
-    def _toggle_measurement_scan(self, *, move: bool = True) -> None:
-        """Start scan, stop in-progress scan, or continue paused scan.
-
-        ``move`` is True for Take Measurement (the TC motor goes to every step)
-        and False for "Record without moving". It is handed on with every
-        delayed start below rather than remembered, so it can never apply to a
-        later click.
-        """
-        def start_again():
-            self._toggle_measurement_scan(move=move)
-
+    def _toggle_measurement_scan(self) -> None:
+        """Start scan, stop in-progress scan, or continue paused scan."""
         if not self.camera.is_connected:
-            self._connect_camera(after_connect=start_again, records_data=True)
+            self._connect_camera(after_connect=self._toggle_measurement_scan, records_data=True)
             return
 
         # If scan is already running, this button functions as Stop
@@ -3220,7 +3205,6 @@ class CameraMainWindow(QMainWindow):
         if motor_task is not None and (self.motor is None or motor_task.label == "Read motor position"):
             # Still connecting (e.g. Take Measurement right after opening the window).
             self._measure_when_motor_ready = True
-            self._waiting_measurement_moves = move
             self._append_log("[SCAN] Waiting for the TC motor before measuring...")
             self.lbl_system_status.setText("Status: Waiting for the TC motor before measuring...")
             return
@@ -3245,7 +3229,7 @@ class CameraMainWindow(QMainWindow):
         # Stop live stream cleanly before starting multi-step scan
         if self.active_live_task is not None:
             self._resume_live_after_scan = self._is_live_active
-            self._stop_live(after_stop=start_again)
+            self._stop_live(after_stop=self._toggle_measurement_scan)
             return
 
         selected_roi = self._entered_roi()
@@ -3272,11 +3256,10 @@ class CameraMainWindow(QMainWindow):
             self._resume_live_if_scan_not_started()
             return
 
-        if self._paused_step is not None:
-            # The button says "Continue": keep moving, or keep the motor still, as that
-            # measurement did, also when changed settings make this a new run below.
-            # One measurement never mixes real positions with labels.
-            move = self._run_moves_motor
+        # On "Continue", a measurement recorded without moving stays that way, also when
+        # changed settings make it a new run below. One measurement never mixes real
+        # positions with labels.
+        move = self._paused_step is None or self._run_moves_motor
         fingerprint = self._measurement_fingerprint()
         if self._paused_step is not None and fingerprint != self._run_fingerprint:
             self._clear_paused_scan("Acquisition settings or destination changed; starting a new run.")
@@ -3417,12 +3400,12 @@ class CameraMainWindow(QMainWindow):
     def _prepare_motor_plan(self, start_step: int, *, move: bool = True):
         """Return a MotorScanPlan, None to record without moving, or False if cancelled.
 
-        Take Measurement (``move=True``) moves the TC motor to Start from wherever
-        it is and then to every step, without asking (lab choice, 2026-12-23); the
-        range is logged. ``move=False`` records with the positions as labels only.
-        If the motor cannot do the scan the operator is asked, so a measurement in
-        which nothing moves is never silent. All limit checks are repeated in the
-        worker before any motion.
+        Take Measurement moves the TC motor to Start from wherever it is and then to
+        every step, without asking (lab choice, 2026-12-23); the range is logged. If
+        the motor cannot do the scan the operator is asked, and can record without
+        moving: the positions are then labels only, so a measurement in which nothing
+        moves is never silent. ``move=False`` continues such a measurement. All limit
+        checks are repeated in the worker before any motion.
         """
         from hhg_control.scan.motor_scan import MotorScanPlan
 
@@ -3526,7 +3509,6 @@ class CameraMainWindow(QMainWindow):
                 "QPushButton { font-weight: bold; font-size: 13px; background-color: #dc3545; color: white; padding: 8px; }"
             )
             self.btn_cut_measurement.setVisible(False)
-            self.btn_record_without_moving.setVisible(False)
             self.btn_go.setEnabled(False)
             self.spn_exposure.setEnabled(False)
             self.chk_external_trigger.setEnabled(False)

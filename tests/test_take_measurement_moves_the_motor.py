@@ -1,7 +1,7 @@
 """Take Measurement moves the TC motor to every step without asking.
 
-It never silently records without moving: that needs its own button, or an answer
-when the motor cannot do the scan.
+It never silently records without moving: that needs an answer when the motor
+cannot do the scan.
 """
 
 import h5py
@@ -131,6 +131,19 @@ def test_starting_elsewhere_moves_there_and_records_without_asking(qtbot, window
     assert f"moves the TC motor from 5.0000 mm to {start:.4f} mm" in window.txt_activity_log.toPlainText()
 
 
+@pytest.mark.parametrize("start", [5.0, 9.0])  # where the motor stands, and elsewhere
+def test_one_step_records_once_at_start(qtbot, window, moves, ask, tmp_path, start):
+    """The way to record at a single position; it is approached like every scan start."""
+    window.spn_num_steps.setValue(1)
+    window.spn_start_val.setValue(start)
+    window.btn_take_measurement.click()
+    _finish(qtbot, window)
+    assert ask.texts == [] and moves == [round(start - 0.05, 4), start]
+    [path] = tmp_path.rglob("*.h5")
+    with h5py.File(path, "r") as h5f:
+        assert h5f.attrs["motor_position_before_acquisition_mm"] == pytest.approx(start, abs=1e-3)
+
+
 def test_stop_works_on_the_way_to_a_far_start(qtbot, window, moves, ask, tmp_path):
     """Nobody confirmed the motion, so STOP must end it before Start is reached."""
     window.spn_start_val.setValue(35.0)
@@ -146,12 +159,13 @@ def test_stop_works_on_the_way_to_a_far_start(qtbot, window, moves, ask, tmp_pat
 
 def test_record_without_moving_is_one_continuous_labelled_recording(qtbot, window, moves, ask, tmp_path):
     """The original 'Label only' measurement, with any label and the motor connected."""
+    ask.press = "Record without moving"
     window.txt_scan_param.setText("Gas pressure")
-    window.spn_start_val.setValue(-3.0)  # a label may be anything
-    window.btn_record_without_moving.click()
+    window.spn_start_val.setValue(-3.0)  # a label may be anything; the motor cannot go there, so it asks
+    window._toggle_measurement_scan()
     _finish(qtbot, window)
     files = sorted(tmp_path.rglob("*.h5"))
-    assert ask.texts == [] and moves == [] and len(files) == 3
+    assert len(ask.texts) == 1 and moves == [] and len(files) == 3
     assert window.scan_manager.last_scan_pipeline["continuous_recording"]
     with h5py.File(files[0], "r") as h5f:
         assert h5f.attrs["scan_parameter_name"] == "Gas pressure" and h5f.attrs["scan_parameter_value"] == -3.0
@@ -159,30 +173,27 @@ def test_record_without_moving_is_one_continuous_labelled_recording(qtbot, windo
     assert "labels only" in window.txt_activity_log.toPlainText()
 
 
-def test_without_moving_applies_to_that_click_only(qtbot, window, moves, ask, tmp_path):
-    """Neither a finished nor a refused 'Record without moving' may turn a later scan into labels."""
-    window.btn_record_without_moving.click()
+def test_recording_without_moving_applies_to_that_measurement_only(qtbot, window, moves, ask):
+    """The answer may not turn a later scan into labels."""
+    ask.press = "Record without moving"
+    window.spn_start_val.setValue(-3.0)
+    window._toggle_measurement_scan()
     _finish(qtbot, window)
-    assert moves == [] and len(list(tmp_path.rglob("*.h5"))) == 3  # Start is inside the range, still no motion
-    refusals = []
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(camera_panel.shutil, "disk_usage", lambda _p: type("U", (), {"free": 0})())
-        patch.setattr(camera_panel.QMessageBox, "warning", lambda *args: refusals.append(args[1]))
-        window.btn_record_without_moving.click()  # refused: the drive is full
-    assert refusals == ["Insufficient Storage"] and window.active_scan_task is None and moves == []
+    assert moves == [] and len(ask.texts) == 1
+    window.spn_start_val.setValue(5.0)
+    window.spn_step_size.setValue(0.5)
     window.lbl_scan_progress.setText("")  # _finish waits for the next "Completed"
-    window.btn_take_measurement.click()
+    window._toggle_measurement_scan()
     _finish(qtbot, window)
-    assert moves == [4.95, 5.0, 5.5, 6.0]
+    assert moves == [4.95, 5.0, 5.5, 6.0] and len(ask.texts) == 1
 
 
-@pytest.mark.parametrize("button, moved", [("btn_record_without_moving", False), ("btn_take_measurement", True)])
-def test_the_choice_survives_stopping_live_view(qtbot, window, moves, ask, button, moved):
+def test_take_measurement_during_live_view_moves_the_motor(qtbot, window, moves, ask):
     window._start_live()
     qtbot.waitUntil(lambda: window._frame_count > 0, timeout=5000)
-    getattr(window, button).click()
+    window.btn_take_measurement.click()
     _finish(qtbot, window)
-    assert bool(moves) is moved and ask.texts == []
+    assert moves == [4.95, 5.0, 5.5, 6.0] and ask.texts == []
 
 
 def test_position_keeps_updating_while_recording_without_moving(qtbot, window, tmp_path):
@@ -191,7 +202,8 @@ def test_position_keeps_updating_while_recording_without_moving(qtbot, window, t
                     timeout=5000)
     window.spn_frames.setValue(100)
     window.spn_num_steps.setValue(2)  # about 4 s of recording
-    window.btn_record_without_moving.click()
+    window.spn_start_val.setValue(-3.0)  # asked, and answered with "Record without moving" (conftest)
+    window._toggle_measurement_scan()
     qtbot.waitUntil(lambda: getattr(window.active_scan_task, "step_attempted", False), timeout=15000)
     window.motor.driver._position = 5.0321  # moved by hand
     qtbot.waitUntil(lambda: window.lbl_motor_status.text() == "5.0321", timeout=5000)
@@ -236,12 +248,8 @@ def test_without_a_motor_it_asks_and_never_pretends(qtbot, window, ask, tmp_path
     assert len(list(tmp_path.rglob("*.h5"))) == 3
 
 
-@pytest.mark.parametrize("button, moved", [("btn_take_measurement", True), ("btn_record_without_moving", False)])
-def test_one_click_measurement_waits_for_the_motor_to_connect(qtbot, monkeypatch, tmp_path, button, moved):
-    """The camera connects first; the measurement must not start before the motor is ready.
-
-    The clicked button still decides whether the motor moves.
-    """
+def test_one_click_measurement_waits_for_the_motor_to_connect(qtbot, monkeypatch, tmp_path):
+    """The camera connects first; the measurement must not start before the motor is ready."""
     monkeypatch.setattr(pco_edge, "PcoEdgeCamera", lambda *, serial=None: MockPcoCamera())
     window = CameraMainWindow()
     qtbot.addWidget(window)
@@ -250,11 +258,11 @@ def test_one_click_measurement_waits_for_the_motor_to_connect(qtbot, monkeypatch
     window._known_readout_mode = camera_panel.ReadoutMode.ROLLING_SHUTTER
     questions = allow_motor_scan(monkeypatch, window)
     monkeypatch.setattr(camera_panel.QMessageBox, "warning", lambda *args: pytest.fail(args[2]))
-    getattr(window, button).click()
+    window._toggle_measurement_scan()
     _finish(qtbot, window)
     assert "Waiting for the TC motor" in window.txt_activity_log.toPlainText()
     assert questions == [] and len(list(tmp_path.rglob("*.h5"))) == 3
-    assert window.motor.driver.get_position() == pytest.approx(6.0 if moved else 5.0)
+    assert window.motor.driver.get_position() == pytest.approx(6.0)
 
 
 def test_waiting_measurement_is_not_lost_while_a_camera_setting_is_applied(qtbot, window, moves, monkeypatch):
@@ -305,18 +313,15 @@ def test_stop_cancels_a_measurement_waiting_for_the_motor(qtbot, window, moves):
 
 
 def test_continue_never_mixes_real_positions_with_labels(qtbot, window, moves, ask, tmp_path):
-    assert not window.btn_record_without_moving.isHidden()
     window._toggle_measurement_scan()
-    assert window.btn_record_without_moving.isHidden()  # the other button is Stop now
     window.active_scan_task.step_completed.connect(
         lambda step, *_: step == 0 and window.active_scan_task.request_abort())
     qtbot.waitUntil(lambda: window.active_scan_task is None and window.active_motor_task is None, timeout=30000)
     stopped_at = window._paused_step
     assert stopped_at in (1, 2) and window.txt_scan_param.isReadOnly()  # editing it would drop the pause
-    assert window.btn_record_without_moving.isHidden()  # only Continue, or Cut
-    window._toggle_measurement_scan(move=False)  # even so, it continues by moving
+    window._toggle_measurement_scan()
     _finish(qtbot, window)
-    assert ask.texts == [] and moves[-1] == 6.0 and not window.btn_record_without_moving.isHidden()
+    assert ask.texts == [] and moves[-1] == 6.0  # Continue does not ask either
     names = set()
     for path in tmp_path.rglob("*.h5"):
         with h5py.File(path, "r") as h5f:
@@ -327,25 +332,46 @@ def test_continue_never_mixes_real_positions_with_labels(qtbot, window, moves, a
     assert not window.txt_scan_param.isReadOnly() and window.txt_scan_param.text() == "Delay Stage (mm)"
 
 
-@pytest.mark.parametrize("button, moved", [("btn_record_without_moving", False), ("btn_take_measurement", True)])
-def test_continue_with_changed_settings_keeps_the_motor_choice(qtbot, window, moves, ask, button, moved):
+def test_a_double_click_on_cut_cannot_start_the_motor(qtbot, window):
+    """Cut disappears when pressed; a second click there must not hit Take Measurement, which moves at once."""
+    cut, take = window.btn_cut_measurement, window.btn_take_measurement
+    window._paused_step = 1  # as after 'Stop Measurement' mid-scan
+    cut.setVisible(True)
+    window.show()
+    qtbot.waitUntil(lambda: window.childAt(cut.mapTo(window, cut.rect().center())) is cut, timeout=5000)
+    corners = [cut.mapTo(window, point) for point in (cut.rect().topLeft(), cut.rect().center(),
+                                                     cut.rect().bottomRight())]
+    cut.click()
+    qtbot.wait(100)  # the row is laid out again
+    assert cut.isHidden() and window.childAt(take.mapTo(window, take.rect().center())) is take
+    assert [window.childAt(point) is take for point in corners] == [False] * 3
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_continue_with_changed_settings_keeps_the_motor_choice(qtbot, window, moves, ask, moved):
     """Changed settings make Continue a new run from step 1; it must not start or stop moving the motor."""
+    ask.press = "Record without moving"
+    motor = window.motor
     window.spn_exposure.setValue(20)
     qtbot.waitUntil(lambda: window.camera.get_exposure_time() == 0.02 and window.active_exposure_task is None,
                     timeout=5000)
     window.spn_frames.setValue(20)  # long enough to stop it on the way
-    getattr(window, button).click()
+    if not moved:
+        window.motor = None  # not connected: asked, and recorded without moving
+    window._toggle_measurement_scan()
     qtbot.waitUntil(lambda: getattr(window.active_scan_task, "step_attempted", False), timeout=15000)
     window._on_stop_clicked()
     qtbot.waitUntil(lambda: window.active_scan_task is None and window.active_motor_task is None, timeout=30000)
     assert window.btn_take_measurement.text().startswith("Continue")
+    assert len(ask.texts) == (0 if moved else 1)
+    window.motor = motor  # connected again, so nothing but the earlier answer keeps it still
     moves.clear()
     window.spn_frames.setValue(2)
     assert window._paused_step is not None  # the button still says Continue
     window.btn_take_measurement.click()
     _finish(qtbot, window)
     assert "Acquisition settings or destination changed" in window.txt_activity_log.toPlainText()
-    assert ask.texts == [] and moves == ([4.95, 5.0, 5.5, 6.0] if moved else [])
+    assert len(ask.texts) == (0 if moved else 1) and moves == ([4.95, 5.0, 5.5, 6.0] if moved else [])
 
 
 def test_waiting_measurement_is_dropped_when_another_recording_runs(qtbot, window, moves):
