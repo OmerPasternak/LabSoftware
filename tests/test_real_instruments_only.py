@@ -1,6 +1,7 @@
 """The program knows only real instruments, and the offline tests can never reach them."""
 
 import importlib
+import inspect
 import re
 from pathlib import Path
 
@@ -40,3 +41,30 @@ def test_not_connected_camera_refuses_every_command_and_can_be_closed():
             command()
     camera.close()
     assert not camera.is_connected
+
+
+def test_both_windows_open_the_real_motor_only_with_the_lab_safety_profile(monkeypatch):
+    """The other tests replace these connections, so check here what they would open."""
+    from hhg_control.gui.camera import motor_axis
+    from hhg_control.tc_motor.drivers import smc100
+    from hhg_control.tc_motor.gui import motor_panel, workers
+    from hhg_control.tc_motor.lab_settings import LAB_PROFILE_PATH, load_lab_profile
+
+    opened = []
+
+    class Refused(Exception):
+        pass
+
+    def motor(resource, **options):
+        opened.append((resource, options["axis"], options["profile"]))
+        raise Refused  # nothing is ever connected here
+
+    monkeypatch.setattr(smc100, "SMC100Motor", motor)
+    with pytest.raises(Refused):
+        motor_axis.create_scan_motor()
+    with pytest.raises(Refused):
+        workers.create_sequencer(workers.ConnectionSettings("COM21", 1, str(LAB_PROFILE_PATH), "visa"))
+    lab = load_lab_profile()
+    assert opened == [("COM21", 1, lab)] * 2
+    default = inspect.signature(motor_panel.MotorPanel.__init__).parameters["sequencer_factory"].default
+    assert default is workers.create_sequencer

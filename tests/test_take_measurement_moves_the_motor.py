@@ -8,6 +8,7 @@ pytest.importorskip("pytestqt")
 import hhg_control.gui.camera.camera_panel as camera_panel
 from hhg_control.camera.drivers import pco_edge
 from hhg_control.gui.camera.camera_panel import CameraMainWindow
+from hhg_control.tc_motor.lab_settings import MOTOR_SETTLE_S
 from tests.fakes.camera import MockPcoCamera
 from tests.fakes.window import allow_motor_scan, connect_window
 
@@ -77,7 +78,10 @@ def test_every_step_is_recorded_where_the_motor_really_is(qtbot, window, moves, 
             assert h5f.attrs["motor_position_before_acquisition_mm"] == pytest.approx(expected, abs=1e-3)
             assert h5f.attrs["motor_position_after_acquisition_mm"] == pytest.approx(expected, abs=1e-3)
             assert h5f.attrs["motor_source"] == "physical"
+            assert h5f.attrs["motor_settle_s"] == MOTOR_SETTLE_S  # one lab-wide value
     assert len(questions) == 1 and "will move from 5.0000 mm to 5.0000 mm" in questions[0]
+    log = window.txt_activity_log.toPlainText()
+    assert [log.count(f"[MOTOR] Step {n}: ") for n in (1, 2, 3)] == [1, 1, 1]  # both readbacks and drift, per step
     assert window.lbl_motor_status.text() == "6.0000"
     assert len({text for text in shown if 5.5 < float(text) < 6.0}) > 2, shown  # live between two steps
 
