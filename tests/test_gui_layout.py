@@ -6,12 +6,13 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PyQt6.QtCore import QObject, QEvent, Qt
-from PyQt6.QtWidgets import QApplication, QLabel
+from PyQt6.QtCore import QEvent, QObject, QPoint, Qt
+from PyQt6.QtWidgets import QApplication, QLabel, QToolTip, QWidget
 
 from hhg_control.drivers.base_camera import ReadoutMode
 from tests.fakes.camera import MockPcoCamera
 from tests.fakes.window import connect_window
+from hhg_control.gui.camera.scan_phase_tests import ScanPhaseTestsDialog
 from hhg_control.ui.camera.camera_panel import CameraMainWindow
 
 
@@ -266,3 +267,55 @@ def test_window_opens_disconnected_and_a_stray_space_does_not_press_go(qtbot):
     assert focus is window.centralWidget()
     qtbot.keyClick(focus, Qt.Key.Key_Space)
     assert window.active_connect_task is None
+
+
+def test_tooltips_keep_the_normal_look(qtbot, tmp_path):
+    """A widget's own style must not leak into its tooltip.
+
+    A style without a selector ("color: white; padding: 8px") also applies to the
+    widget's tooltip. That gave white text in a pale box, and squeezed the next
+    tooltip to a strip a few pixels high: both look like an empty box. Each tooltip
+    is compared with the same text shown for a plain, unstyled widget.
+    """
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    plain = QWidget()
+    qtbot.addWidget(plain)
+    dialog = ScanPhaseTestsDialog(window)
+    # Qt re-reads a changed style only once the widget has been shown.
+    window.show()
+    qtbot.waitExposed(window)
+
+    def tooltip_image(widget, text):
+        QToolTip.showText(QPoint(50, 50), text, widget)
+        label = next(w for w in QApplication.topLevelWidgets()
+                     if w.metaObject().className() == "QTipLabel" and w.text() == text)
+        return label.grab().toImage()
+
+    def restyled(widgets):
+        return [w.toolTip() for w in widgets
+                if tooltip_image(plain, w.toolTip()) != tooltip_image(w, w.toolTip())]
+
+    # findChildren(window) includes the diagnostics and scan-test dialogs, its children.
+    with_tooltip = [w for w in window.findChildren(QWidget) if w.toolTip()]
+    assert window.btn_take_measurement in with_tooltip
+    assert window.btn_camera_delay in with_tooltip
+    assert dialog.txt_steps in with_tooltip
+    assert restyled(with_tooltip) == []
+
+    # These two buttons get a new style as they run, pause, are cut and finish.
+    buttons = [window.btn_go, window.btn_take_measurement]
+    window.txt_storage_dir.setText(str(tmp_path))
+    window._set_go_button_style(active=True)
+    window._set_ui_scanning_state(is_scanning=True)
+    assert restyled(buttons) == []
+    window._paused_step = 2
+    window._on_scan_task_finished()
+    assert window.btn_take_measurement.text() == "Continue from Step 3"
+    assert restyled(buttons) == []
+    window._cut_measurement()
+    assert restyled(buttons) == []
+    window._on_scan_task_finished()
+    assert window.btn_take_measurement.text() == "Take Measurement"
+    assert restyled(buttons) == []
+    QToolTip.hideText()

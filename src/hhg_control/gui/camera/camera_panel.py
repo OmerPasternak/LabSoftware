@@ -373,10 +373,13 @@ class CameraMainWindow(QMainWindow):
         self.btn_go.clicked.connect(self._on_go_clicked)
         top_bar.addWidget(self.btn_go)
 
+        # A style without a selector also restyles the widget's tooltip (white or
+        # clipped text in an empty-looking box), so every style on a widget with a
+        # tooltip names its widget type. Labels need ".QLabel": tooltips are QLabels.
         self.btn_stop = QPushButton("STOP")
         self.btn_stop.setStyleSheet(
-            "background-color: #dc3545; border: 2px solid #dc3545; color: white; "
-            "font-weight: bold; font-size: 12px; padding: 4px 14px; border-radius: 4px;"
+            "QPushButton { background-color: #dc3545; border: 2px solid #dc3545; color: white; "
+            "font-weight: bold; font-size: 12px; padding: 4px 14px; border-radius: 4px; }"
         )
         self.btn_stop.setToolTip("Stop acquisition; disconnect the camera if its state is unknown.")
         self.btn_stop.clicked.connect(self._on_stop_clicked)
@@ -581,7 +584,7 @@ class CameraMainWindow(QMainWindow):
         mode_row.addWidget(mode_label)
         self.cmb_readout_mode = QComboBox()
         self.cmb_readout_mode.setFixedWidth(200)
-        self.cmb_readout_mode.setStyleSheet("font-size: 11px;")
+        self.cmb_readout_mode.setStyleSheet("QComboBox, QComboBox QAbstractItemView { font-size: 11px; }")
         self.cmb_readout_mode.addItem("Rolling Shutter", userData=ReadoutMode.ROLLING_SHUTTER)
         self.cmb_readout_mode.addItem("Global Shutter", userData=ReadoutMode.GLOBAL_SHUTTER)
         self.cmb_readout_mode.setCurrentIndex(0)
@@ -655,7 +658,7 @@ class CameraMainWindow(QMainWindow):
         self.btn_apply_roi = QPushButton("Show ROI")
         self.btn_apply_roi.setMinimumWidth(70)
         self.btn_apply_roi.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.btn_apply_roi.setStyleSheet("padding: 5px; font-weight: bold;")
+        self.btn_apply_roi.setStyleSheet("QPushButton { padding: 5px; font-weight: bold; }")
         self.btn_apply_roi.setToolTip("Zoom the display to X/Y. Measurement uses X/Y automatically.")
         self.btn_apply_roi.clicked.connect(self._apply_roi)
         roi_btn_row.addWidget(self.btn_apply_roi)
@@ -663,7 +666,7 @@ class CameraMainWindow(QMainWindow):
         self.btn_full_sensor = QPushButton("Full Sensor")
         self.btn_full_sensor.setMinimumWidth(80)
         self.btn_full_sensor.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.btn_full_sensor.setStyleSheet("padding: 5px;")
+        self.btn_full_sensor.setStyleSheet("QPushButton { padding: 5px; }")
         self.btn_full_sensor.clicked.connect(self._reset_full_sensor)
         roi_btn_row.addWidget(self.btn_full_sensor)
 
@@ -671,7 +674,7 @@ class CameraMainWindow(QMainWindow):
         self.btn_draw_roi.setMinimumWidth(70)
         self.btn_draw_roi.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.btn_draw_roi.setCheckable(True)
-        self.btn_draw_roi.setStyleSheet("padding: 5px;")
+        self.btn_draw_roi.setStyleSheet("QPushButton { padding: 5px; }")
         self.btn_draw_roi.setToolTip("Drag a rectangle on the image to select ROI.")
         self.btn_draw_roi.toggled.connect(self._toggle_draw_roi)
         roi_btn_row.addWidget(self.btn_draw_roi)
@@ -688,7 +691,7 @@ class CameraMainWindow(QMainWindow):
 
         self.lbl_motor_status = QLabel("—")
         self.lbl_motor_status.setStyleSheet(
-            "font-family: Consolas, monospace; font-size: 18px; font-weight: bold; color: #213547;"
+            ".QLabel { font-family: Consolas, monospace; font-size: 18px; font-weight: bold; color: #213547; }"
         )
         self.lbl_motor_status.setToolTip("TC motor position (mm), read back from the controller.")
         lay_motor.addWidget(self.lbl_motor_status, 0, 0, 1, 3)
@@ -807,7 +810,7 @@ class CameraMainWindow(QMainWindow):
         scan_btn_row.setSpacing(4)
         self.btn_take_measurement = QPushButton("Take Measurement")
         self.btn_take_measurement.setStyleSheet(
-            "font-weight: bold; font-size: 12px; background-color: #0d6efd; color: white; padding: 6px;"
+            "QPushButton { font-weight: bold; font-size: 12px; background-color: #0d6efd; color: white; padding: 6px; }"
         )
         self.btn_take_measurement.setToolTip(
             "Start the scan. The TC motor moves to Start at once, from wherever it is, and then to "
@@ -828,7 +831,7 @@ class CameraMainWindow(QMainWindow):
 
         self.btn_cut_measurement = QPushButton("Cut")
         self.btn_cut_measurement.setStyleSheet(
-            "font-weight: bold; font-size: 11px; background-color: #6c757d; color: white; padding: 6px;"
+            "QPushButton { font-weight: bold; font-size: 11px; background-color: #6c757d; color: white; padding: 6px; }"
         )
         self.btn_cut_measurement.setVisible(False)
         self.btn_cut_measurement.clicked.connect(self._cut_measurement)
@@ -1707,15 +1710,15 @@ class CameraMainWindow(QMainWindow):
             self.btn_go.setText("RUNNING")
             self.btn_go.setToolTip("Live view is running. Use STOP to end it.")
             self.btn_go.setStyleSheet(
-                "border: 2px solid #28a745; background-color: #28a745; color: white; "
-                "font-weight: bold; font-size: 13px; padding: 6px 20px; border-radius: 4px;"
+                "QPushButton { border: 2px solid #28a745; background-color: #28a745; color: white; "
+                "font-weight: bold; font-size: 13px; padding: 6px 20px; border-radius: 4px; }"
             )
         else:
             self.btn_go.setText("GO")
             self.btn_go.setToolTip("Connect the camera and start live view.")
             self.btn_go.setStyleSheet(
-                "border: 2px solid #28a745; background-color: transparent; color: #28a745; "
-                "font-weight: bold; font-size: 13px; padding: 6px 20px; border-radius: 4px;"
+                "QPushButton { border: 2px solid #28a745; background-color: transparent; color: #28a745; "
+                "font-weight: bold; font-size: 13px; padding: 6px 20px; border-radius: 4px; }"
             )
 
     def _cached_roi(self) -> tuple[int, int, int, int]:
@@ -3549,7 +3552,7 @@ class CameraMainWindow(QMainWindow):
         if is_scanning:
             self.btn_take_measurement.setText("Stop Measurement")
             self.btn_take_measurement.setStyleSheet(
-                "font-weight: bold; font-size: 13px; background-color: #dc3545; color: white; padding: 8px;"
+                "QPushButton { font-weight: bold; font-size: 13px; background-color: #dc3545; color: white; padding: 8px; }"
             )
             self.btn_cut_measurement.setVisible(False)
             self.btn_record_without_moving.setVisible(False)
@@ -3675,7 +3678,7 @@ class CameraMainWindow(QMainWindow):
         self.btn_cut_measurement.setVisible(False)
         self.btn_take_measurement.setText("Take Measurement")
         self.btn_take_measurement.setStyleSheet(
-            "font-weight: bold; font-size: 13px; background-color: #0d6efd; color: white; padding: 8px;"
+            "QPushButton { font-weight: bold; font-size: 13px; background-color: #0d6efd; color: white; padding: 8px; }"
         )
         total_steps = self.spn_num_steps.value()
         start_val = self.spn_start_val.value()
@@ -3780,7 +3783,7 @@ class CameraMainWindow(QMainWindow):
         if self._paused_step is not None:
             self.btn_take_measurement.setText(f"Continue from Step {self._paused_step + 1}")
             self.btn_take_measurement.setStyleSheet(
-                "font-weight: bold; font-size: 13px; background-color: #0d6efd; color: white; padding: 8px;"
+                "QPushButton { font-weight: bold; font-size: 13px; background-color: #0d6efd; color: white; padding: 8px; }"
             )
             self.btn_take_measurement.setEnabled(True)
             self.btn_cut_measurement.setVisible(True)
@@ -3788,7 +3791,7 @@ class CameraMainWindow(QMainWindow):
         else:
             self.btn_take_measurement.setText("Take Measurement")
             self.btn_take_measurement.setStyleSheet(
-                "font-weight: bold; font-size: 13px; background-color: #0d6efd; color: white; padding: 8px;"
+                "QPushButton { font-weight: bold; font-size: 13px; background-color: #0d6efd; color: white; padding: 8px; }"
             )
             self.btn_take_measurement.setEnabled(True)
             self.btn_cut_measurement.setVisible(False)
