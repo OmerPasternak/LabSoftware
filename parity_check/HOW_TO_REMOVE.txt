@@ -1,0 +1,21 @@
+REMOVING THE PARITY CHECK
+
+Everything is in two folders: parity_check and tests\parity_check.
+Nothing else in LabSoftware uses them. Your measurements and reports are not in them.
+
+In PowerShell, in the LabSoftware folder, on the main branch:
+
+  1. Keep a copy in git (the archive):
+       git tag parity-check-archive
+
+  2. Remove it:
+       git rm -r parity_check tests/parity_check
+       git commit -m "Remove the LabVIEW parity check"
+
+  3. Send both to GitHub:
+       git push origin main parity-check-archive
+
+If an empty folder with only __pycache__ is left behind, delete it by hand.
+
+To get it back later:
+       git checkout parity-check-archive -- parity_check tests/parity_check

@@ -1,0 +1,21 @@
+PARITY CHECK: LabVIEW vs new software
+
+Double-click run_parity_check.bat. In each box: add recordings, press Compare.
+Names of files and folders do not matter.
+
+  Box             Record with each program            Same in both programs
+  1. Dark         laser blocked                       exposure, ROI, number of images
+  2. HHG          normal HHG                          (3000 images is plenty)
+
+  3. TC dark      laser blocked, TC scan settings     the above, plus start, step
+  4. TC scan      TC scan (100 steps of 0.001 mm)     and number of steps
+
+One recording per program is enough to compare.
+In boxes 2 and 4, repeat LabVIEW after the new software if you can:
+without that, a brightness difference could just be laser drift.
+
+New software, Take Measurement asks about the motor:
+  boxes 1 to 3: "Record without moving"     box 4: "Move and record"
+
+Close one program before opening the other.
+LabVIEW TC files: leave their names as they are (the motor position is in them).
