@@ -661,3 +661,26 @@ def test_physical_connections_always_use_the_lab_safety_profile(qtbot, motor_win
     for transport in ("visa", "serial", LABVIEW_INSPECTION):
         seq = create_sequencer(ConnectionSettings("COM21", transport=transport))
         assert isinstance(seq.driver, SMC100Motor) and seq.driver.profile == load_lab_profile()
+
+
+def test_target_or_step_to_an_end_or_past_it_shows_a_message(qtbot, motor_window, monkeypatch):
+    lab_like = MotorLimits(0.00005, 40, 5, 20, 39.99995)
+    panel = motor_window(lambda _settings: MotorSequencer(MockMotor(lab_like, initial_position_mm=5)))
+    connect_mock(qtbot, panel)
+    qtbot.waitUntil(lambda: panel._status is not None and panel.move_button.isEnabled())
+    messages, sent = [], []
+    monkeypatch.setattr("hhg_control.tc_motor.gui.motor_panel.QMessageBox.warning",
+                        lambda *args: messages.append(args[-1]))
+    monkeypatch.setattr(panel.worker, "submit", lambda *args: sent.append(args))
+    for target in (0, 40, -1, 45):
+        panel.target_spin.setValue(target)
+        panel.move_button.click()
+    for step, button in ((5, panel.minus_button), (40, panel.plus_button)):
+        panel.step_spin.setValue(step)
+        button.click()
+    assert messages == ["Choose a value between 0 and 40"] * 6
+    assert not [call for call in sent if call[0].startswith("move")]
+    panel.target_spin.setValue(0.05)
+    panel.move_button.click()
+    assert [call[:2] for call in sent if call[0].startswith("move")] == [("move_to", 0.05)]
+    monkeypatch.undo()

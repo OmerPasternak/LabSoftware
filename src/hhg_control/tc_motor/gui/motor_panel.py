@@ -167,7 +167,7 @@ class MotorPanel(QWidget):
 
         self.motion_group = QGroupBox("Mechanical position — mm")
         motion_form = QFormLayout(self.motion_group)
-        self.target_spin = self._spin(6, HARD_TRAVEL_MM[0], HARD_TRAVEL_MM[1], 0, " mm")
+        self.target_spin = self._spin(6, -999, 999, 0, " mm")  # out of range: a message, see _move
         self.move_button = QPushButton("Move to target")
         self.move_button.clicked.connect(lambda: self._move("move_to", self.target_spin.value()))
         absolute_row = QHBoxLayout()
@@ -236,6 +236,12 @@ class MotorPanel(QWidget):
 
     def _move(self, operation, value) -> None:
         """Submit one mm move; authoritative validation stays in the sequencer/driver."""
+        limits, position = self._connection.limits, self._status.position_mm if self._status else None
+        target = value if operation == "move_to" else None if position is None else position + value
+        problem = limits.target_problem(target) if limits is not None and target is not None else None
+        if problem:
+            QMessageBox.warning(self, "TC motor", problem)
+            return
         self.worker.submit(operation, value, self.timeout_spin.value(), lab_settings.MOTOR_SETTLE_S)
 
     def _start_motor_test(self) -> None:
@@ -393,7 +399,7 @@ class MotorPanel(QWidget):
         if state.limits is not None:
             lim = state.limits
             self.limits_label.setText(
-                f"Limits {lim.min_position_mm:g} … {lim.max_position_mm:g} mm; "
+                f"Limits {lim.range_text()}; "
                 f"maximum move {lim.max_move_mm:g} mm; "
                 f"velocity ≤ {lim.max_velocity_mm_s:g} mm/s; "
                 f"acceleration ≤ {lim.max_acceleration_mm_s2:g} mm/s²."

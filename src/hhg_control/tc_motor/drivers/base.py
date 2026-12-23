@@ -30,6 +30,11 @@ def finite(value: float, name: str) -> float:
     return value
 
 
+def format_mm(value: float) -> str:
+    """Write a limit in mm to 10 nm without an exponent: 0.00005, 40."""
+    return f"{value:.5f}".rstrip("0").rstrip(".")
+
+
 @dataclass(frozen=True)
 class MotorLimits:
     """Reviewed operating envelope in mm, mm/s, and mm/s²; no physical defaults.
@@ -64,10 +69,25 @@ class MotorLimits:
         value = finite(position_mm, "Position (mm)")
         if not self.min_position_mm <= value <= self.max_position_mm:
             raise MotorSafetyError(
-                f"Position {value:g} mm is outside [{self.min_position_mm:g}, "
-                f"{self.max_position_mm:g}] mm."
+                f"Position {value:g} mm is outside [{format_mm(self.min_position_mm)}, "
+                f"{format_mm(self.max_position_mm)}] mm."
             )
         return value
+
+    def range_text(self) -> str:
+        """The limits rounded to 1 µm for display, e.g. ``0–40 mm`` for the lab profile."""
+        return f"{round(self.min_position_mm, 3):g}–{round(self.max_position_mm, 3):g} mm"
+
+    def target_problem(self, target_mm: float) -> str | None:
+        """Message for the operator if ``target_mm`` is on or beyond a limit, else None.
+
+        For windows only, before a move is submitted; the driver's
+        ``validate_target`` still decides.
+        """
+        if self.min_position_mm < target_mm < self.max_position_mm:
+            return None
+        return (f"Choose a value between {round(self.min_position_mm, 3):g} "
+                f"and {round(self.max_position_mm, 3):g}")
 
     def validate_move(self, current_mm: float, target_mm: float) -> float:
         """Validate readback, target, and maximum displacement in millimetres."""
@@ -260,7 +280,7 @@ class BaseMotor(ABC):
             raise MotorSafetyError(
                 f"Target {target:.7g} mm is too close to the travel limit: the controller rounds to "
                 f"the nearest encoder count, so keep setpoints at least {half:.7f} mm "
-                f"(half a count) inside the {label} {low:g}-{high:g} mm."
+                f"(half a count) inside the {label} {format_mm(low)}-{format_mm(high)} mm."
             )
         return target
 

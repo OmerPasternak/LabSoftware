@@ -1,7 +1,7 @@
 """Lab TC motor settings shared by every program: one place, no per-window copies.
 
 * ``LAB_PROFILE_PATH``: the reviewed safety profile for the lab's LTA-HS on
-  COM21 (0.1–40 mm, 5 mm/s, 20 mm/s²). Every physical connection that may move
+  COM21 (between 0 and 40 mm, 5 mm/s, 20 mm/s²). Every physical connection that may move
   the stage loads it through ``load_lab_profile()``; the driver additionally
   enforces the 0–40 mm hard travel limit in code.
 * ``MOTOR_SETTLE_S``: the stable hold after arrival is confirmed, for every

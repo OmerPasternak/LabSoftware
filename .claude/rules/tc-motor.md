@@ -7,7 +7,8 @@ paths:
 # TC motor (LTA-HS on SMC100CC, COM21)
 
 - Hard travel is 0–40 mm (`HARD_TRAVEL_MM`, `drivers/smc100.py`); the lab
-  profile `profiles/TC_motor_LTA-HS_COM21_profile.json` allows 0.1–40 mm. Never
+  profile `profiles/TC_motor_LTA-HS_COM21_profile.json` allows targets between 0 and
+  40 mm, not 0 or 40 themselves. Never
   widen either beyond what the student has confirmed physically: on 2026-11-30 a
   near-full-stroke profile jammed the stage at about 45 mm.
 - Every physical connection uses `lab_settings.load_lab_profile()`; the settle

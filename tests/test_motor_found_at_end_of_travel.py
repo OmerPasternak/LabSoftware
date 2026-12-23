@@ -44,8 +44,10 @@ def test_camera_window_connects_at_an_end_and_moves_only_inward(qtbot, monkeypat
         return window.motor.snapshot().position_mm
 
     assert window.lbl_motor_status.text() == f"{start:.4f}"
+    messages = []
+    monkeypatch.setattr(camera_panel.QMessageBox, "warning", lambda *args: messages.append(args[-1]))
     assert move(target_mm=start) == start  # refused: nothing moves
-    assert "move failed" in window.lbl_motor_state.text()
     assert move(delta_mm=0.01 if start == 40.0 else -0.01) == start  # refused: past the end
+    assert messages == ["Choose a value between 0 and 40"] * 2
     assert move(target_mm=inward) == pytest.approx(inward)
     window.close()

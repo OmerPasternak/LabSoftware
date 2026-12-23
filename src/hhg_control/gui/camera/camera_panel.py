@@ -689,9 +689,10 @@ class CameraMainWindow(QMainWindow):
         lay_motor.addWidget(QLabel("Go to:"), 1, 0)
         self.spn_motor_target = QDoubleSpinBox()
         self.spn_motor_target.setDecimals(4)
+        self.spn_motor_target.setRange(-999.0, 999.0)  # out of range: a message, see _move_motor
         self.spn_motor_target.setKeyboardTracking(False)
         self.spn_motor_target.setMinimumWidth(100)
-        self.spn_motor_target.setToolTip("Absolute target in mm; limited to the motor's safe range.")
+        self.spn_motor_target.setToolTip("Absolute target in mm, between 0 and 40.")
         lay_motor.addWidget(self.spn_motor_target, 1, 1)
         self.btn_motor_move = QPushButton("Move")
         self.btn_motor_move.setToolTip("Move the TC motor to the target; arrival is confirmed by readback.")
@@ -1026,7 +1027,7 @@ class CameraMainWindow(QMainWindow):
         """Move the TC motor to ``target_mm`` or by ``delta_mm`` (mm) in a worker thread.
 
         The sequencer validates the target against the motor's limits (lab
-        profile 0.1–40 mm), confirms arrival by two agreeing READY readbacks and
+        profile, between 0 and 40 mm), confirms arrival by two agreeing READY readbacks and
         holds the lab-wide settle time; the position updates live while it moves.
         A STOP latched by an earlier failed or aborted move is acknowledged here,
         as a scan start does, because this runs only from an explicit click; the
@@ -1035,6 +1036,14 @@ class CameraMainWindow(QMainWindow):
         if self.motor is None or self.active_scan_task is not None or self._paused_step is not None:
             return
         motor = self.motor
+        target = target_mm
+        if delta_mm is not None and self._motor_position_mm is not None:
+            target = self._motor_position_mm + delta_mm
+        problem = motor.limits.target_problem(target) if target is not None else None
+        if problem:
+            self._append_log(f"[MOTOR] Not moved: {problem}.")
+            QMessageBox.warning(self, "TC motor", problem)
+            return
         if delta_mm is None:
             label, describe = "Move motor", f"to {target_mm:.4f} mm"
         else:
@@ -1155,10 +1164,8 @@ class CameraMainWindow(QMainWindow):
         limits = sequencer.limits
         self._append_log(
             f"[MOTOR] Connected (physical); motion allowed within "
-            f"{limits.min_position_mm:g}–{limits.max_position_mm:g} mm; at {status.position_mm:.4f} mm."
+            f"{limits.range_text()}; at {status.position_mm:.4f} mm."
         )
-        # The Go-to box cannot leave the connected motor's limits (lab profile 0.1–40 mm).
-        self.spn_motor_target.setRange(limits.min_position_mm, limits.max_position_mm)
         self.spn_motor_target.setValue(status.position_mm)
         self._show_motor_status(status)
         self._refresh_motor_controls()
@@ -1300,7 +1307,7 @@ class CameraMainWindow(QMainWindow):
         low, high = config.extent_mm()
         if low < limits.min_position_mm or high > limits.max_position_mm:
             return refuse(f"The benchmark would visit {low:.4f}–{high:.4f} mm, outside the motor limits "
-                          f"{limits.min_position_mm:g}–{limits.max_position_mm:g} mm. Move the stage first.")
+                          f"{limits.range_text()}. Move the stage first.")
         roi = self._entered_roi()
         root = Path(self.txt_storage_dir.text().strip()).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
@@ -1362,7 +1369,7 @@ class CameraMainWindow(QMainWindow):
         low, high = config.extent_mm()
         if low < limits.min_position_mm or high > limits.max_position_mm:
             return refuse(f"The long scan would visit {low:.4f}–{high:.4f} mm, outside the motor limits "
-                          f"{limits.min_position_mm:g}–{limits.max_position_mm:g} mm. Move the stage or pick a "
+                          f"{limits.range_text()}. Move the stage or pick a "
                           "smaller step.")
         roi = self._entered_roi()
         root = Path(self.txt_storage_dir.text().strip()).expanduser().resolve()

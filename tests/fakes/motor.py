@@ -10,7 +10,7 @@ from hhg_control.tc_motor.drivers.base import BaseMotor, MotorError, MotorInfo, 
 
 
 # Same numbers as the lab profile, but synthetic: never a physical profile.
-SIMULATED_SCAN_MOTOR_LIMITS = MotorLimits(0.1, 40.0, 5.0, 20.0, 39.9)
+SIMULATED_SCAN_MOTOR_LIMITS = MotorLimits(0.00005, 40.0, 5.0, 20.0, 39.99995)
 
 
 class MockMotor(BaseMotor):

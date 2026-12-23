@@ -77,7 +77,7 @@ The original corruption remains in the report and makes the overall run fail.
 
 1. Enter the COM number **21** and axis **1**. There is no
    profile field: every physical connection uses the reviewed lab profile
-   `profiles/TC_motor_LTA-HS_COM21_profile.json` (0.1–40 mm, 5 mm/s,
+   `profiles/TC_motor_LTA-HS_COM21_profile.json` (between 0 and 40 mm, 5 mm/s,
    20 mm/s², see `lab_settings.py`), and the driver enforces the 0–40 mm hard
    limit in code. The default VISA path requires an exclusive VISA lock.
    **Direct serial (pySerial)** uses an exclusive Windows COM handle instead.
@@ -114,15 +114,15 @@ the path. The report preserves verified steps and faults even when a test aborts
 **Targets near a limit are refused.** `PA` rounds to the nearest encoder count
 (`SU`, about 0.0000354 mm), so `validate_target` requires target +/- half a count
 to stay inside both the 0–40 mm hard travel and the profile limits. A setpoint
-exactly at 40.0 mm or at the profile minimum (0.1 mm) is therefore refused, for
-example with "keep setpoints at least 0.0000177 mm inside 0.1–40 mm". The
+exactly at 40 or 0 mm is therefore refused (0.0001 and 39.9999 mm are allowed), for
+example with "keep setpoints at least 0.0000177 mm inside 0.00005-40 mm". The
 refusal happens before any motion or serial write, latches no fault and sends
 no STOP; scan preflight reports the failing step (1-based) or the approach point.
 
 **Starting at 0 or 40 mm is allowed.** The motor may be found anywhere in the
 0–40 mm hard travel (±0.001 mm for encoder noise), so it connects there and can
 be moved back inside. It can still never be sent to 0 or 40 mm: the target rule
-above is unchanged.
+above is unchanged, and both windows answer "Choose a value between 0 and 40".
 
 Motion targets and their encoder rounding must fit the intersection of the
 requested 0–100 test interval, controller limits and reviewed safety profile.

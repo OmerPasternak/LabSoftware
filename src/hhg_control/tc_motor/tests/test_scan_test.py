@@ -261,6 +261,12 @@ def test_lab_profile_connects_and_plans_every_range_test_with_the_real_encoder_s
     driver.connect()
     assert driver.motion_enabled
     seq = sequencer.MotorSequencer(driver)
+    # The lab chose: every target between 0 and 40 mm, but never 0 or 40 or beyond.
+    for allowed in (0.0001, 0.05, 0.1, 39.9999):
+        assert driver.validate_target(allowed) == allowed
+    for refused in (0.0, 40.0, -0.0001, 40.0001, 45.0):
+        with pytest.raises(MotorSafetyError):
+            driver.validate_target(refused)
     margin = 3.53932e-05 / 2
     for kind in (range_tests.LARGE_STEPS, range_tests.FREE_RUN, range_tests.FINE_SCAN):
         phases, described = range_tests._plan(seq, kind, 19.99997, 2, margin)

@@ -63,8 +63,9 @@ The lab confirmed 40 mm as safe. `HARD_TRAVEL_MM = (0, 40)` in
 and every `PA` target (including encoder rounding) is checked against it, so
 GUI moves, scans, tests and Python scripts cannot exceed it. Commands sent
 directly to the controller (LabVIEW, terminal) bypass this software limit.
-`profiles/TC_motor_LTA-HS_COM21_profile.json` allows 0.1–40 mm (0.1 mm stop
-clearance above the controller's SL = 0).
+`profiles/TC_motor_LTA-HS_COM21_profile.json` allowed 0.1–40 mm (0.1 mm stop
+clearance above the controller's SL = 0). On December 23 the lab opened it to
+everything between 0 and 40 mm (minimum and stop clearance 0.00005 mm).
 
 ## November 30 · Corruption is a reply-start framing slip; in-session re-ask
 

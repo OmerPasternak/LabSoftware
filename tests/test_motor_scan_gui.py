@@ -70,13 +70,34 @@ def test_motor_group_moves_and_steps_with_position_readback(qtbot, tmp_path):
     assert window.btn_motor_move.isEnabled()
 
 
-def test_motor_target_box_is_limited_to_the_motor_limits(qtbot, tmp_path):
+@pytest.mark.parametrize("target", [0.0, 40.0, -1.0, 45.0])
+def test_target_at_or_past_an_end_shows_a_message_and_does_not_move(qtbot, tmp_path, monkeypatch, target):
     window = _connected_window(qtbot, tmp_path)
-    limits = window.motor.limits
-    assert window.spn_motor_target.minimum() == limits.min_position_mm
-    assert window.spn_motor_target.maximum() == limits.max_position_mm
-    window.spn_motor_target.setValue(45.0)
-    assert window.spn_motor_target.value() == limits.max_position_mm
+    messages = []
+    monkeypatch.setattr(camera_panel.QMessageBox, "warning", lambda *args: messages.append(args[-1]))
+    monkeypatch.setattr(window.motor.driver, "move_to", lambda *_: pytest.fail("a move was sent"))
+    window.spn_motor_target.setValue(target)
+    assert window.spn_motor_target.value() == target  # it can be typed, so the message can explain
+    window.btn_motor_move.click()
+    assert messages == ["Choose a value between 0 and 40"]
+    assert window.active_motor_task is None and not window.motor.stop_requested
+    assert window.btn_motor_move.isEnabled()
+
+
+@pytest.mark.parametrize("target", [0.0001, 0.05, 0.1])
+def test_targets_just_above_zero_are_allowed(qtbot, tmp_path, target):
+    window = _connected_window(qtbot, tmp_path)
+    window._move_motor(target_mm=1.0)
+    _wait_motor_idle(qtbot, window)
+    window.spn_motor_target.setValue(target)
+    window.btn_motor_move.click()
+    _wait_motor_idle(qtbot, window)
+    assert window.motor.snapshot().position_mm == pytest.approx(target, abs=1e-6)
+    messages = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(camera_panel.QMessageBox, "warning", lambda *args: messages.append(args[-1]))
+        window._move_motor(delta_mm=-0.2)  # a step past 0
+    assert messages == ["Choose a value between 0 and 40"] and window.active_motor_task is None
 
 
 def test_motor_move_controls_need_a_connected_idle_motor(qtbot, tmp_path):
@@ -109,9 +130,11 @@ def test_paused_scan_blocks_manual_moves(qtbot, tmp_path):
     assert window.btn_motor_move.isEnabled()
 
 
-def test_failed_manual_move_is_reported_without_moving(qtbot, tmp_path):
+def test_failed_manual_move_is_reported_without_moving(qtbot, tmp_path, monkeypatch):
     window = _connected_window(qtbot, tmp_path)
-    window._move_motor(target_mm=45.0)  # outside the 0.1–40 mm limits; the box cannot even hold it
+    monkeypatch.setattr(window.motor.driver, "move_to",
+                        lambda *_: (_ for _ in ()).throw(RuntimeError("no reply")))
+    window._move_motor(target_mm=6.0)
     _wait_motor_idle(qtbot, window)
     assert "move failed" in window.lbl_motor_state.text()
     assert "[MOTOR ERROR] Move motor" in window.txt_activity_log.toPlainText()
