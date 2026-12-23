@@ -119,6 +119,11 @@ example with "keep setpoints at least 0.0000177 mm inside 0.1–40 mm". The
 refusal happens before any motion or serial write, latches no fault and sends
 no STOP; scan preflight reports the failing step (1-based) or the approach point.
 
+**Starting at 0 or 40 mm is allowed.** The motor may be found anywhere in the
+0–40 mm hard travel (±0.001 mm for encoder noise), so it connects there and can
+be moved back inside. It can still never be sent to 0 or 40 mm: the target rule
+above is unchanged.
+
 Motion targets and their encoder rounding must fit the intersection of the
 requested 0–100 test interval, controller limits and reviewed safety profile.
 The controller must already be READY at a position with reviewed clearance in

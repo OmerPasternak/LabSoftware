@@ -573,7 +573,7 @@ class SMC100Motor(BaseMotor):
                     self._units_verified = True
                     self.info = replace(self.info, units_verified=True)
                     status = self.get_status()
-                    self.profile.limits.validate_position(status.position_mm)
+                    self.validate_readback(status.position_mm)
                 self._motion_enabled = self.profile is not None and status.is_ready and not self._fault
                 return self.info
             except Exception as exc:
@@ -682,12 +682,12 @@ class SMC100Motor(BaseMotor):
                 status = self.get_status()
                 if not status.is_ready:
                     raise MotorSafetyError(f"Controller is not READY: {status.state} ({status.state_code}).")
-                self.limits.validate_move(status.position_mm, target)
+                self.validate_move(status.position_mm, target)
                 # Native PA rounds to encoder counts; require all possible rounding
                 # to remain in the reviewed target envelope and per-move limit.
                 half_count = settings["SU"] / 2
                 for rounded_bound in (target - half_count, target + half_count):
-                    self.limits.validate_move(status.position_mm, rounded_bound)
+                    self.validate_move(status.position_mm, rounded_bound)
                 self.check_motion_guard()
                 if self.stop_requested:
                     raise MotorSafetyError("STOP requested during motion preparation; move cancelled.")

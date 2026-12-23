@@ -264,7 +264,7 @@ def preflight_motor_scan(motor, plan: MotorScanPlan, start_step: int = 0) -> Mot
     and the approach point must be inside the limits, and each consecutive
     move (from the current position) must respect the per-move limit. A
     latched STOP from an earlier, stopped segment is acknowledged here; this
-    is only reached from an explicit Take/Continue Measurement click.
+    is only reached from an explicit benchmark or long-scan start.
     """
     if not 0 <= start_step < plan.num_steps:
         raise ValueError(f"start_step must be between 0 and {plan.num_steps - 1}.")
@@ -296,7 +296,7 @@ def preflight_motor_scan(motor, plan: MotorScanPlan, start_step: int = 0) -> Mot
         raise MotorSafetyError(f"TC motor is not READY ({_state_text(status)}).")
     current = status.position_mm
     for target in ([approach] if approach is not None else []) + targets:
-        motor.limits.validate_move(current, target)
+        motor.driver.validate_move(current, target)
         current = target
     return status
 

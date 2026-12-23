@@ -11,7 +11,7 @@ from time import perf_counter_ns as _diagnostic_ns
 from typing import Generic, TypeVar
 
 from . import lab_settings
-from .drivers.base import BaseMotor, MotorError, MotorInfo, MotorLimits, MotorSafetyError, MotorStatus, finite
+from .drivers.base import READBACK_TOLERANCE_MM, BaseMotor, MotorError, MotorInfo, MotorLimits, MotorSafetyError, MotorStatus, finite
 
 T = TypeVar("T")
 
@@ -282,8 +282,12 @@ class MotorSequencer:
         with self._operation():
             self.driver.release_after_manual_verification()
 
-    def _checked_status(self, *, require_ready: bool = False) -> MotorStatus:
-        """Reject faults, unknown mm coordinates, or travel outside the reviewed range."""
+    def _checked_status(self, *, require_ready: bool = False, outside_limits_ok: bool = False) -> MotorStatus:
+        """Reject faults, unknown mm coordinates, or travel outside the reviewed range.
+
+        ``outside_limits_ok`` accepts a readback anywhere in the hard travel: only
+        for the start of a move, and during a move that started outside the limits.
+        """
         status = self.driver.get_status()
         if status.error_code:
             raise MotorError(f"Controller error {status.error_code:#x}, state {status.state_code}: {status.state}.")
@@ -293,7 +297,10 @@ class MotorSequencer:
             raise MotorSafetyError("Mechanical millimetre units have not been verified.")
         position = finite(status.position_mm, "Position readback (mm)")
         assert self.limits is not None
-        self.limits.validate_position(position)
+        if outside_limits_ok:
+            self.driver.validate_readback(position)
+        else:
+            self.limits.validate_position(position)
         if require_ready and (not status.is_ready or status.is_moving):
             raise MotorSafetyError(f"Motor is not READY (state {status.state_code}: {status.state}).")
         return status
@@ -347,9 +354,14 @@ class MotorSequencer:
             deadline = time.monotonic() + timeout_s
         self._check_motion_deadline(deadline, cancel_event)
         if initial is None:
-            initial = self._checked_status(require_ready=True)
+            initial = self._checked_status(require_ready=True, outside_limits_ok=True)
         assert self.limits is not None and initial.position_mm is not None
-        self.limits.validate_move(initial.position_mm, target_mm)
+        self.driver.validate_move(initial.position_mm, target_mm)
+        # Targets are always inside the limits, so a move from outside only leads back
+        # in. A start on a limit counts as outside: encoder noise may cross it.
+        low = self.limits.min_position_mm + READBACK_TOLERANCE_MM
+        high = self.limits.max_position_mm - READBACK_TOLERANCE_MM
+        started_outside = not low < initial.position_mm < high
         # Check once more immediately before dispatch so queued STOP is not lost.
         self._check_motion_deadline(deadline, cancel_event)
         with self.driver.motion_guard(lambda: self._check_motion_deadline(deadline, cancel_event)):
@@ -360,7 +372,9 @@ class MotorSequencer:
         settled_since: float | None = None
         while True:
             self._check_cancel(cancel_event)
-            status = self._checked_status()
+            status = self._checked_status(outside_limits_ok=started_outside)
+            if started_outside and low < status.position_mm < high:
+                started_outside = False  # Back inside: the limits are watched as usual.
             timing["status_polls"] += 1
             now = time.monotonic()
             if now >= deadline:
@@ -448,7 +462,7 @@ class MotorSequencer:
             try:
                 deadline = time.monotonic() + timeout
                 self._check_motion_deadline(deadline, cancel_event)
-                current = self._checked_status(require_ready=True)
+                current = self._checked_status(require_ready=True, outside_limits_ok=True)
                 assert current.position_mm is not None
                 try:
                     target = self.driver.validate_target(current.position_mm + delta)
@@ -490,11 +504,11 @@ class MotorSequencer:
             results: list[ScanPoint[T]] = []
             try:
                 self._check_cancel(cancel_event)
-                initial = self._checked_status(require_ready=True)
+                initial = self._checked_status(require_ready=True, outside_limits_ok=True)
                 assert self.limits is not None and initial.position_mm is not None
                 current = initial.position_mm
                 for target in targets:
-                    self.limits.validate_move(current, target)
+                    self.driver.validate_move(current, target)
                     current = target
                 previous = initial
                 for target in targets:

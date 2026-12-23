@@ -35,12 +35,15 @@ class MockMotor(BaseMotor):
         acceleration_mm_s2: float | None = None,
         clock: Callable[[], float] = time.monotonic,
         encoder_increment_mm: float = 0.0,
+        hard_travel_mm: tuple[float, float] | None = None,
     ) -> None:
         """Set synthetic position, mm/s speed, and mm/s² acceleration within limits.
 
         ``encoder_increment_mm`` (mm, default 0 = exact) reproduces the real
         controller's rounding: ``validate_target`` keeps half of it clear of
         the limits. Pass the lab SU, 3.53932e-05, to mimic the real stage.
+        ``hard_travel_mm`` (low, high) lets it start outside ``limits``, like
+        the real stage, whose hard travel is (0, 40).
         """
         self._encoder_increment_mm = finite(encoder_increment_mm, "encoder_increment_mm")
         if self._encoder_increment_mm < 0:
@@ -48,7 +51,8 @@ class MockMotor(BaseMotor):
         if not isinstance(limits, MotorLimits):
             raise MotorSafetyError("The mock requires explicit synthetic MotorLimits.")
         super().__init__(limits)
-        self._position = limits.validate_position(initial_position_mm)
+        self._hard_travel = hard_travel_mm
+        self._position = self.validate_readback(initial_position_mm)
         self._velocity = finite(
             limits.max_velocity_mm_s if velocity_mm_s is None else velocity_mm_s,
             "Mock velocity (mm/s)",
@@ -130,6 +134,10 @@ class MockMotor(BaseMotor):
             moving = self._profile is not None
             return MotorStatus(self._position, "MOVING" if moving else "READY", self._state_code, 0, moving, not moving)
 
+    def _hard_travel_mm(self) -> tuple[float, float] | None:
+        """The simulated hard travel in mm, or None."""
+        return self._hard_travel
+
     def _half_count_mm(self) -> float:
         """Half the simulated encoder increment in mm."""
         return self._encoder_increment_mm / 2
@@ -147,7 +155,7 @@ class MockMotor(BaseMotor):
             if self._profile is not None:
                 raise MotorSafetyError("Mock motor is moving; stop or await completion first.")
             assert self.limits is not None
-            self.limits.validate_move(self._position, target)
+            self.validate_move(self._position, target)
             distance = abs(target - self._position)
             if distance == 0:
                 return

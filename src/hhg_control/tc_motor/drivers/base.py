@@ -8,6 +8,10 @@ from math import isfinite
 from threading import Event, get_ident
 
 
+# A motor resting at an end of its hard travel can read slightly past it (mm).
+READBACK_TOLERANCE_MM = 0.001
+
+
 class MotorError(RuntimeError):
     """Controller, communication, or motion-completion failure."""
 
@@ -198,6 +202,30 @@ class BaseMotor(ABC):
         if not self.motion_enabled or self.limits is None:
             raise MotorSafetyError("Physical motion is locked; a reviewed safety profile is required.")
         return self.limits.validate_position(target_mm)
+
+    def validate_readback(self, position_mm: float) -> float:
+        """Accept where the motor already is, in mm; never permits a target there.
+
+        The motor may be found anywhere in its hard travel (0-40 mm for the lab
+        stage), including the end points, although targets must stay inside the
+        narrower profile limits. ``READBACK_TOLERANCE_MM`` covers encoder noise
+        at an end point. Without a hard travel the profile limits apply.
+        """
+        position = finite(position_mm, "Position readback (mm)")
+        hard = self._hard_travel_mm()
+        if hard is not None and hard[0] - READBACK_TOLERANCE_MM <= position <= hard[1] + READBACK_TOLERANCE_MM:
+            return position
+        assert self.limits is not None
+        return self.limits.validate_position(position)
+
+    def validate_move(self, current_mm: float, target_mm: float) -> float:
+        """Like ``MotorLimits.validate_move`` (mm), but the start may be any valid readback."""
+        assert self.limits is not None
+        current = self.validate_readback(current_mm)
+        target = self.limits.validate_position(target_mm)
+        if abs(target - current) > self.limits.max_move_mm + 1e-12:
+            raise MotorSafetyError(f"Move exceeds the {self.limits.max_move_mm:g} mm per-move limit.")
+        return target
 
     def _half_count_mm(self) -> float:
         """Half an encoder increment in mm (0 when unknown); no I/O. Overridden by drivers."""

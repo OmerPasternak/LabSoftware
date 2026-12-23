@@ -391,3 +391,95 @@ def test_validate_target_accepts_targets_clear_of_the_limits_and_sends_nothing()
         driver.validate_target(40.1)
     assert io.commands == []
     driver.close()
+
+
+@pytest.mark.parametrize("start", ["0", "-0.00002", "0.05", "40", "40.00002"])
+def test_motor_found_at_an_end_of_travel_connects_and_moves_back_inside(start):
+    transport = FakeTransport()
+    transport.responses.update({"SR?": "40.2", "TP": start})
+    lab = replace(profile(), limits=MotorLimits(0.1, 40, 1, 2, 39.9))
+    driver = SMC100Motor("ASRL21::INSTR", profile=lab, transport_factory=lambda: transport)
+    sequencer = MotorSequencer(driver, poll_interval_s=0.001)
+    sequencer.connect()
+    assert driver.motion_enabled and driver.get_position() == float(start)
+    transport.commands.clear()
+    for target in (0.0, 0.1, 40.0, -0.01, 40.01):  # still never a target
+        with pytest.raises(MotorSafetyError):
+            sequencer.move_to(target)
+    with pytest.raises(MotorSafetyError):  # a step further out
+        sequencer.move_relative(-0.01 if float(start) < 1 else 0.01)
+    assert not any(command.startswith("1PA") for command in transport.commands)
+    assert driver.motion_enabled and not sequencer.stop_requested
+    assert sequencer.move_to(5.0, settle_s=0).position_mm == 5.0
+    assert sum(command.startswith("1PA") for command in transport.commands) == 1
+    sequencer.disconnect()
+
+
+@pytest.mark.parametrize("start", ["-0.01", "40.01", "45"])
+def test_motor_found_outside_the_hard_travel_is_still_refused(start):
+    transport = FakeTransport()
+    transport.responses.update({"SR?": "40.2", "TP": start})
+    lab = replace(profile(), limits=MotorLimits(0.1, 40, 1, 2, 39.9))
+    driver = SMC100Motor("ASRL21::INSTR", profile=lab, transport_factory=lambda: transport)
+    with pytest.raises(MotorSafetyError, match="outside"):
+        driver.connect()
+    assert not driver.is_connected
+    assert not any(command.startswith("1PA") for command in transport.commands)
+
+
+def test_move_started_inside_the_limits_still_stops_if_it_reads_outside_them():
+    driver, io = _lab_like_driver()
+    sequencer = MotorSequencer(driver, poll_interval_s=0.001)
+    write = io.write
+
+    def drift_out(text):
+        write(text)
+        if text.startswith("1PA"):
+            io.responses["TP"] = "0.05"
+
+    io.write = drift_out
+    with pytest.raises(MotorSafetyError, match="outside"):
+        sequencer.move_to(1.5, settle_s=0)
+    assert "1ST" in io.commands and sequencer.stop_requested
+
+
+def _move_with_readings(start, readings, target=5.0):
+    """Move a lab-like motor found at ``start``; TP then returns ``readings`` in order."""
+    transport = FakeTransport()
+    transport.responses.update({"SR?": "40.2", "TP": start})
+    lab = replace(profile(), limits=MotorLimits(0.1, 40, 1, 2, 39.9))
+    sequencer = MotorSequencer(SMC100Motor("ASRL21::INSTR", profile=lab, transport_factory=lambda: transport),
+                               poll_interval_s=0.001)
+    sequencer.connect()
+    query, left, moving = transport.query, list(readings), []
+
+    def scripted(text):
+        if moving and text == "1TS":
+            transport.responses["TS"] = "000028" if left else "000033"
+        if moving and text == "1TP":
+            transport.responses["TP"] = left.pop(0) if left else str(target)
+        return query(text)
+
+    write = transport.write
+
+    def started(text):
+        write(text)
+        if text.startswith("1PA"):
+            moving.append(True)
+
+    transport.query, transport.write = scripted, started
+    return sequencer, transport, lambda: sequencer.move_to(target, settle_s=0)
+
+
+@pytest.mark.parametrize("start, noisy", [("40", "40.00004"), ("39.99997", "40.00002"), ("0", "-0.00004")])
+def test_encoder_noise_at_an_end_of_travel_does_not_stop_the_move(start, noisy):
+    sequencer, io, move = _move_with_readings(start, [noisy])
+    assert move().position_mm == 5.0
+    assert "1ST" not in io.commands and not sequencer.stop_requested
+
+
+def test_limits_are_watched_again_once_the_motor_is_back_inside():
+    sequencer, io, move = _move_with_readings("0", ["0.05", "1", "0.05"])
+    with pytest.raises(MotorSafetyError, match="outside"):
+        move()
+    assert "1ST" in io.commands and sequencer.stop_requested
