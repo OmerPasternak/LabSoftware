@@ -129,10 +129,12 @@ Field definitions live in `hhg_control/scan/scan_metadata.py`.
 
 ## TC motor scan step attributes (additive, `motor_step_metadata_version` 1.0)
 
-When the camera window's scan axis is **TC motor (mm)**, the stage moves to
-each setpoint before that step is recorded (one FIFO recording per step; the
-camera never records while the stage moves). The schema stays 2.0; these root
-attributes are added to every step file and are absent from label-only scans:
+These root attributes are written only by the benchmark and the long scan in the
+camera window's Tests window. There the stage moves to each setpoint before
+that step is recorded (one FIFO recording per step; the camera never records
+while the stage moves). The schema stays 2.0; the attributes are added to every
+such step file and are absent from Take Measurement files, whose setpoints are
+labels only:
 
 | Attribute | Meaning |
 | --- | --- |

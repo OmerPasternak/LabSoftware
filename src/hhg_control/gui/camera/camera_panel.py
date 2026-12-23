@@ -38,7 +38,6 @@ from hhg_control.camera.drivers.not_connected import NotConnectedCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager, new_measurement_folder
 from hhg_control.project_paths import project_root
 from hhg_control.safe_io import filesystem_path
-from hhg_control.tc_motor.drivers.base import MotorSafetyError
 from hhg_control.scan.scan_metadata import (
     SCAN_METADATA_FIELDS,
     SIDECAR_NAME,
@@ -213,7 +212,7 @@ class CameraMainWindow(QMainWindow):
         self.active_mode_task: Optional[CameraModeTask] = None
         self.active_trigger_task: Optional[CameraTriggerTask] = None
         self.active_roi_task: Optional[CameraRoiTask] = None
-        # TC motor scan axis; all motor I/O runs in MotorCallTask or the scan worker.
+        # TC motor; all motor I/O runs in MotorCallTask or the benchmark worker.
         self.motor = None
         self._motor_position_mm: Optional[float] = None
         self.active_motor_task: Optional[MotorCallTask] = None
@@ -730,7 +729,8 @@ class CameraMainWindow(QMainWindow):
         lay_exp.setSpacing(4)
         lay_exp.setContentsMargins(6, 8, 6, 6)
 
-        lay_exp.addWidget(QLabel("Start"), 0, 0)
+        # Six equal columns: Start | End share the first row, Step | Steps | Tests the second.
+        lay_exp.addWidget(QLabel("Start"), 0, 0, 1, 3)
         self.spn_start_val = QDoubleSpinBox()
         self.spn_start_val.setMinimumWidth(95)
         self.spn_start_val.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -738,9 +738,9 @@ class CameraMainWindow(QMainWindow):
         self.spn_start_val.setDecimals(4)
         self.spn_start_val.setValue(0.0)
         self.spn_start_val.valueChanged.connect(self._on_start_val_changed)
-        lay_exp.addWidget(self.spn_start_val, 1, 0)
+        lay_exp.addWidget(self.spn_start_val, 1, 0, 1, 3)
 
-        lay_exp.addWidget(QLabel("End:"), 0, 1)
+        lay_exp.addWidget(QLabel("End:"), 0, 3, 1, 3)
         self.spn_end_val = QDoubleSpinBox()
         self.spn_end_val.setMinimumWidth(95)
         self.spn_end_val.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -748,9 +748,9 @@ class CameraMainWindow(QMainWindow):
         self.spn_end_val.setDecimals(4)
         self.spn_end_val.setValue(0.4500)
         self.spn_end_val.valueChanged.connect(self._on_end_val_changed)
-        lay_exp.addWidget(self.spn_end_val, 1, 1)
+        lay_exp.addWidget(self.spn_end_val, 1, 3, 1, 3)
 
-        lay_exp.addWidget(QLabel("Step:"), 2, 0)
+        lay_exp.addWidget(QLabel("Step:"), 2, 0, 1, 2)
         self.spn_step_size = QDoubleSpinBox()
         self.spn_step_size.setMinimumWidth(95)
         self.spn_step_size.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -758,46 +758,31 @@ class CameraMainWindow(QMainWindow):
         self.spn_step_size.setDecimals(4)
         self.spn_step_size.setValue(0.0500)
         self.spn_step_size.valueChanged.connect(self._on_step_size_changed)
-        lay_exp.addWidget(self.spn_step_size, 3, 0)
+        lay_exp.addWidget(self.spn_step_size, 3, 0, 1, 2)
 
-        lay_exp.addWidget(QLabel("Steps:"), 2, 1)
+        lay_exp.addWidget(QLabel("Steps:"), 2, 2, 1, 2)
         self.spn_num_steps = QSpinBox()
         self.spn_num_steps.setMinimumWidth(70)
         self.spn_num_steps.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.spn_num_steps.setRange(1, 100000)
         self.spn_num_steps.setValue(10)
         self.spn_num_steps.valueChanged.connect(self._on_num_steps_changed)
-        lay_exp.addWidget(self.spn_num_steps, 3, 1)
+        lay_exp.addWidget(self.spn_num_steps, 3, 2, 1, 2)
 
-        # Third column: scan axis (labels only, or the TC motor in mm); the motor
-        # itself is shown and moved in the TC Motor group above.
-        lay_exp.addWidget(QLabel("Scan axis:"), 0, 2)
-        self.cmb_scan_axis = QComboBox()
-        self.cmb_scan_axis.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.cmb_scan_axis.addItem("Label only", userData="label")
-        self.cmb_scan_axis.addItem("TC motor (mm)", userData="tc_motor")
-        self.cmb_scan_axis.setToolTip(
-            "Label only: Start/Step are metadata; nothing moves (one recording spans all steps).\n"
-            "TC motor: the stage moves to each setpoint in mm, arrival is confirmed, it settles "
-            "for the lab-wide settle time and the position is read back before and after every "
-            "step's recording."
-        )
-        self.cmb_scan_axis.currentIndexChanged.connect(self._on_scan_axis_changed)
-        lay_exp.addWidget(self.cmb_scan_axis, 1, 2)
         # TEMPORARY: scan bring-up tests; remove with scan_phase_tests.py.
         self.btn_scan_tests = QPushButton("Tests")
         self.btn_scan_tests.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.btn_scan_tests.setToolTip("Temporary scan tests: ROI speed, benchmark, motor settle and saved-data checks.")
         self.btn_scan_tests.clicked.connect(self._open_scan_phase_tests)
-        lay_exp.addWidget(self.btn_scan_tests, 3, 2)
+        lay_exp.addWidget(self.btn_scan_tests, 3, 4, 1, 2)
 
         self.lbl_scan_progress = QLabel("Scan Progress: Ready (0 of 10 steps) | Delay Stage (mm): 0.0000")
         self.lbl_scan_progress.setStyleSheet(
             "font-weight: bold; font-size: 10px; color: #0d6efd; padding: 2px 0px;"
         )
         self.lbl_scan_progress.setWordWrap(True)
-        lay_exp.addWidget(self.lbl_scan_progress, 4, 0, 1, 3)
-        for column in range(3):
+        lay_exp.addWidget(self.lbl_scan_progress, 4, 0, 1, 6)
+        for column in range(6):
             lay_exp.setColumnStretch(column, 1)
 
         scan_btn_row = QHBoxLayout()
@@ -818,7 +803,7 @@ class CameraMainWindow(QMainWindow):
         self.btn_cut_measurement.clicked.connect(self._cut_measurement)
         scan_btn_row.addWidget(self.btn_cut_measurement, stretch=1)
 
-        lay_exp.addLayout(scan_btn_row, 5, 0, 1, 3)
+        lay_exp.addLayout(scan_btn_row, 5, 0, 1, 6)
         right_pane.addWidget(grp_exp)
 
         # --- Group 3: Data Storage & Log (Compact log window) -------------
@@ -882,7 +867,7 @@ class CameraMainWindow(QMainWindow):
         root_layout.addWidget(self.control_panel)
 
         self._update_progress_display()
-        self._on_scan_axis_changed()
+        self._refresh_motor_controls()
 
     def _build_scan_metadata_group(self) -> QGroupBox:
         """Build the LabVIEW "Scan metadata" box: free text saved with every measurement.
@@ -999,23 +984,8 @@ class CameraMainWindow(QMainWindow):
         self.diagnostics_window.activateWindow()
 
     # =========================================================================
-    # TC motor scan axis
+    # TC motor
     # =========================================================================
-    def _motor_axis_selected(self) -> bool:
-        return self.cmb_scan_axis.currentData() == "tc_motor"
-
-    def _on_scan_axis_changed(self, *_args) -> None:
-        """Motor axis: Start/Step are stage mm and the parameter name is fixed."""
-        from hhg_control.scan.motor_scan import DEFAULT_PARAMETER_NAME
-
-        motor_axis = self._motor_axis_selected()
-        if self._paused_step is not None:
-            self._clear_paused_scan(reason="Scan axis changed")
-        if motor_axis:
-            self.txt_scan_param.setText(DEFAULT_PARAMETER_NAME)
-        self.txt_scan_param.setReadOnly(motor_axis)
-        self._refresh_motor_controls()
-
     def _scan_running(self) -> bool:
         return self.active_scan_task is not None and self.active_scan_task.isRunning()
 
@@ -1029,7 +999,6 @@ class CameraMainWindow(QMainWindow):
         """Retry only when the camera is connected but the motor is not; moves only when idle."""
         idle = self.active_motor_task is None and self.active_scan_task is None
         self.btn_motor_connect.setEnabled(idle and self.motor is None and self.camera.is_connected)
-        self.cmb_scan_axis.setEnabled(idle)
         # A paused (resumable) scan also blocks manual moves, as it blocks the tests.
         can_move = idle and self.motor is not None and self._paused_step is None
         for control in self._motor_move_controls:
@@ -1146,7 +1115,7 @@ class CameraMainWindow(QMainWindow):
         """Connect the TC motor (called whenever the camera connects).
 
         COM21 with the lab safety profile, in a worker. A failure is logged; the
-        camera stays usable and TC motor scans are refused until 'Reconnect
+        camera stays usable and the motor tests are refused until 'Reconnect
         motor' succeeds.
         """
         if self.motor is not None or self.active_motor_task is not None:
@@ -3205,10 +3174,6 @@ class CameraMainWindow(QMainWindow):
             QMessageBox.warning(self, "Insufficient Storage", message)
             self._resume_live_if_scan_not_started()
             return
-        motor_plan = self._prepare_motor_plan(start_step)
-        if motor_plan is False:
-            self._resume_live_if_scan_not_started()
-            return
 
         scan_metadata = self._scan_metadata_values()
         try:
@@ -3286,12 +3251,8 @@ class CameraMainWindow(QMainWindow):
             start_step=start_step,
             run_id=self._current_run_id,
             expected_roi=selected_roi, expected_trigger=requested_trigger,
-            motor=self.motor if motor_plan is not None else None,
-            motor_plan=motor_plan,
-            motor_source="physical",
             measurement_attrs=measurement_attrs,
         )
-        self.active_scan_task.motor_step_recorded.connect(self._on_motor_step_recorded)
         self.active_scan_task.step_started.connect(self._on_scan_step_started)
         self.active_scan_task.step_completed.connect(self._on_scan_step_completed)
         self.active_scan_task.scan_finished.connect(self._on_scan_finished)
@@ -3303,63 +3264,6 @@ class CameraMainWindow(QMainWindow):
         self._scan_final_frame = None
         self._scan_preview_timer.start(100)
         self.active_scan_task.start()
-
-    def _prepare_motor_plan(self, start_step: int):
-        """Return a MotorScanPlan, None for a label-only scan, or False if blocked.
-
-        A physical motor scan always asks for confirmation with the exact
-        range; all limit checks are repeated in the worker before any motion.
-        """
-        if not self._motor_axis_selected():
-            return None
-        from hhg_control.scan.motor_scan import MotorScanPlan
-
-        def block(title: str, message: str):
-            self._append_log(f"[SCAN BLOCKED] {message}")
-            QMessageBox.warning(self, title, message)
-            return False
-
-        if self.motor is None:
-            return block("TC Motor Not Connected",
-                         "Scan axis is 'TC motor', but no motor is connected. Connect the motor "
-                         "or choose 'Label only'.")
-        if self.active_motor_task is not None:
-            return block("TC Motor Busy", "Wait for the current motor command to finish.")
-        try:
-            plan = MotorScanPlan(
-                start_mm=self.spn_start_val.value(), step_mm=self.spn_step_size.value(),
-                num_steps=self.spn_num_steps.value(), frames_per_step=self.spn_frames.value(),
-                move_timeout_s=MOTOR_MOVE_TIMEOUT_S,
-                drift_tolerance_mm=MOTOR_DRIFT_TOLERANCE_MM, approach_mm=MOTOR_APPROACH_MM,
-            )
-        except ValueError as exc:
-            return block("Invalid Motor Scan", str(exc))
-        first, last = plan.setpoint(start_step), plan.setpoint(plan.num_steps - 1)
-        approach = plan.approach_point(start_step)
-        # Setpoints lie on a straight line, so the two ends and the approach
-        # point bound every step. validate_target applies the same rule as the
-        # driver (limits, plus half an encoder count of margin) without any
-        # serial I/O, so an endpoint the controller would refuse is caught here,
-        # before a measurement folder is created.
-        for value in (first, last) + ((approach,) if approach is not None else ()):
-            try:
-                self.motor.driver.validate_target(value)
-            except MotorSafetyError as exc:
-                return block("Motor Scan Outside Limits", str(exc))
-        here = f"{self._motor_position_mm:.4f} mm" if self._motor_position_mm is not None else "its position"
-        answer = QMessageBox.question(
-            self, "Move the TC motor?",
-            f"The TC motor will move from {here} to {first:.4f} mm "
-            + (f"(approached from {approach:.4f} mm) " if approach is not None else "")
-            + f"and step to {last:.4f} mm: {plan.num_steps - start_step} steps of "
-            f"{plan.step_mm * 1000:g} µm, settling {plan.settle_s:g} s at each.\n\nContinue?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            self._append_log("[SCAN] Motor scan cancelled before any motion.")
-            return False
-        return plan
 
     def _resume_live_if_scan_not_started(self) -> None:
         """Restore an interrupted live view when scan preflight blocks acquisition."""
@@ -3398,7 +3302,7 @@ class CameraMainWindow(QMainWindow):
             self.btn_full_sensor.setEnabled(True)
             self.btn_draw_roi.setEnabled(True)
             self.btn_disconnect.setEnabled(False)
-            for control in (self.btn_motor_connect, self.cmb_scan_axis, *self._motor_move_controls):
+            for control in (self.btn_motor_connect, *self._motor_move_controls):
                 control.setEnabled(False)
         else:
             self.btn_go.setEnabled(True)
@@ -3535,7 +3439,7 @@ class CameraMainWindow(QMainWindow):
             # Same as a STOP: the button becomes "Continue from Step N" (same
             # folder and run id, re-records the interrupted step) or "Cut".
             # Continue still re-runs every preflight (settings fingerprint,
-            # disk space, motor READY and limits) before anything moves.
+            # disk space) before anything is recorded.
             self._paused_step = resume_step
             self._paused_run_id = self._current_run_id
             total = self.spn_num_steps.value()
@@ -3551,7 +3455,7 @@ class CameraMainWindow(QMainWindow):
         elif self._paused_step is not None and getattr(self.active_scan_task, "step_attempted", False):
             # A continued segment recorded steps and then failed in a way that
             # must not be continued: the older "Continue from" step is stale and
-            # would record saved steps twice. (If no step began, e.g. the motor
+            # would record saved steps twice. (If no step began, e.g. a
             # preflight refused, the earlier paused step is still correct.)
             self._clear_paused_scan("This measurement cannot be continued after that error")
         QMessageBox.warning(self, "Scan Execution Error", f"Scan error occurred:\n\n{err_msg}")

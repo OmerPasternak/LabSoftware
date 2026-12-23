@@ -1,4 +1,4 @@
-"""Camera-window TC motor scans with the fake camera and the fake motor."""
+"""Camera-window TC motor group and Tests-window motor scans, with the fake camera and motor."""
 
 import json
 
@@ -127,62 +127,89 @@ def test_disconnect_waits_for_a_running_manual_move(qtbot, tmp_path):
     assert "Disconnect waits" in window.txt_activity_log.toPlainText()
 
 
-def test_motor_scan_saves_readbacks_in_a_folder_named_after_the_measurement(qtbot, tmp_path, monkeypatch):
+def test_take_measurement_records_labels_without_moving_the_motor(qtbot, tmp_path, monkeypatch):
+    """Take Measurement has no motor choice: Start/Step are labels and a connected motor stays put."""
+    window = _connected_window(qtbot, tmp_path)
+    assert not hasattr(window, "cmb_scan_axis")
+    assert not window.txt_scan_param.isReadOnly()
+    monkeypatch.setattr(camera_panel.QMessageBox, "question",
+                        lambda *args, **kwargs: pytest.fail("a label-only measurement asks nothing"))
+    dispatched = []
+    original = window.motor.driver.move_to
+    window.motor.driver.move_to = lambda target: (dispatched.append(target), original(target))
+    window.txt_file_header.setText("Delay scan A")
+    window.txt_scan_param.setText("Wedge label")
+    window.spn_frames.setValue(2)
+    window.spn_num_steps.setValue(3)
+    window.spn_start_val.setValue(7.0)
+    window.spn_step_size.setValue(0.01)
+    for expected_folder in ("Delay_scan_A", "Delay_scan_A_2"):  # each measurement gets its own folder
+        window._toggle_measurement_scan()
+        qtbot.waitUntil(lambda: window.active_scan_task is None and window.active_motor_task is None
+                        and window.lbl_scan_progress.text().startswith("Scan Progress: Completed"), timeout=30000)
+        files = sorted((tmp_path / expected_folder).glob("*.h5"))
+        assert len(files) == 3, list(tmp_path.rglob("*"))
+        with h5py.File(files[-1], "r") as h5f:
+            assert h5f.attrs["scan_parameter_name"] == "Wedge label"
+            assert h5f.attrs["scan_parameter_value"] == pytest.approx(7.02)
+            assert not [key for key in h5f.attrs if key.startswith("motor_")]
+        window.lbl_scan_progress.setText("")
+    assert dispatched == []
+    assert window.motor.snapshot().position_mm == pytest.approx(5.0, abs=1e-9)
+    assert window.lbl_motor_status.text() == "5.0000"
+    assert "[MOTOR] Step" not in window.txt_activity_log.toPlainText()
+
+
+@pytest.mark.parametrize("run", ["_run_benchmark", "_run_long_scan"])
+def test_motor_scan_needs_a_yes_before_any_motion(qtbot, tmp_path, monkeypatch, run):
     window = _connected_window(qtbot, tmp_path)
     questions = []
 
     def answer(*args, **kwargs):
         questions.append(args[2])
-        return camera_panel.QMessageBox.StandardButton.Yes
+        return camera_panel.QMessageBox.StandardButton.No
 
     monkeypatch.setattr(camera_panel.QMessageBox, "question", answer)
-    window.cmb_scan_axis.setCurrentIndex(window.cmb_scan_axis.findData("tc_motor"))
-    assert window.txt_scan_param.isReadOnly()
-    window.txt_file_header.setText("Delay scan A")
-    window.spn_frames.setValue(2)
-    window.spn_num_steps.setValue(3)
-    window.spn_start_val.setValue(5.0)
-    window.spn_step_size.setValue(0.01)
-    for expected_folder in ("Delay_scan_A", "Delay_scan_A_2"):
-        window._toggle_measurement_scan()
-        qtbot.waitUntil(lambda: window.active_scan_task is None and window._scan_preview_timer.isActive() is False
-                        and window.active_motor_task is None and window.lbl_scan_progress.text().startswith("Scan Progress: Completed"), timeout=30000)
-        folder = tmp_path / expected_folder
-        files = sorted(folder.glob("*.h5"))
-        assert len(files) == 3, list(tmp_path.rglob("*"))
-        with h5py.File(files[-1], "r") as h5f:
-            assert h5f.attrs["motor_setpoint_mm"] == pytest.approx(5.02)
-            assert h5f.attrs["motor_settle_s"] == MOTOR_SETTLE_S  # one lab-wide value, not a GUI field
-            assert h5f.attrs["motor_source"] == "physical"
-            assert h5f.attrs["motor_position_after_acquisition_mm"] == pytest.approx(5.02, abs=1e-3)
-        window.lbl_scan_progress.setText("")
-    assert window.txt_activity_log.toPlainText().count("[MOTOR] Step") == 6
-    assert window.lbl_motor_status.text() == "5.0200"
-    assert len(questions) == 2 and "will move from 5.0000 mm to 5.0000 mm" in questions[0]
-
-
-def test_motor_scan_needs_a_yes_before_any_motion(qtbot, tmp_path, monkeypatch):
-    window = _connected_window(qtbot, tmp_path)
-    monkeypatch.setattr(camera_panel.QMessageBox, "question",
-                        lambda *args, **kwargs: camera_panel.QMessageBox.StandardButton.No)
-    window.motor.driver.move_to = lambda _target: pytest.fail("moved without confirmation")
-    window.cmb_scan_axis.setCurrentIndex(window.cmb_scan_axis.findData("tc_motor"))
-    window.spn_start_val.setValue(6.0)
-    window._toggle_measurement_scan()
+    # The long scan's disk check needs a few GB; the answer must not depend on this PC's drive.
+    monkeypatch.setattr(camera_panel.shutil, "disk_usage", lambda _p: type("U", (), {"free": 10**13})())
+    dispatched = []
+    window.motor.driver.move_to = dispatched.append
+    window._open_scan_phase_tests()
+    getattr(window._phase_dialog, run)()
+    assert len(questions) == 1 and "The TC motor will move" in questions[0]
     assert window.active_scan_task is None and not list(tmp_path.rglob("*.h5"))
-    assert "cancelled before any motion" in window.txt_activity_log.toPlainText()
+    assert dispatched == []
+    assert "Cancelled before any motion" in window.txt_activity_log.toPlainText()
 
 
-def test_motor_axis_without_motor_is_blocked_before_recording(qtbot, tmp_path, monkeypatch):
+@pytest.mark.parametrize("run", ["_run_benchmark", "_run_long_scan"])
+def test_motor_scan_without_motor_is_blocked_before_recording(qtbot, tmp_path, monkeypatch, run):
     window = _connected_window(qtbot, tmp_path)
     _disconnect_motor(qtbot, window)
-    warnings = []
-    monkeypatch.setattr(camera_panel.QMessageBox, "warning", lambda *args: warnings.append(args[2]))
-    window.cmb_scan_axis.setCurrentIndex(window.cmb_scan_axis.findData("tc_motor"))
-    window._toggle_measurement_scan()
+    shown = []
+    monkeypatch.setattr(camera_panel.QMessageBox, "information", lambda *args: shown.append(args[2]))
+    window._open_scan_phase_tests()
+    getattr(window._phase_dialog, run)()
     assert window.active_scan_task is None
-    assert warnings and "no motor is connected" in warnings[0]
+    assert shown and "motor is not connected" in shown[0]
     assert not list(tmp_path.rglob("*.h5"))
+
+
+def test_benchmark_past_the_motor_limit_is_refused_before_any_folder(qtbot, tmp_path, monkeypatch):
+    window = _connected_window(qtbot, tmp_path)
+    shown = []
+    monkeypatch.setattr(camera_panel.QMessageBox, "information", lambda *args: shown.append(args[2]))
+    monkeypatch.setattr(camera_panel.QMessageBox, "question",
+                        lambda *args, **kwargs: pytest.fail("must refuse before asking to start"))
+    window.txt_file_header.setText("Endpoint")
+    window._open_scan_phase_tests()
+    dialog = window._phase_dialog
+    dialog.txt_steps.setText("20000")  # µm: from 5 mm, the third setpoint is 45 mm
+    dialog.spn_steps_per_run.setValue(3)
+    dialog._run_benchmark()
+    assert shown and "outside the motor limits" in shown[0]
+    assert window.active_scan_task is None
+    assert not (tmp_path / "Endpoint").exists()
 
 
 def test_benchmark_button_fills_table_and_saves_results(qtbot, tmp_path, monkeypatch):
@@ -210,7 +237,19 @@ def test_benchmark_button_fills_table_and_saves_results(qtbot, tmp_path, monkeyp
     assert all(row["average_fps"] > 0 for row in rows)
     assert len(report["steps"]) == 4
     assert "benchmark_report.json" in dialog.lbl_result.text()
-    assert len(list(folder.rglob("*.h5"))) == 4  # every step file is kept, one subfolder per scan
+    files = sorted(folder.rglob("*.h5"))
+    assert len(files) == 4  # every step file is kept, one subfolder per scan
+    for path in files:
+        with h5py.File(path, "r") as h5f:
+            setpoint = h5f.attrs["motor_setpoint_mm"]
+            assert h5f.attrs["motor_settle_s"] == MOTOR_SETTLE_S  # one lab-wide value, not a GUI field
+            assert h5f.attrs["motor_source"] == "physical"
+            assert h5f.attrs["motor_position_before_acquisition_mm"] == pytest.approx(setpoint, abs=1e-3)
+            assert h5f.attrs["motor_position_after_acquisition_mm"] == pytest.approx(setpoint, abs=1e-3)
+    assert setpoint == pytest.approx(5.01)  # last step of the 10 µm run
+    assert window.txt_activity_log.toPlainText().count("[MOTOR] Step") == 4
+    _wait_motor_idle(qtbot, window)
+    assert window.lbl_motor_status.text() == "5.0100"
     assert window.camera.get_trigger_mode() == TriggerMode.AUTO_SEQUENCE
 
 
