@@ -1,6 +1,8 @@
 """Camera-window TC motor group and Tests-window motor scans, with the fake camera and motor."""
 
 import json
+import threading
+import types
 
 import h5py
 import pytest
@@ -12,6 +14,7 @@ from tests.fakes.camera import MockPcoCamera
 from tests.fakes.window import connect_window
 from hhg_control.gui.camera.camera_panel import CameraMainWindow
 import hhg_control.gui.camera.camera_panel as camera_panel
+from hhg_control.tc_motor.drivers.base import MotorStatus
 from hhg_control.tc_motor.lab_settings import MOTOR_SETTLE_S
 
 
@@ -150,39 +153,6 @@ def test_disconnect_waits_for_a_running_manual_move(qtbot, tmp_path):
     assert "Disconnect waits" in window.txt_activity_log.toPlainText()
 
 
-def test_take_measurement_records_labels_without_moving_the_motor(qtbot, tmp_path, monkeypatch):
-    """Take Measurement has no motor choice: Start/Step are labels and a connected motor stays put."""
-    window = _connected_window(qtbot, tmp_path)
-    assert not hasattr(window, "cmb_scan_axis")
-    assert not window.txt_scan_param.isReadOnly()
-    monkeypatch.setattr(camera_panel.QMessageBox, "question",
-                        lambda *args, **kwargs: pytest.fail("a label-only measurement asks nothing"))
-    dispatched = []
-    original = window.motor.driver.move_to
-    window.motor.driver.move_to = lambda target: (dispatched.append(target), original(target))
-    window.txt_file_header.setText("Delay scan A")
-    window.txt_scan_param.setText("Wedge label")
-    window.spn_frames.setValue(2)
-    window.spn_num_steps.setValue(3)
-    window.spn_start_val.setValue(7.0)
-    window.spn_step_size.setValue(0.01)
-    for expected_folder in ("Delay_scan_A", "Delay_scan_A_2"):  # each measurement gets its own folder
-        window._toggle_measurement_scan()
-        qtbot.waitUntil(lambda: window.active_scan_task is None and window.active_motor_task is None
-                        and window.lbl_scan_progress.text().startswith("Scan Progress: Completed"), timeout=30000)
-        files = sorted((tmp_path / expected_folder).glob("*.h5"))
-        assert len(files) == 3, list(tmp_path.rglob("*"))
-        with h5py.File(files[-1], "r") as h5f:
-            assert h5f.attrs["scan_parameter_name"] == "Wedge label"
-            assert h5f.attrs["scan_parameter_value"] == pytest.approx(7.02)
-            assert not [key for key in h5f.attrs if key.startswith("motor_")]
-        window.lbl_scan_progress.setText("")
-    assert dispatched == []
-    assert window.motor.snapshot().position_mm == pytest.approx(5.0, abs=1e-9)
-    assert window.lbl_motor_status.text() == "5.0000"
-    assert "[MOTOR] Step" not in window.txt_activity_log.toPlainText()
-
-
 @pytest.mark.parametrize("run", ["_run_benchmark", "_run_long_scan"])
 def test_motor_scan_needs_a_yes_before_any_motion(qtbot, tmp_path, monkeypatch, run):
     window = _connected_window(qtbot, tmp_path)
@@ -248,9 +218,14 @@ def test_benchmark_button_fills_table_and_saves_results(qtbot, tmp_path, monkeyp
     dialog.spn_steps_per_run.setValue(2)
     dialog.chk_triggered.setChecked(False)
     assert "2 scans" in dialog.lbl_estimate.text()
+    shown = []
+    show = window._show_motor_status
+    monkeypatch.setattr(window, "_show_motor_status",
+                        lambda status=None, note="": (show(status, note), shown.append(window.lbl_motor_status.text())))
     dialog._run_benchmark()
     qtbot.waitUntil(lambda: window.active_scan_task is None
                     and "Benchmark complete" in dialog.lbl_result.text(), timeout=60000)
+    assert len(set(shown)) > 3, shown  # more than the start and the two setpoints: live during the moves
     assert dialog.table.rowCount() == 2
     folder = tmp_path / "Bench"
     report = json.loads((folder / "benchmark_report.json").read_text(encoding="utf-8"))
@@ -376,3 +351,89 @@ def test_long_scan_refuses_without_enough_free_disk(qtbot, tmp_path, monkeypatch
     window._phase_dialog._run_long_scan()
     assert shown and "free" in shown[0] and "1.2" in shown[0]
     assert window.active_scan_task is None
+
+
+def _shift_stage(window, position_mm):
+    """Move the fake stage without the program, as creep or a knob would."""
+    window.motor.driver._position = position_mm
+
+
+def test_position_updates_while_idle_and_in_live_view(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    _shift_stage(window, 5.0123)
+    qtbot.waitUntil(lambda: window.lbl_motor_status.text() == "5.0123", timeout=5000)
+    window._start_live()
+    qtbot.waitUntil(lambda: window._frame_count >= 1, timeout=5000)
+    _shift_stage(window, 5.0456)
+    qtbot.waitUntil(lambda: window.lbl_motor_status.text() == "5.0456", timeout=5000)
+    assert window._is_live_active
+    window._stop_live()
+    qtbot.waitUntil(lambda: window.active_live_task is None, timeout=5000)
+
+
+def test_move_waits_for_a_running_position_read(qtbot, tmp_path, monkeypatch):
+    """A click during a refresh must move, not fail with 'another operation is active'."""
+    window = _connected_window(qtbot, tmp_path)
+    reading, release, snapshot = threading.Event(), threading.Event(), window.motor.snapshot
+
+    def slow_snapshot():
+        with window.motor._operation():  # as the real read: it owns the motor meanwhile
+            reading.set()
+            assert release.wait(5)
+        return snapshot()
+
+    monkeypatch.setattr(window.motor, "snapshot", slow_snapshot)
+    try:
+        qtbot.waitUntil(reading.is_set, timeout=5000)
+        window._move_motor(target_mm=5.5)
+        assert window.active_motor_task is not None
+    finally:
+        release.set()
+    _wait_motor_idle(qtbot, window)
+    assert "[MOTOR ERROR]" not in window.txt_activity_log.toPlainText()
+    assert window.motor.driver.get_position() == pytest.approx(5.5)
+
+
+def test_failed_refresh_is_logged_once_and_a_move_restarts_it(qtbot, tmp_path, monkeypatch):
+    window = _connected_window(qtbot, tmp_path)
+    calls = []
+
+    def broken():
+        calls.append(1)
+        raise RuntimeError("no reply")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(window.motor, "snapshot", broken)
+        qtbot.waitUntil(lambda: "Position no longer updates" in window.txt_activity_log.toPlainText(), timeout=5000)
+        qtbot.wait(1200)
+        assert len(calls) == 1
+    assert "not updating" in window.lbl_motor_state.text()
+    window._move_motor(target_mm=5.2)
+    _wait_motor_idle(qtbot, window)
+    _shift_stage(window, 5.2111)
+    qtbot.waitUntil(lambda: window.lbl_motor_status.text() == "5.2111", timeout=5000)
+
+
+def test_refresh_never_touches_the_motor_during_a_scan(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    window._motor_poll_timer.stop()
+    qtbot.waitUntil(lambda: window._motor_poll_task is None, timeout=5000)
+    window.active_scan_task = types.SimpleNamespace(isRunning=lambda: False)
+    window._poll_motor_position()
+    assert window._motor_poll_task is None
+    window.active_scan_task = None
+
+
+@pytest.mark.parametrize("status", [
+    MotorStatus(None, "Positioner error 0x0010", "0F", 0x10, False, False),
+    MotorStatus(None, "Unexpected state/reference change (0A)", "0A", 0, False, False),
+])
+def test_motor_fault_found_by_the_refresh_is_shown(qtbot, tmp_path, monkeypatch, status):
+    """The driver reports a latched fault as a status without mm, not as an exception."""
+    window = _connected_window(qtbot, tmp_path)
+    monkeypatch.setattr(window.motor, "snapshot", lambda: status)
+    qtbot.waitUntil(lambda: status.state in window.txt_activity_log.toPlainText(), timeout=5000)
+    assert "reconnect the motor" in window.txt_activity_log.toPlainText()
+    assert "not updating" in window.lbl_motor_state.text()
+    qtbot.wait(1200)
+    assert window.txt_activity_log.toPlainText().count("Position no longer updates") == 1

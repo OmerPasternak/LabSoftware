@@ -1,5 +1,6 @@
 """Background Qt workers for serialized camera operations."""
 
+from contextlib import nullcontext
 import json
 from pathlib import Path
 from threading import Event
@@ -297,6 +298,10 @@ class ScanSequenceTask(QThread):
     scan_finished = pyqtSignal(int)
     scan_aborted = pyqtSignal(int, int, float, str)
     error_occurred = pyqtSignal(str)
+    # Step index and the per-step motor readbacks/timing saved in its file.
+    motor_step_recorded = pyqtSignal(int, dict)
+    # Every MotorStatus read while the stage moves, for the position display.
+    motor_status = pyqtSignal(object)
 
     def __init__(
         self,
@@ -312,12 +317,21 @@ class ScanSequenceTask(QThread):
         expected_roi=None,
         expected_trigger=None,
         measurement_attrs: dict | None = None,
+        motor=None,
+        motor_plan=None,
+        motor_source: str = "unknown",
+        motor_gate=None,
     ) -> None:
-        """The setpoints are labels only: nothing moves and one recording spans
-        all files.
+        """With a connected ``MotorSequencer`` and a ``MotorScanPlan`` the stage
+        moves to every setpoint before that step is recorded. Without ``motor``
+        the setpoints are labels only (one recording spans all files).
+        ``motor_gate`` is held while the motor is used, so the window's position
+        refresh cannot interfere.
         ``measurement_attrs`` (the operator's scan metadata) are written as
         root attributes in every step file."""
         super().__init__()
+        self.motor, self.motor_plan, self.motor_source = motor, motor_plan, motor_source
+        self.motor_gate = motor_gate if motor_gate is not None else nullcontext()
         self.measurement_attrs = dict(measurement_attrs or {})
         self.scan_mgr = scan_mgr
         self.exp_name = exp_name
@@ -335,7 +349,7 @@ class ScanSequenceTask(QThread):
         # resumes here: every earlier step of this segment is complete.
         self._next_step = start_step
         self.acquisition_started = False
-        # True once this segment began recording a step; a preflight
+        # True once this segment began a step (move or recording); a preflight
         # refusal before that leaves any earlier paused state valid.
         self.step_attempted = False
         # Set just before error_occurred is emitted: the step a "Continue"
@@ -370,6 +384,10 @@ class ScanSequenceTask(QThread):
                 self.step_attempted = True
                 self.step_started.emit(step, self.num_steps, value, self.param_name)
 
+            if self.motor is not None:
+                with self.motor_gate:
+                    self._run_motor_scan(on_start)
+                return
             for step, value, filepath, latest_frame in self.scan_mgr.execute_scan(
                 experiment_name=self.exp_name,
                 param_name=self.param_name,
@@ -434,6 +452,31 @@ class ScanSequenceTask(QThread):
             return None
         return self._next_step
 
+    def _run_motor_scan(self, on_start) -> None:
+        """Stop-and-go TC motor scan: move, confirm, record, read back each step."""
+        from hhg_control.scan.motor_scan import run_motor_camera_scan
+
+        for step, value, filepath, latest_frame, motor_meta in run_motor_camera_scan(
+            self.scan_mgr, self.motor, self.motor_plan,
+            experiment_name=self.exp_name, param_name=self.param_name,
+            start_step=self.start_step, run_id=self.run_id,
+            abort_check=lambda: self._abort_requested, preview=self.preview,
+            on_step_start=on_start, motor_source=self.motor_source,
+            measurement_attrs=self.measurement_attrs, on_motor_status=self.motor_status.emit,
+        ):
+            self._next_step = step + 1
+            self._saved_files.append(Path(filepath))
+            self.motor_step_recorded.emit(step, dict(motor_meta))
+            self.step_completed.emit(step, self.num_steps, value, self.param_name, latest_frame, filepath)
+        # Resume at the first step not yet saved. A STOP between steps (after a
+        # step's file closed, before the next move) must not offer that saved
+        # step again: it would be recorded twice into the same measurement.
+        if self._abort_requested and self._next_step < self.num_steps:
+            value = self.motor_plan.setpoint(self._next_step)
+            self.scan_aborted.emit(self._next_step, self.num_steps, value, self.param_name)
+        else:
+            self.scan_finished.emit(self.num_steps)
+
 
 class BenchmarkTask(ScanSequenceTask):
     """TEMPORARY scan benchmark worker; reuses the scan task's signals and STOP.
@@ -444,16 +487,15 @@ class BenchmarkTask(ScanSequenceTask):
     not emitted, so a stopped benchmark offers no "Continue from step".
     """
 
-    # Step index and the per-step motor readbacks/timing saved in its file.
-    motor_step_recorded = pyqtSignal(int, dict)
     run_done = pyqtSignal(int, int, dict)
     benchmark_done = pyqtSignal(dict)
 
-    def __init__(self, scan_mgr, motor, config, folder, *, expected_roi=None, motor_source="unknown") -> None:
+    def __init__(self, scan_mgr, motor, config, folder, *, expected_roi=None, motor_source="unknown",
+                 motor_gate=None) -> None:
         super().__init__(scan_mgr=scan_mgr, exp_name="Benchmark", param_name="TC motor position (mm)",
                          start_val=config.start_mm, step_size=0.0, num_steps=config.total_steps,
-                         num_frames=max(config.frames_per_step), expected_roi=expected_roi)
-        self.motor, self.motor_source = motor, motor_source
+                         num_frames=max(config.frames_per_step), expected_roi=expected_roi,
+                         motor=motor, motor_source=motor_source, motor_gate=motor_gate)
         self.config, self.folder = config, folder
 
     def run(self) -> None:
@@ -475,12 +517,14 @@ class BenchmarkTask(ScanSequenceTask):
                 self.motor_step_recorded.emit(step, dict(meta))
                 self.step_completed.emit(step, self.num_steps, value, self.param_name, frame, path)
 
-            result = run_benchmark(
-                self.scan_mgr, self.motor, self.config, self.folder,
-                abort_check=lambda: self._abort_requested, on_step_start=started, on_step_done=done,
-                on_run_done=lambda index, row: self.run_done.emit(index, total, dict(row)),
-                preview=self.preview, motor_source=self.motor_source,
-            )
+            with self.motor_gate:
+                result = run_benchmark(
+                    self.scan_mgr, self.motor, self.config, self.folder,
+                    abort_check=lambda: self._abort_requested, on_step_start=started, on_step_done=done,
+                    on_run_done=lambda index, row: self.run_done.emit(index, total, dict(row)),
+                    preview=self.preview, motor_source=self.motor_source,
+                    on_motor_status=self.motor_status.emit,
+                )
             self.benchmark_done.emit(result)
         except Exception as exc:
             self.error_occurred.emit(str(exc))

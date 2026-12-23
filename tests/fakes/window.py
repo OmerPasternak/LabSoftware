@@ -20,3 +20,19 @@ def connect_window(qtbot, window, camera) -> None:
     """Hand a connected fake camera to the window and wait until the fake motor is connected too."""
     window._on_camera_connected(camera, 0.0)
     qtbot.waitUntil(lambda: window.motor is not None and window.active_motor_task is None, timeout=5000)
+
+
+def allow_motor_scan(monkeypatch, window, start_mm=5.0) -> list:
+    """Give Take Measurement a Start inside the motor's range and answer "Move and record".
+
+    Returns the list that collects the questions.
+    """
+    questions = []
+
+    def answer(_window, _title, message, *, can_move, can_stay=True):
+        questions.append(message)
+        return "move" if can_move else "cancel"
+
+    monkeypatch.setattr(type(window), "_ask_motor_scan", answer)
+    window.spn_start_val.setValue(start_mm)
+    return questions

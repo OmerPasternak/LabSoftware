@@ -129,12 +129,12 @@ Field definitions live in `hhg_control/scan/scan_metadata.py`.
 
 ## TC motor scan step attributes (additive, `motor_step_metadata_version` 1.0)
 
-These root attributes are written only by the benchmark and the long scan in the
-camera window's Tests window. There the stage moves to each setpoint before
-that step is recorded (one FIFO recording per step; the camera never records
-while the stage moves). The schema stays 2.0; the attributes are added to every
-such step file and are absent from Take Measurement files, whose setpoints are
-labels only:
+Take Measurement (and the benchmark and long scan in the Tests window) moves the
+stage to each setpoint before that step is recorded (one FIFO recording per
+step; the camera never records while the stage moves). The schema stays 2.0;
+these root attributes are added to every step file. They are absent when the
+operator chose "Record without moving": those setpoints are labels only and
+nothing moved:
 
 | Attribute | Meaning |
 | --- | --- |
@@ -184,11 +184,11 @@ RAM and physical queue overflow fail explicitly and retain partial files.
 
 One frame is copied for the existing step-completion preview. Pixels are never
 display-scaled or binned for storage. Exposure, ROI, shutter and trigger remain
-the selected, verified settings. The current GUI labels metadata setpoints;
-it explicitly selects `execute_scan(continuous=True)`, so camera reads can
-advance ahead of the next file's metadata callback. Default API calls keep
-`continuous=False`: a new reader starts after each step-start callback, preserving
-the required setpoint boundary for future actuator scans. Never use continuous
+the selected, verified settings. **Record without moving** only labels the
+setpoints; it explicitly selects `execute_scan(continuous=True)`, so camera reads
+can advance ahead of the next file's metadata callback. Motor scans (**Move and
+record**) and default API calls use `continuous=False`: a new reader starts after
+each step-start callback, preserving the required setpoint boundary. Never use continuous
 metadata mode to assign frames across a physical instrument state change.
 The camera remains connected; no constructor, reconnect or shutter reset is
 introduced by this pipeline.

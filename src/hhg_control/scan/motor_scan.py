@@ -264,7 +264,7 @@ def preflight_motor_scan(motor, plan: MotorScanPlan, start_step: int = 0) -> Mot
     and the approach point must be inside the limits, and each consecutive
     move (from the current position) must respect the per-move limit. A
     latched STOP from an earlier, stopped segment is acknowledged here; this
-    is only reached from an explicit benchmark or long-scan start.
+    is only reached from an explicit measurement, benchmark or long-scan start.
     """
     if not 0 <= start_step < plan.num_steps:
         raise ValueError(f"start_step must be between 0 and {plan.num_steps - 1}.")
@@ -316,11 +316,13 @@ def run_motor_camera_scan(
     motor_source: str = "unknown",
     clock_ns: Callable[[], int] = time.perf_counter_ns,
     measurement_attrs: Optional[dict[str, Any]] = None,
+    on_motor_status: Optional[Callable[[MotorStatus], None]] = None,
 ) -> Iterator[tuple[int, float, Path, np.ndarray, dict[str, Any]]]:
     """Run a stop-and-go scan; yield ``(step, setpoint_mm, file, last_frame, motor_metadata)``.
 
     ``measurement_attrs`` (the operator's scan metadata) are written unchanged
     as root attributes in every step file, next to the motor attributes.
+    ``on_motor_status`` receives each status read during the moves (display only).
     ``scan_manager`` is a connected ``CameraScanManager``; ``motor`` is a
     connected ``MotorSequencer``. The camera's ROI, exposure and trigger mode
     are whatever is configured and verified before the call; they are not
@@ -355,10 +357,11 @@ def run_motor_camera_scan(
         try:
             approach = plan.approach_point(start_step) if step == start_step else None
             if approach is not None:
-                motor.move_to(approach, timeout_s=plan.move_timeout_s, settle_s=0.0, cancel_event=cancel)
+                motor.move_to(approach, timeout_s=plan.move_timeout_s, settle_s=0.0, cancel_event=cancel,
+                              on_status=on_motor_status)
                 record["approach_position_mm"] = approach
             ready = motor.move_to(target, timeout_s=plan.move_timeout_s, settle_s=plan.settle_s,
-                                  cancel_event=cancel)
+                                  cancel_event=cancel, on_status=on_motor_status)
             record["move_timing"] = dict(getattr(motor, "last_move_timing", {}) or {})
         except MotionAborted as exc:
             if not abort():

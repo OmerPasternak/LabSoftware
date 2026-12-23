@@ -11,7 +11,7 @@
 3. Review the existing physical commands before opting in: connect (vendor
    defaults reset), apply/read back exposure, shutter, ROI and External Exposure
    Start, start FIFO recording, stop, then the existing safe disconnect
-   (Rolling Shutter/100 ms). A shutter change can reboot the camera.
+   (100 ms; the shutter mode stays as set). A shutter change can reboot the camera.
 4. Set `RUN_EXTERNAL_TRIGGER_TEST = True`, keep the reviewed external source
    running, then run just 4H. The initial source is 1 kHz, but the test accepts
    any positive nominal reference or `None`. Existing ~1 s SDK image waits still

@@ -60,7 +60,8 @@ Old imports under `hhg_control.drivers`, `hhg_control.sequencer`,
 `hhg_control.analysis` and `hhg_control.ui.camera` remain compatibility aliases.
 They resolve to the same module/class objects, including monkeypatches and
 spawned-process imports. Edit canonical implementations in `camera/` or `gui/`,
-not the alias files. Existing notebooks/scripts keep their current import paths.
+not the alias files. Existing notebooks/scripts keep their current import paths,
+except the removed simulator (`hhg_control.drivers.mock_camera`, `MockPcoCamera`).
 
 `run_camera_gui.bat` and `run_camera_gui.vbs` resolve the checkout from their own
 location and launch `python -m hhg_control.gui.camera`. The installed

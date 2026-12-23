@@ -8,7 +8,9 @@ Saved-data analysis works as before and requires no camera connection.
 
 For characterization, set the ROI and exposure and choose the output folder in
 Storage & Log, then click **Camera delay characterization**. A disconnected camera
-connects automatically; active live view stops first. Set **Frames per delay** in
+connects automatically; if its shutter mode or exposure then differs from what the
+window showed, nothing is recorded and you click again after checking. Active live
+view stops first. Set **Frames per delay** in
 the diagnostics window (default 2,000; minimum 2 for sample STDEV), independent of
 the main scan controls. It sets the frame count for one measurement step at each
 delay; the reference remains one frame. Its only interactive acquisition step is

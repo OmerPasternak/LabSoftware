@@ -1,0 +1,200 @@
+"""STOP, Continue and errors in TC motor scans started with Take Measurement.
+
+These are the original tests from before the scan axis choice was removed. They
+protect the scan in which the motor moves; do not rewrite them for label-only
+recordings (tests/test_scan_resume_and_mode_lock.py covers those).
+"""
+
+import h5py
+import pytest
+
+pytest.importorskip("pytestqt")
+
+import hhg_control.gui.camera.camera_panel as camera_panel
+from hhg_control.camera.sequencer.scan_manager import CameraScanManager
+from hhg_control.gui.camera.camera_panel import CameraMainWindow
+from hhg_control.gui.camera.workers import ScanSequenceTask
+from hhg_control.scan.motor_scan import MotorScanPlan
+from hhg_control.tc_motor.drivers.base import MotorError
+from hhg_control.tc_motor.sequencer import MotorSequencer
+from tests.fakes.camera import MockPcoCamera
+from tests.fakes.motor import SIMULATED_SCAN_MOTOR_LIMITS, MockMotor
+from tests.fakes.window import allow_motor_scan, connect_window
+
+
+def _task(tmp_path, num_steps=4, frames=4, clock=None):
+    camera = MockPcoCamera()
+    camera.connect()
+    camera.set_exposure_time(0.001)
+    camera.set_roi((1024, 1072, 1536, 1088))
+    manager = CameraScanManager(camera, tmp_path, writer_queue_byte_budget=64 * 2**20,
+                                writer_memory_reserve_bytes=0)
+    mock_options = {} if clock is None else {"clock": clock}
+    motor = MotorSequencer(MockMotor(SIMULATED_SCAN_MOTOR_LIMITS, initial_position_mm=5.0, **mock_options),
+                           poll_interval_s=0.01)
+    motor.connect()
+    plan = MotorScanPlan(5.0, 0.01, num_steps, frames, settle_s=0.0, approach_mm=0.02)
+    task = ScanSequenceTask(manager, "Resume", "TC", 5.0, 0.01, num_steps, frames,
+                            motor=motor, motor_plan=plan, motor_source="simulated")
+    events = {"completed": [], "aborted": [], "finished": [], "errors": []}
+    task.step_completed.connect(lambda step, *rest: events["completed"].append(step))
+    task.scan_aborted.connect(lambda step, *rest: events["aborted"].append(step))
+    task.scan_finished.connect(lambda total: events["finished"].append(total))
+    task.error_occurred.connect(lambda message: events["errors"].append(message))
+    return task, motor, events
+
+
+def _fail_move_to(motor, target_mm):
+    """Make the simulated motor raise a serial-style fault for one target."""
+    original = motor.driver.move_to
+
+    def move_to(target):
+        if abs(target - target_mm) < 1e-9:
+            raise MotorError("simulated serial fault")
+        return original(target)
+
+    motor.driver.move_to = move_to
+    return original
+
+
+def test_stop_between_motor_steps_resumes_at_first_unsaved_step(qapp, tmp_path):
+    task, _, events = _task(tmp_path)
+
+    def stop_after_second_step(step, *rest):
+        if step == 1:
+            task.request_abort()  # STOP after Step 2 was saved, before Step 3 moves
+
+    task.step_completed.connect(stop_after_second_step)
+    task.run()
+    assert events["completed"] == [0, 1]
+    assert events["aborted"] == [2]  # GUI offers "Continue from Step 3", never Step 2 again
+    assert len(list(tmp_path.glob("*.h5"))) == 2
+
+
+def test_stop_after_the_last_motor_step_reports_finished(qapp, tmp_path):
+    task, _, events = _task(tmp_path, num_steps=2)
+    task.step_completed.connect(lambda step, *rest: step == 1 and task.request_abort())
+    task.run()
+    assert events["completed"] == [0, 1]
+    assert events["aborted"] == [] and events["finished"] == [2]
+
+
+def test_stop_button_while_the_stage_moves_stops_it_before_the_next_step_is_recorded(qapp, tmp_path):
+    """STOP during a move stops the stage at once; the unfinished step is offered again.
+
+    The simulated stage runs on a test clock. Once the move to Step 3 (5.02 mm)
+    has been sent, the clock is frozen, so the stage is provably still moving
+    when STOP arrives: only the STOP command can end that move.
+    """
+    now, frozen = [0.0], []
+
+    def clock():
+        if not frozen:
+            now[0] += 0.005  # every reading advances the simulated time by 5 ms
+        return now[0]
+
+    task, motor, events = _task(tmp_path, clock=clock)
+    driver = motor.driver
+    original_move, original_stop = driver.move_to, driver.stop
+    stops = []
+
+    def move_to(target):
+        result = original_move(target)
+        if abs(target - 5.02) < 1e-9:
+            frozen.append(True)        # mid-move from now on
+            assert driver.is_moving()
+            task.request_abort()       # the user presses STOP during the move
+        return result
+
+    def stop():
+        stops.append(driver.get_position())
+        return original_stop()
+
+    driver.move_to, driver.stop = move_to, stop
+    task.run()
+    assert events["completed"] == [0, 1]
+    assert events["aborted"] == [2]          # GUI offers "Continue from Step 3"
+    assert events["errors"] == []            # a STOP, not a fault
+    assert stops, "STOP during the move did not reach the stage"
+    assert not driver.is_moving()
+    assert driver.get_position() == pytest.approx(5.01)  # stopped before the new target
+    assert len(list(tmp_path.glob("*.h5"))) == 2         # nothing recorded for Step 3
+
+
+def test_motor_error_mid_scan_offers_the_interrupted_step(qapp, tmp_path):
+    task, motor, events = _task(tmp_path)
+    _fail_move_to(motor, 5.02)  # the move to Step 3 fails
+    task.run()
+    assert events["completed"] == [0, 1]
+    assert events["errors"] and "simulated serial fault" in events["errors"][0]
+    assert task.resume_step_after_error == 2
+
+
+def _connected_window(qtbot, tmp_path):
+    camera = MockPcoCamera()
+    camera.connect()
+    camera.set_exposure_time(0.001)
+    camera.set_roi((800, 1052, 1056, 1108))
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    window.txt_storage_dir.setText(str(tmp_path))
+    window.spn_roi_x0.setValue(800)
+    window.spn_roi_x1.setValue(1056)
+    window.spn_roi_y0.setValue(1052)
+    window.spn_roi_y1.setValue(1108)
+    connect_window(qtbot, window, camera)
+    return window
+
+
+def _wait_scan_idle(qtbot, window):
+    qtbot.waitUntil(lambda: window.active_scan_task is None, timeout=30000)
+
+
+def test_motor_error_offers_continue_and_finishes_in_the_same_folder(qtbot, tmp_path, monkeypatch):
+    window = _connected_window(qtbot, tmp_path)
+    warnings = []
+    monkeypatch.setattr(camera_panel.QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    window.txt_file_header.setText("Resume after error")
+    window.spn_frames.setValue(2)
+    window.spn_num_steps.setValue(3)
+    window.spn_start_val.setValue(5.0)
+    window.spn_step_size.setValue(0.01)
+    allow_motor_scan(monkeypatch, window)
+    original = _fail_move_to(window.motor, 5.02)
+
+    window._toggle_measurement_scan()
+    _wait_scan_idle(qtbot, window)
+    assert warnings and "Continue from Step 3" in warnings[-1]
+    assert window._paused_step == 2
+    assert window.btn_take_measurement.text() == "Continue from Step 3"
+    assert not window.btn_cut_measurement.isHidden()  # the test window itself is never shown
+    folder = tmp_path / "Resume_after_error"
+    assert len(list(folder.glob("*.h5"))) == 2
+
+    window.motor.driver.move_to = original  # the cause is fixed
+    qtbot.waitUntil(lambda: window.active_motor_task is None)
+    window._toggle_measurement_scan()
+    _wait_scan_idle(qtbot, window)
+    assert window._paused_step is None
+    files = sorted(folder.glob("*.h5"))
+    steps = []
+    for path in files:
+        with h5py.File(path, "r") as h5f:
+            assert h5f.attrs["complete"]
+            steps.append(int(h5f.attrs["step_index"]))
+    assert sorted(steps) == [0, 1, 2]  # every step exactly once, one folder, one run
+
+
+def test_scan_ending_exactly_at_the_motor_limit_is_refused_before_any_folder(qtbot, tmp_path, monkeypatch):
+    window = _connected_window(qtbot, tmp_path)
+    window.motor.driver._encoder_increment_mm = 3.53932e-05  # the lab stage's encoder count
+    questions = allow_motor_scan(monkeypatch, window)
+    window.txt_file_header.setText("Endpoint")
+    window.spn_frames.setValue(2)
+    window.spn_num_steps.setValue(3)
+    window.spn_start_val.setValue(39.98)
+    window.spn_step_size.setValue(0.01)  # last setpoint exactly 40.0 mm, the limit
+    window._toggle_measurement_scan()
+    assert window.active_scan_task is None
+    assert questions == ["Choose a value between 0 and 40\n\nThis scan goes from 39.9800 to 40.0000 mm."]
+    assert not (tmp_path / "Endpoint").exists()  # refused before the folder is made

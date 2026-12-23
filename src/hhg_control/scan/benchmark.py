@@ -352,6 +352,7 @@ def run_benchmark(
     on_run_done: Optional[Callable[[int, dict], None]] = None,
     preview=None,
     motor_source: str = "unknown",
+    on_motor_status: Optional[Callable[[Any], None]] = None,
 ) -> dict[str, Any]:
     """Run every combination; return ``{"rows", "steps", "folder", "report", "state"}``.
 
@@ -409,6 +410,7 @@ def run_benchmark(
                 for step, value, path, frame, meta in run_motor_camera_scan(
                     scan_manager, motor, config.plan(run), experiment_name=run["name"],
                     run_id=run["name"], abort_check=abort, preview=preview, motor_source=motor_source,
+                    on_motor_status=on_motor_status,
                     on_step_start=(lambda s, v: on_step_start(base_step + s, v)) if on_step_start else None,
                 ):
                     files.append(path)

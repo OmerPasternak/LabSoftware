@@ -2,8 +2,8 @@
 
 The motor always uses the reviewed lab profile from
 ``hhg_control.tc_motor.lab_settings`` (no profile choice in this window). Motor
-I/O runs in ``MotorCallTask`` threads, never on the Qt event thread. During a benchmark
-or long scan (Tests window) its worker is the only motor user; Take Measurement never moves the motor.
+I/O runs in ``MotorCallTask`` threads, never on the Qt event thread. During Take
+Measurement, a benchmark or a long scan, its worker is the only motor user.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from hhg_control.tc_motor.lab_settings import LAB_MOTOR_AXIS, LAB_MOTOR_PORT, load_lab_profile
 
-# Fixed benchmark/long-scan safety and approach settings; recorded in every step file.
+# Fixed scan safety/approach settings; recorded in every step file.
 MOTOR_APPROACH_MM = 0.05
 MOTOR_DRIFT_TOLERANCE_MM = 0.002
 MOTOR_MOVE_TIMEOUT_S = 30.0

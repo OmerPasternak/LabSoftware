@@ -943,7 +943,7 @@ def test_paused_run_identity_tracks_acquisition_contract(qtbot,tmp_path,monkeypa
     class Task:
         def __init__(self,**kwargs):
             self.arguments=kwargs
-            for name in ('step_started','step_completed','motor_step_recorded','scan_finished','scan_aborted','error_occurred','finished'):
+            for name in ('step_started','step_completed','motor_step_recorded','motor_status','scan_finished','scan_aborted','error_occurred','finished'):
                 setattr(self,name,Signal())
         def start(self):pass
     camera=MockPcoCamera();camera.connect();camera.set_roi((0,0,64,16))

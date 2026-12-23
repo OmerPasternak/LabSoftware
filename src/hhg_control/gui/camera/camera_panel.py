@@ -9,6 +9,7 @@ import sys
 import os
 import shutil
 import subprocess
+import threading
 from time import perf_counter
 from collections.abc import Callable
 from pathlib import Path
@@ -38,6 +39,7 @@ from hhg_control.camera.drivers.not_connected import NotConnectedCamera
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager, new_measurement_folder
 from hhg_control.project_paths import project_root
 from hhg_control.safe_io import filesystem_path
+from hhg_control.tc_motor.drivers.base import MotorSafetyError
 from hhg_control.scan.scan_metadata import (
     SCAN_METADATA_FIELDS,
     SIDECAR_NAME,
@@ -68,6 +70,9 @@ from .motor_axis import (
 IMAGE_AXIS_RECT = (0.12, 0.08, 0.83, 0.86)
 COLOR_AXIS_RECT = (0.95, 0.08, 0.05, 0.86)
 MOVE_FAILED_NOTE = " — move failed; see log"
+
+# How often the shown TC motor position is read while nothing else uses the motor.
+MOTOR_POSITION_REFRESH_MS = 500
 
 # Agent-editable acquisition backlog limit; intentionally absent from the GUI.
 APPLICATION_WRITER_QUEUE_GIB = 16.0
@@ -212,10 +217,21 @@ class CameraMainWindow(QMainWindow):
         self.active_mode_task: Optional[CameraModeTask] = None
         self.active_trigger_task: Optional[CameraTriggerTask] = None
         self.active_roi_task: Optional[CameraRoiTask] = None
-        # TC motor; all motor I/O runs in MotorCallTask or the benchmark worker.
+        # TC motor; all motor I/O runs in MotorCallTask or the scan worker.
         self.motor = None
         self._motor_position_mm: Optional[float] = None
         self.active_motor_task: Optional[MotorCallTask] = None
+        # Keeps the shown position live. The gate gives the motor one user at a time:
+        # a position read gives way to moves and motor scans, which wait for it to end.
+        self._motor_gate = threading.Lock()
+        self._motor_poll_task: Optional[MotorCallTask] = None
+        self._motor_poll_failed = False
+        self._run_moves_motor = False  # whether the current (or paused) measurement moves the motor
+        self._measure_when_motor_ready = False  # Take Measurement was clicked while it was connecting
+        self._motor_poll_timer = QTimer(self)
+        self._motor_poll_timer.setInterval(MOTOR_POSITION_REFRESH_MS)
+        self._motor_poll_timer.timeout.connect(self._poll_motor_position)
+        self._motor_poll_timer.start()
         self._pending_motor_disconnect = False
         self._pending_motor_connect = False
         self._reread_after_failed_move = False
@@ -635,7 +651,7 @@ class CameraMainWindow(QMainWindow):
 
         roi_btn_row = QHBoxLayout()
         roi_btn_row.setSpacing(4)
-        self.btn_apply_roi = QPushButton("Apply ROI")
+        self.btn_apply_roi = QPushButton("Show ROI")
         self.btn_apply_roi.setMinimumWidth(70)
         self.btn_apply_roi.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.btn_apply_roi.setStyleSheet("padding: 5px; font-weight: bold;")
@@ -792,7 +808,13 @@ class CameraMainWindow(QMainWindow):
         self.btn_take_measurement.setStyleSheet(
             "font-weight: bold; font-size: 12px; background-color: #0d6efd; color: white; padding: 6px;"
         )
-        self.btn_take_measurement.setToolTip("Start automated scan sequence.")
+        self.btn_take_measurement.setToolTip(
+            "Start automated scan sequence. It asks first, then either:\n"
+            "Move and record: the TC motor moves to each step in mm, arrival is confirmed, it settles "
+            "for the lab-wide settle time and the position is read back before and after every "
+            "step's recording.\n"
+            "Record without moving: Start/Step are only labels (one recording spans all steps)."
+        )
         self.btn_take_measurement.clicked.connect(self._toggle_measurement_scan)
         scan_btn_row.addWidget(self.btn_take_measurement, stretch=3)
 
@@ -1000,6 +1022,9 @@ class CameraMainWindow(QMainWindow):
         """Retry only when the camera is connected but the motor is not; moves only when idle."""
         idle = self.active_motor_task is None and self.active_scan_task is None
         self.btn_motor_connect.setEnabled(idle and self.motor is None and self.camera.is_connected)
+        # Param does not apply to a motor scan; editing it would drop a paused one.
+        self.txt_scan_param.setReadOnly(
+            self._run_moves_motor and (self._paused_step is not None or self.active_scan_task is not None))
         # A paused (resumable) scan also blocks manual moves, as it blocks the tests.
         can_move = idle and self.motor is not None and self._paused_step is None
         for control in self._motor_move_controls:
@@ -1076,7 +1101,12 @@ class CameraMainWindow(QMainWindow):
         if self.active_motor_task is not None or self._scan_running():
             self._append_log(f"[MOTOR] Busy; {label} not started.")
             return False
-        task = MotorCallTask(call, label, with_progress=on_progress is not None)
+
+        def exclusive(*args):
+            with self._motor_gate:
+                return call(*args)
+
+        task = MotorCallTask(exclusive, label, with_progress=on_progress is not None)
         if on_progress is not None:
             task.progress.connect(on_progress)
         task.succeeded.connect(on_success)
@@ -1104,6 +1134,7 @@ class CameraMainWindow(QMainWindow):
 
     def _on_motor_task_finished(self) -> None:
         task, self.active_motor_task = self.active_motor_task, None
+        self._motor_poll_failed = False
         if task is not None:
             task.deleteLater()
         self._refresh_motor_controls()
@@ -1119,12 +1150,27 @@ class CameraMainWindow(QMainWindow):
             self._read_motor_position(note=MOVE_FAILED_NOTE)
         elif connect_again and self.motor is None:
             self._connect_motor()
+        if self._measure_when_motor_ready and self.active_motor_task is None:
+            QTimer.singleShot(0, self._start_waiting_measurement)
+
+    def _start_waiting_measurement(self) -> None:
+        """Start the measurement that was waiting for the motor (never stop one)."""
+        if (not self._measure_when_motor_ready or self.active_motor_task is not None or self._closing
+                or not self.camera.is_connected or self.active_scan_task is not None):
+            return
+        if (self._configuration_busy() or self.active_preview_task is not None
+                or QApplication.activeModalWidget() is not None):
+            # A camera setting is being applied, or another question is open.
+            QTimer.singleShot(100, self._start_waiting_measurement)
+            return
+        self._measure_when_motor_ready = False
+        self._toggle_measurement_scan()
 
     def _connect_motor(self) -> None:
         """Connect the TC motor (called whenever the camera connects).
 
         COM21 with the lab safety profile, in a worker. A failure is logged; the
-        camera stays usable and the motor tests are refused until 'Reconnect
+        camera stays usable and TC motor scans are refused until 'Reconnect
         motor' succeeds.
         """
         if self.motor is not None or self.active_motor_task is not None:
@@ -1150,6 +1196,7 @@ class CameraMainWindow(QMainWindow):
     def _disconnect_motor(self) -> None:
         """Release the motor (confirmed standstill) in a worker."""
         self._pending_motor_connect = False
+        self._measure_when_motor_ready = False
         if self.active_motor_task is not None:
             # A manual move, a connection or another motor call is running: release once it ends.
             self._pending_motor_disconnect = True
@@ -1182,6 +1229,62 @@ class CameraMainWindow(QMainWindow):
             return
         self._start_motor_task(self.motor.snapshot, "Read motor position",
                                lambda status: self._show_motor_status(status, note))
+
+    def _poll_motor_position(self) -> None:
+        """Refresh the shown position (mm) while nothing else uses the motor.
+
+        Runs when idle, in live view and in a measurement that does not move the
+        motor. A motor scan, benchmark or long scan owns the motor and reports
+        its own readings. It never commands a move; as with every status read,
+        the driver stops the stage if it finds it moving unexpectedly.
+        """
+        scan = self.active_scan_task
+        if (self.motor is None or self._closing or self.active_motor_task is not None
+                or self._motor_poll_task is not None or self._motor_poll_failed
+                or (scan is not None and (type(scan) is not ScanSequenceTask or scan.motor is not None))
+                or self.motor.communication_uncertain):
+            return
+        motor = self.motor
+
+        def read():
+            if not self._motor_gate.acquire(blocking=False):
+                return None
+            try:
+                return motor.snapshot()
+            finally:
+                self._motor_gate.release()
+
+        def shown(status) -> None:
+            if status is None or self.motor is not motor or self.active_motor_task is not None:
+                return
+            if status.position_mm is None or status.error_code or not (status.is_ready or status.is_moving):
+                # A latched fault comes back as a status, not as an exception.
+                failed(f"{status.state} (state {status.state_code}, error {status.error_code:#x}). "
+                       "Press Disconnect, then GO, to reconnect the motor.")
+                return
+            self._motor_position_mm = float(status.position_mm)
+            self.lbl_motor_status.setText(f"{self._motor_position_mm:.4f}")
+            if MOVE_FAILED_NOTE not in self.lbl_motor_state.text():  # that note must stay readable
+                self.lbl_motor_state.setText(str(status.state))
+
+        def failed(error: str) -> None:
+            if self.motor is motor:
+                self._motor_poll_failed = True  # until the next motor command
+                self._append_log(f"[MOTOR ERROR] Position no longer updates: {error}")
+                if MOVE_FAILED_NOTE not in self.lbl_motor_state.text():
+                    self._show_motor_status(note=" (position not updating; see log)")
+
+        task = MotorCallTask(read, "Refresh motor position")
+        task.succeeded.connect(shown)
+        task.failed.connect(failed)
+        task.finished.connect(self._on_motor_poll_finished)
+        self._motor_poll_task = task
+        task.start()
+
+    def _on_motor_poll_finished(self) -> None:
+        task, self._motor_poll_task = self._motor_poll_task, None
+        if task is not None:
+            task.deleteLater()
 
     def _on_motor_step_recorded(self, step_idx: int, meta: dict) -> None:
         """Log both readbacks for every recorded step and flag drift."""
@@ -1415,7 +1518,9 @@ class CameraMainWindow(QMainWindow):
         self._set_ui_scanning_state(is_scanning=True)
         self._append_log(f"[BENCHMARK] {len(config.runs)} runs, {config.total_frames:,} frames -> {folder}")
         task = BenchmarkTask(self.scan_manager, self.motor, config, folder,
-                             expected_roi=self._entered_roi(), motor_source="physical")
+                             expected_roi=self._entered_roi(), motor_source="physical",
+                             motor_gate=self._motor_gate)
+        task.motor_status.connect(self._show_motor_status)
         task.step_started.connect(self._on_scan_step_started)
         task.step_completed.connect(self._on_scan_step_completed)
         task.motor_step_recorded.connect(self._on_motor_step_recorded)
@@ -1720,6 +1825,7 @@ class CameraMainWindow(QMainWindow):
     def _on_stop_clicked(self) -> None:
         """Stop acquisition and disconnect an unknown camera after workers exit."""
         self._append_log("[STOP] Stop button pressed.")
+        self._measure_when_motor_ready = False
         self._stop_generation += 1
         if self.delay_diagnostic.active:
             self.delay_diagnostic.stop()
@@ -2740,7 +2846,7 @@ class CameraMainWindow(QMainWindow):
 
         self._append_log(
             f"[ROI SELECTED] X:[{x0}, {x1}], Y:[{y0}, {y1}] ({x1-x0}x{y1-y0} px).\n"
-            f"               Measurement uses these bounds automatically; Apply ROI zooms the view."
+            f"               Measurement uses these bounds automatically; Show ROI zooms the view."
         )
 
     def _deactivate_draw_roi(self) -> None:
@@ -2791,7 +2897,7 @@ class CameraMainWindow(QMainWindow):
     def _request_roi_change(self, roi: tuple[int, int, int, int], *, full_sensor: bool) -> None:
         """Serialize ROI changes with live acquisition and reject duplicate clicks.
 
-        No button calls this now: Apply ROI only zooms the view and a
+        No button calls this now: Show ROI only zooms the view and a
         measurement applies the typed ROI itself (ScanSequenceTask). Kept with
         its safety test as the one serialized path for a hardware ROI change.
         """
@@ -3078,6 +3184,18 @@ class CameraMainWindow(QMainWindow):
             reserve_bytes=int(APPLICATION_WRITER_MEMORY_RESERVE_GIB * 2**30),
         )
 
+    def _run_parameter_name(self) -> str:
+        """Name saved and shown for the current measurement's steps.
+
+        The Param box names labels; a motor scan's steps are real motor
+        positions and always get the same name.
+        """
+        if self._run_moves_motor:
+            from hhg_control.scan.motor_scan import DEFAULT_PARAMETER_NAME
+
+            return DEFAULT_PARAMETER_NAME
+        return self.txt_scan_param.text().strip() or "Setpoint"
+
     def _measurement_fingerprint(self):
         """Identify a paused run's scientific settings and frozen output selection."""
         return (self.camera._exposure_time_s, self.camera._readout_mode,
@@ -3097,6 +3215,15 @@ class CameraMainWindow(QMainWindow):
         if self.active_scan_task is not None and self.active_scan_task.isRunning():
             self._on_stop_clicked()
             return
+
+        motor_task = self.active_motor_task
+        if motor_task is not None and (self.motor is None or motor_task.label == "Read motor position"):
+            # Still connecting (e.g. Take Measurement right after opening the window).
+            self._measure_when_motor_ready = True
+            self._append_log("[SCAN] Waiting for the TC motor before measuring...")
+            self.lbl_system_status.setText("Status: Waiting for the TC motor before measuring...")
+            return
+        self._measure_when_motor_ready = False  # this click replaces a waiting one
 
         if self._disk_test_running():
             message = "Wait for the disk test in the Tests dialog to finish (or stop it): it competes for the data drive."
@@ -3181,6 +3308,11 @@ class CameraMainWindow(QMainWindow):
             QMessageBox.warning(self, "Insufficient Storage", message)
             self._resume_live_if_scan_not_started()
             return
+        motor_plan = self._prepare_motor_plan(start_step)
+        if motor_plan is False:
+            self._resume_live_if_scan_not_started()
+            return
+        self._run_moves_motor = motor_plan is not None
 
         scan_metadata = self._scan_metadata_values()
         try:
@@ -3220,7 +3352,7 @@ class CameraMainWindow(QMainWindow):
         self._set_ui_scanning_state(is_scanning=True)
 
         exp_name = self.txt_file_header.text().strip() or "HHG_Scan"
-        param_name = self.txt_scan_param.text().strip() or "Setpoint"
+        param_name = self._run_parameter_name()
         start_val = self.spn_start_val.value()
         step_size = self.spn_step_size.value()
         num_steps = self.spn_num_steps.value()
@@ -3259,7 +3391,11 @@ class CameraMainWindow(QMainWindow):
             run_id=self._current_run_id,
             expected_roi=selected_roi, expected_trigger=requested_trigger,
             measurement_attrs=measurement_attrs,
+            motor=self.motor if motor_plan is not None else None,
+            motor_plan=motor_plan, motor_source="physical", motor_gate=self._motor_gate,
         )
+        self.active_scan_task.motor_step_recorded.connect(self._on_motor_step_recorded)
+        self.active_scan_task.motor_status.connect(self._show_motor_status)
         self.active_scan_task.step_started.connect(self._on_scan_step_started)
         self.active_scan_task.step_completed.connect(self._on_scan_step_completed)
         self.active_scan_task.scan_finished.connect(self._on_scan_finished)
@@ -3271,6 +3407,101 @@ class CameraMainWindow(QMainWindow):
         self._scan_final_frame = None
         self._scan_preview_timer.start(100)
         self.active_scan_task.start()
+
+    def _prepare_motor_plan(self, start_step: int):
+        """Return a MotorScanPlan, None to record without moving, or False if cancelled.
+
+        Take Measurement moves the TC motor to every step. The operator confirms
+        the exact range first and can choose there to record without moving (the
+        positions are then labels only), so a measurement in which nothing moves
+        is never silent. All limit checks are repeated in the worker before any
+        motion.
+        """
+        from hhg_control.scan.motor_scan import MotorScanPlan
+
+        continuing = self._paused_step is not None
+
+        def ask(title: str, message: str, *, can_move: bool = False):
+            # A stopped motor scan can only be finished by moving: one measurement
+            # never mixes real positions with labels.
+            answer = self._ask_motor_scan(title, message, can_move=can_move, can_stay=not continuing)
+            if answer == "stay":
+                self._append_log("[SCAN] Recording without moving the TC motor: positions are labels only.")
+                return None
+            if answer != "move":
+                self._append_log("[SCAN] Motor scan cancelled before any motion." if can_move else
+                                 f"[SCAN] Not started, nothing moved. {title}: {message.splitlines()[0]}")
+            return answer == "move"
+
+        if continuing and not self._run_moves_motor:
+            return None  # finish the measurement the way it was started
+        if continuing and (self.motor is None or self.active_motor_task is not None):
+            message = ("This measurement moves the TC motor, which is not ready. Wait for it, or press "
+                       "'Reconnect motor', then continue.")
+            self._append_log(f"[SCAN BLOCKED] {message}")
+            QMessageBox.warning(self, "TC motor", message)
+            return False
+        if self.motor is None:
+            return ask("TC motor not connected", "The TC motor is not connected, so it will NOT move.")
+        if self.active_motor_task is not None:
+            return ask("TC motor busy", "The TC motor is still busy. Wait for it to finish before scanning with it.")
+        try:
+            plan = MotorScanPlan(
+                start_mm=self.spn_start_val.value(), step_mm=self.spn_step_size.value(),
+                num_steps=self.spn_num_steps.value(), frames_per_step=self.spn_frames.value(),
+                move_timeout_s=MOTOR_MOVE_TIMEOUT_S,
+                drift_tolerance_mm=MOTOR_DRIFT_TOLERANCE_MM, approach_mm=MOTOR_APPROACH_MM,
+            )
+        except ValueError as exc:
+            return ask("Invalid motor scan", str(exc))
+        first, last = plan.setpoint(start_step), plan.setpoint(plan.num_steps - 1)
+        approach = plan.approach_point(start_step)
+        limits = self.motor.limits
+        problem = limits.target_problem(first) or limits.target_problem(last)
+        if problem:
+            return ask("TC motor", f"{problem}\n\nThis scan goes from {first:.4f} to {last:.4f} mm.")
+        if approach is not None and limits.target_problem(approach):
+            return ask("TC motor", f"The motor first goes {plan.approach_mm:g} mm before the first step, to "
+                                   f"{approach:.4f} mm, which is outside {limits.range_text()}. "
+                                   "Start a little further from the end.")
+        # Setpoints lie on a straight line, so the two ends and the approach
+        # point bound every step. validate_target applies the same rule as the
+        # driver (limits, plus half an encoder count of margin) without any
+        # serial I/O, so an endpoint the controller would refuse is caught here,
+        # before a measurement folder is created.
+        for value in (first, last) + ((approach,) if approach is not None else ()):
+            try:
+                self.motor.driver.validate_target(value)
+            except MotorSafetyError as exc:
+                hint = "" if self.motor.motion_enabled else " Press Disconnect, then GO, to reconnect the motor."
+                return ask("TC motor", f"{exc}{hint}")
+        here = f"{self._motor_position_mm:.4f} mm" if self._motor_position_mm is not None else "its position"
+        answer = ask(
+            "Move the TC motor?",
+            f"The TC motor will move from {here} to {first:.4f} mm "
+            + (f"(approached from {approach:.4f} mm) " if approach is not None else "")
+            + f"and step to {last:.4f} mm: {plan.num_steps - start_step} steps of "
+            f"{plan.step_mm * 1000:g} µm, settling {plan.settle_s:g} s at each.",
+            can_move=True,
+        )
+        return plan if answer else answer
+
+    def _ask_motor_scan(self, title: str, message: str, *, can_move: bool, can_stay: bool = True) -> str:
+        """Ask how to measure: ``"move"``, ``"stay"`` (labels only) or ``"cancel"`` (default)."""
+        box = QMessageBox(QMessageBox.Icon.Question if can_move else QMessageBox.Icon.Warning, title,
+                          message, parent=self)
+        if can_stay:
+            box.setInformativeText("'Record without moving' writes the positions into the files as labels only.")
+        move = box.addButton("Move and record", QMessageBox.ButtonRole.AcceptRole) if can_move else None
+        stay = box.addButton("Record without moving", QMessageBox.ButtonRole.ActionRole) if can_stay else None
+        cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if move is not None and clicked is move:
+            return "move"
+        return "stay" if stay is not None and clicked is stay else "cancel"
 
     def _resume_live_if_scan_not_started(self) -> None:
         """Restore an interrupted live view when scan preflight blocks acquisition."""
@@ -3368,7 +3599,7 @@ class CameraMainWindow(QMainWindow):
         self._paused_run_id = None
         self._current_run_id = None
         end_val = self.spn_end_val.value()
-        param_name = self.txt_scan_param.text().strip() or "Setpoint"
+        param_name = self._run_parameter_name()
         self.lbl_scan_progress.setText(
             f"Scan Progress: Completed all {self._step_count_label(total_steps)} | {param_name}: {end_val:.4f}"
         )
@@ -3446,7 +3677,7 @@ class CameraMainWindow(QMainWindow):
             # Same as a STOP: the button becomes "Continue from Step N" (same
             # folder and run id, re-records the interrupted step) or "Cut".
             # Continue still re-runs every preflight (settings fingerprint,
-            # disk space) before anything is recorded.
+            # disk space, motor READY and limits) before anything moves.
             self._paused_step = resume_step
             self._paused_run_id = self._current_run_id
             total = self.spn_num_steps.value()
@@ -3462,7 +3693,7 @@ class CameraMainWindow(QMainWindow):
         elif self._paused_step is not None and getattr(self.active_scan_task, "step_attempted", False):
             # A continued segment recorded steps and then failed in a way that
             # must not be continued: the older "Continue from" step is stale and
-            # would record saved steps twice. (If no step began, e.g. a
+            # would record saved steps twice. (If no step began, e.g. the motor
             # preflight refused, the earlier paused step is still correct.)
             self._clear_paused_scan("This measurement cannot be continued after that error")
         QMessageBox.warning(self, "Scan Execution Error", f"Scan error occurred:\n\n{err_msg}")
@@ -3640,6 +3871,9 @@ class CameraMainWindow(QMainWindow):
             self._disconnect_motor()
             event.ignore()
             return
+        self._motor_poll_timer.stop()
+        if self._motor_poll_task is not None:
+            self._motor_poll_task.wait()  # its read already ended before the motor was released
         if self._phase_dialog is not None:
             if self._phase_dialog.is_busy():
                 self._closing = True  # The dialog closes the window when its task ends.

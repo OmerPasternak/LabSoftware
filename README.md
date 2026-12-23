@@ -157,10 +157,13 @@ New scans use uncompressed HDF5 and a bounded writer queue so saving can overlap
 continuous camera acquisition. The camera stops with a `.partial` file if the
 queue fills or frame integrity fails. Gzip remains available for slower scans. The X/Y fields are
 absolute sensor coordinates (zero-based, upper endpoint excluded). Measurement
-start automatically applies and verifies those bounds; no Apply ROI click is
+start automatically applies and verifies those bounds; no Show ROI click is
 needed after editing. Invalid hardware bounds, failed readback, or insufficient
 storage still prevent acquisition.
-**Apply ROI** only zooms the display to the entered bounds. **Full Sensor** only
+**Take Measurement** asks before it starts. **Move and record** moves the TC motor
+to every step (Start and End are positions in mm between 0 and 40) and records
+there; **Record without moving** uses Start/Step only as labels.
+**Show ROI** only zooms the display to the entered bounds. **Full Sensor** only
 shows the full sensor coordinates and preserves the X/Y acquisition fields.
 Both view buttons work during measurement without changing its frozen ROI.
 Live view uses full sensor readout, so zooming out after a measurement can show

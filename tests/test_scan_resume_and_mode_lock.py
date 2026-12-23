@@ -20,7 +20,7 @@ pytest.importorskip("pytestqt")
 
 from hhg_control.camera.drivers.base_camera import ReadoutMode
 from tests.fakes.camera import MockPcoCamera
-from tests.fakes.window import connect_window
+from tests.fakes.window import allow_motor_scan, connect_window
 from hhg_control.camera.payload import combine_errors
 from hhg_control.camera.sequencer.capture_pipeline import ClosedFilePipeline, FileVerificationError
 from hhg_control.camera.sequencer.scan_manager import CameraScanManager
@@ -237,6 +237,7 @@ def test_scan_error_offers_continue_and_finishes_in_the_same_folder(qtbot, tmp_p
     window.spn_num_steps.setValue(3)
     window.spn_start_val.setValue(5.0)
     window.spn_step_size.setValue(0.01)
+    questions = allow_motor_scan(monkeypatch, window)
     fault = _fail_step(monkeypatch, 2)
 
     window._toggle_measurement_scan()
@@ -259,6 +260,8 @@ def test_scan_error_offers_continue_and_finishes_in_the_same_folder(qtbot, tmp_p
         with h5py.File(path, "r") as h5f:
             assert h5f.attrs["complete"]
             steps.append(int(h5f.attrs["step_index"]))
+            assert h5f.attrs["motor_position_before_acquisition_mm"] == pytest.approx(5.0 + 0.01 * steps[-1], abs=1e-3)
+    assert len(questions) == 2  # also asked before Continue moves the motor
     assert sorted(steps) == [0, 1, 2]  # every step exactly once, one folder, one run
 
 

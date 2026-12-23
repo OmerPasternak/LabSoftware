@@ -62,6 +62,7 @@ No uniform detector-pixel spacing is assumed. Physical harmonic orders are assig
 - Significance is the hidden `HARMONIC_SIGNIFICANCE_SIGMA = 5.0` constant.
 - Drag across x to add a missing window or replace overlapping windows.
 - Right-click a window to remove it. Check weak peaks, tails and hot-pixel artifacts.
+  Very weak single shots can still miss a line.
 - Click **Save** (or Enter on the plot), identify one labelled peak known to be
   an odd harmonic, and enter its odd order. All other orders are inferred at
   0.5-omega intervals, increasing from right to left. No per-peak number entry.

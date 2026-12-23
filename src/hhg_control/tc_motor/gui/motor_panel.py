@@ -240,6 +240,7 @@ class MotorPanel(QWidget):
         target = value if operation == "move_to" else None if position is None else position + value
         problem = limits.target_problem(target) if limits is not None and target is not None else None
         if problem:
+            self._append_log(f"ERROR: Not moved to {target:g} mm. {problem}.")
             QMessageBox.warning(self, "TC motor", problem)
             return
         self.worker.submit(operation, value, self.timeout_spin.value(), lab_settings.MOTOR_SETTLE_S)

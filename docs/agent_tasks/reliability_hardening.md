@@ -35,7 +35,7 @@ Another AI agent (Codex) wrote the code. It runs, and its offline test suite pas
    | --- | --- |
    | In-image timestamp | **Wanted.** Binary timestamp mode (BCD in the first 14 pixels of row 0). Keep it, record it, and make analysis exclude those pixels (C1). |
    | Noise filter / hot-pixel correction | Off, if the camera has it (C1). |
-   | Disconnect state | Always Rolling Shutter with a **100 ms** exposure. This is the current behaviour (`DISCONNECT_EXPOSURE_S = 0.1`), so keep it (C4). |
+   | Disconnect state | **100 ms** exposure (`DISCONNECT_EXPOSURE_S = 0.1`), shutter mode left as set. The user removed the forced Rolling Shutter on 2026-12-22; never add it back (C4). |
    | Reconnect after reboot | Waits of 3 s, 5 s and 8 s before attempts 1, 2 and 3 (C4). |
    | Frame timeouts | First frame of a recording: 30 s. Between frames: `max(1.0 s, exposure + 1.0 s)` (C3). |
    | Exposure readback window | `max(2 µs, 1e-4 × request)` (C5). |
@@ -102,7 +102,7 @@ Another AI agent (Codex) wrote the code. It runs, and its offline test suite pas
 - **What to do:**
   - Replace this with up to **3 connect attempts**: wait 3 s, try; wait 5 s, try; wait 8 s, try. That's at most 16 s in total. Log each attempt and its error.
   - Only after all 3 fail, set `state_unknown=True`, with a message that names the attempts.
-  - Keep the forced Rolling Shutter at 100 ms in `close()`. The user wants it. Make it use the same retry logic.
+  - `close()` sets 100 ms and leaves the shutter mode as set (the user's decision of 2026-12-22). Never add back a forced Rolling Shutter.
 
 **C5. Exposure is recorded from the cache, and its readback tolerance is wrong.**
 - **Where:**

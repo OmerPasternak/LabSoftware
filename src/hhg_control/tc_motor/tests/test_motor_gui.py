@@ -679,6 +679,7 @@ def test_target_or_step_to_an_end_or_past_it_shows_a_message(qtbot, motor_window
         panel.step_spin.setValue(step)
         button.click()
     assert messages == ["Choose a value between 0 and 40"] * 6
+    assert panel.log.toPlainText().count("Choose a value between 0 and 40") == 6  # refusals stay in the log
     assert not [call for call in sent if call[0].startswith("move")]
     panel.target_spin.setValue(0.05)
     panel.move_button.click()
