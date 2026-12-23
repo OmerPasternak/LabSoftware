@@ -515,7 +515,8 @@ def test_gui_reuses_plot_artists_and_frame_metadata_roi(qtbot, monkeypatch):
     assert not hasattr(window, "scale_tag")
     assert window._plot_background is not None
     assert tuple(image_artist.get_extent()) == (800, 1056, 1180, 980)
-    assert window._timestamp_artist.get_text() == "Host 12:00:00.000"
+    # Nothing is written over the picture; the frame's time stays in its metadata.
+    assert not window.axis.texts and not window.figure.texts
 
     window._update_display(np.full_like(frame, 100), meta)
     assert window._image_artist is image_artist

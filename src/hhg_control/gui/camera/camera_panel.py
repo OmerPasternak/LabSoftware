@@ -2,7 +2,7 @@
 PyQt6 Graphical User Interface for pco.edge 5.5 sCMOS Camera Control and Scan Sequencer.
 Implements top-left Go/Stop controls, horizontal widescreen layout with side control panel,
 bright, directly editable color-scale limits beside the image,
-source-labelled frame timestamps, and hardware-constrained ROI controls.
+and hardware-constrained ROI controls.
 """
 
 import sys
@@ -270,7 +270,6 @@ class CameraMainWindow(QMainWindow):
         # Matplotlib display caches
         self._image_artist = None
         self._colorbar = None
-        self._timestamp_artist = None
         self._plot_background = None
         self._roi_patch = None           # always None; only the in-progress drag is painted
         self._roi_drag_patch = None
@@ -2082,7 +2081,6 @@ class CameraMainWindow(QMainWindow):
         self._image_artist = None
         self._colorbar = None
         self.grp_color_scale.hide()
-        self._timestamp_artist = None
         self._roi_patch = None
         self._roi_drag_patch = None
         self._roi_drag_start = None
@@ -2542,7 +2540,7 @@ class CameraMainWindow(QMainWindow):
             self._blit_frame()
 
     def _blit_frame(self) -> None:
-        """Redraw only the image and timestamp over the cached plot background."""
+        """Redraw only the image and a ROI being drawn over the cached plot background."""
         if self._plot_background is None:
             return
         self.canvas.restore_region(self._plot_background)
@@ -2550,8 +2548,6 @@ class CameraMainWindow(QMainWindow):
             self.axis.draw_artist(self._image_artist)
         if self._roi_drag_patch is not None:
             self.axis.draw_artist(self._roi_drag_patch)
-        if self._timestamp_artist is not None:
-            self.axis.draw_artist(self._timestamp_artist)
         self.canvas.blit(self.axis.bbox)
 
     def _update_display(self, frame: np.ndarray, meta: Optional[dict] = None) -> None:
@@ -2643,31 +2639,6 @@ class CameraMainWindow(QMainWindow):
                 self.axis.set_aspect("auto")
                 self._set_view_limits()
                 full_draw_needed = True
-
-        # The SDK may omit sensor time; label the source instead of implying it.
-        cam_time = meta.get("camera_time_str") if meta else None
-        timestamp_source = meta.get("timestamp_source") if meta else None
-        if not cam_time:
-            cam_time = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-            timestamp_source = "host_fallback"
-        source_label = {
-            "pco_sdk": "SDK",
-            "host_fallback": "Host",
-        }.get(timestamp_source, "Time")
-        display_time = f"{source_label} {cam_time}"
-
-        if self._timestamp_artist is None:
-            self._timestamp_artist = self.axis.text(
-                0.01, 0.98, display_time,
-                transform=self.axis.transAxes,
-                fontsize=7, color="#aaaaaa",
-                fontweight="normal",
-                va="top", ha="left",
-                bbox={"facecolor": "black", "alpha": 0.25, "edgecolor": "none", "boxstyle": "round,pad=0.2"}
-            )
-            self._timestamp_artist.set_animated(True)
-        else:
-            self._timestamp_artist.set_text(display_time)
 
         if full_draw_needed:
             self.canvas.draw()
