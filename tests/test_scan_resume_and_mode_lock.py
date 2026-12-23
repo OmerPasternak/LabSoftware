@@ -261,7 +261,7 @@ def test_scan_error_offers_continue_and_finishes_in_the_same_folder(qtbot, tmp_p
             assert h5f.attrs["complete"]
             steps.append(int(h5f.attrs["step_index"]))
             assert h5f.attrs["motor_position_before_acquisition_mm"] == pytest.approx(5.0 + 0.01 * steps[-1], abs=1e-3)
-    assert len(questions) == 2  # also asked before Continue moves the motor
+    assert questions == []  # neither the start nor Continue asks before moving
     assert sorted(steps) == [0, 1, 2]  # every step exactly once, one folder, one run
 
 

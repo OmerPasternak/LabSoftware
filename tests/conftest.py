@@ -53,7 +53,8 @@ def fake_tc_motor_in_the_camera_window(request, monkeypatch):
         from tests.fakes.window import fake_scan_motor
 
         monkeypatch.setattr(panel, "create_scan_motor", fake_scan_motor)
-        # Tests about the camera alone record without moving; the window asks before every scan.
+        # Tests about the camera alone keep Start at 0, where the motor cannot go: the window
+        # then asks, and this answers "Record without moving".
         # tests/test_take_measurement_moves_the_motor.py checks the real question.
         monkeypatch.setattr(panel.CameraMainWindow, "_ask_motor_scan",
                             lambda *_args, can_stay=True, **_kwargs: "stay" if can_stay else "cancel")

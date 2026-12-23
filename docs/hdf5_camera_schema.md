@@ -186,8 +186,8 @@ One frame is copied for the existing step-completion preview. Pixels are never
 display-scaled or binned for storage. Exposure, ROI, shutter and trigger remain
 the selected, verified settings. **Record without moving** only labels the
 setpoints; it explicitly selects `execute_scan(continuous=True)`, so camera reads
-can advance ahead of the next file's metadata callback. Motor scans (**Move and
-record**) and default API calls use `continuous=False`: a new reader starts after
+can advance ahead of the next file's metadata callback. Motor scans (**Take
+Measurement**) and default API calls use `continuous=False`: a new reader starts after
 each step-start callback, preserving the required setpoint boundary. Never use continuous
 metadata mode to assign frames across a physical instrument state change.
 The camera remains connected; no constructor, reconnect or shutter reset is

@@ -14,8 +14,8 @@ One recording per program is enough to compare.
 In boxes 2 and 4, repeat LabVIEW after the new software if you can:
 without that, a brightness difference could just be laser drift.
 
-New software, Take Measurement asks about the motor:
-  boxes 1 to 3: "Record without moving"     box 4: "Move and record"
+New software, the button to press (Take Measurement moves the motor at once):
+  boxes 1 to 3: "Record without moving"     box 4: "Take Measurement"
 
 Close one program before opening the other.
 LabVIEW TC files: leave their names as they are (the motor position is in them).

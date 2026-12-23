@@ -23,15 +23,16 @@ def connect_window(qtbot, window, camera) -> None:
 
 
 def allow_motor_scan(monkeypatch, window, start_mm=5.0) -> list:
-    """Give Take Measurement a Start inside the motor's range and answer "Move and record".
+    """Give Take Measurement a Start inside the motor's range, so that it moves the motor.
 
-    Returns the list that collects the questions.
+    It must not ask then. Returns the list that collects any question (asked only
+    when the motor cannot do the scan); each one is answered with Cancel.
     """
     questions = []
 
-    def answer(_window, _title, message, *, can_move, can_stay=True):
+    def answer(_window, _title, message, *, can_stay=True):
         questions.append(message)
-        return "move" if can_move else "cancel"
+        return "cancel"
 
     monkeypatch.setattr(type(window), "_ask_motor_scan", answer)
     window.spn_start_val.setValue(start_mm)
