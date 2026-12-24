@@ -167,6 +167,29 @@ def test_full_frame_and_color_scale_fit_when_window_resizes():
         window.close()
 
 
+def test_camera_picture_uses_the_labview_colors(qtbot):
+    """The picture and its bar match colors read from a LabVIEW screenshot."""
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    window._update_display(np.zeros((216, 256), dtype=np.uint16),
+                           {"roi": (0, 0, 2560, 2160)})
+    window._set_clim(90, 2000)
+    image = window._image_artist
+    # Height on the LabVIEW bar (0 = minimum, 1 = maximum) and the pixel there.
+    # Screenshot of 2026-12-09, left bar: minimum at row 315, maximum at row 102.
+    for row, pixel in ((313, (1, 68, 215)), (290, (23, 109, 168)), (262, (49, 159, 110)),
+                       (235, (75, 207, 54)), (209, (99, 254, 1)), (182, (138, 192, 0)),
+                       (155, (177, 127, 0)), (128, (217, 63, 0)), (103, (253, 3, 0))):
+        counts = 90 + (315 - row) / (315 - 102) * (2000 - 90)
+        shown = image.to_rgba(np.array([[counts]]), bytes=True)[0, 0, :3].astype(int)
+        assert np.abs(shown - pixel).max() <= 3, (row, tuple(shown), pixel)
+    # Outside the limits LabVIEW keeps the end colors.
+    outside = image.to_rgba(np.array([[0, 65535]]), bytes=True)[0, :, :3]
+    assert outside.tolist() == [[0, 65, 220], [255, 0, 0]]
+    assert window._colorbar.cmap is image.get_cmap()
+    window.close()
+
+
 def test_gui_offers_actual_global_shutter_mode():
     """The mode selector must not present global reset as global shutter."""
     app = QApplication.instance() or QApplication([])

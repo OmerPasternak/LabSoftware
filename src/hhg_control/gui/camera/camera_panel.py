@@ -59,6 +59,7 @@ from .workers import (
     StorageDirectoryTask,
 )
 from .diagnostics import build_diagnostics_window
+from .labview_colors import LABVIEW_COLORMAP
 from .motor_axis import (
     MOTOR_APPROACH_MM,
     MOTOR_DRIFT_TOLERANCE_MM,
@@ -2600,7 +2601,7 @@ class CameraMainWindow(QMainWindow):
             # aspect="auto" ensures the image fills the entire viewport without leaving blank space
             self._image_artist = self.axis.imshow(
                 display_frame,
-                cmap="viridis",
+                cmap=LABVIEW_COLORMAP,
                 interpolation="nearest",
                 # Resample scalar pixels before color conversion: avoid allocating
                 # and resampling a larger RGBA image on the GUI event thread.
