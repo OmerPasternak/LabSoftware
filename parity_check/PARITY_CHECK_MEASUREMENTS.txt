@@ -1,21 +1,26 @@
 PARITY CHECK: LabVIEW vs new software
 
 Double-click run_parity_check.bat. In each box: add recordings, press Compare.
-Names of files and folders do not matter.
+LabVIEW: pick the header (.txt, TC scan .tcs); its .bin files are found next to it.
+New software: pick the measurement folder.
 
-  Box             Record with each program            Same in both programs
-  1. Dark         laser blocked                       exposure, ROI, number of images
-  2. HHG          normal HHG                          (3000 images is plenty)
+  Box                   Record with each program         Same in both programs
+  1. Dark               laser blocked                    exposure, shutter, rows (Y)
+  2. HHG                normal HHG                       (1000 to 3000 images)
 
-  3. TC dark      laser blocked, TC scan settings     the above, plus start, step
-  4. TC scan      TC scan (100 steps of 0.001 mm)     and number of steps
+  3. TC dark            laser blocked, TC settings       the above, plus start, step
+  4. TC scan            TC scan (100 steps of 0.001 mm)  and number of steps
+
+  5. External trigger   laser blocked, trigger running   as box 1; type the trigger rate
+
+X may differ: LabVIEW 1-2500 is compared with the same pixels of the new software.
 
 One recording per program is enough to compare.
 In boxes 2 and 4, repeat LabVIEW after the new software if you can:
 without that, a brightness difference could just be laser drift.
 
 New software: press "Take Measurement" for every box. The motor moves at once.
-  boxes 1 and 2: Steps = 1, Start = the position shown under "TC Motor"
+  boxes 1, 2, 5: Steps = 1, Start = the position shown under "TC Motor"
   boxes 3 and 4: Start, Step and Steps of the TC scan
 
 Close one program before opening the other.

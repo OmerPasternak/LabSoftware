@@ -1,15 +1,18 @@
-"""The four parts of the LabVIEW vs new-software check: find the recordings, run one part.
+"""The five parts of the LabVIEW vs new-software check: find the recordings, run one part.
 
 * ``dark``: plain-HHG darks (laser blocked).
 * ``hhg``: plain HHG, minus the darks given with it.
 * ``tc-dark``: darks taken in the TC scan mode.
 * ``tc-scan``: TC (two-colour) scans, minus the TC darks given with them.
+* ``trigger``: darks recorded with the external trigger: the dark comparison plus the trigger timing.
 
 The caller says which part the data belong to, so file and folder names do not
-matter. A recording is found by what a folder holds: LabVIEW ``.bin``/``.pic``
-images, or completed new-software ``.h5`` files (all files of one run belong
-together, by the run id stored in them). A folder can hold several recordings
-and sub-folders; picking a single file picks the recording it belongs to.
+matter. A LabVIEW recording is its header (``.txt``, or ``.tcs`` for TC scans)
+and the ``.bin`` images next to it whose names start with the header's name, as
+in ShowScanGUI; every ``.bin`` must have the size the header gives. A
+new-software recording is all ``.h5`` files of one run (by the run id stored in
+them). A folder can hold several recordings and sub-folders; picking a single
+file picks the recording it belongs to.
 
 Recording order: new software, the acquisition start stored in the first
 ``.h5`` file; LabVIEW, the modification time of its earliest image. Both
@@ -41,15 +44,18 @@ from .software_parity import (
     ParityOptions,
     _natural_key,
     _plain,
+    check_labview_files,
     default_report_folder,
     find_labview_recording,
+    labview_image_size,
     labview_recordings,
     run_parity_blocks,
 )
 
-PART_DARK, PART_HHG, PART_TC_DARK, PART_TC_SCAN = "dark", "hhg", "tc-dark", "tc-scan"
+PART_DARK, PART_HHG, PART_TC_DARK, PART_TC_SCAN, PART_TRIGGER = "dark", "hhg", "tc-dark", "tc-scan", "trigger"
+DEFAULT_TRIGGER_HZ = 1000.0  # the laser's repetition rate
 PART_TITLES = {PART_DARK: "plain HHG, dark", PART_HHG: "plain HHG", PART_TC_DARK: "TC scan, dark",
-               PART_TC_SCAN: "TC scan"}
+               PART_TC_SCAN: "TC scan", PART_TRIGGER: "external trigger, dark"}
 DARK_PART_OF = {PART_HHG: PART_DARK, PART_TC_SCAN: PART_TC_DARK}  # whose darks a part subtracts
 
 _START_TIME_ATTRS = ("acquisition_timestamp_utc_iso8601", "timestamp_utc")
@@ -66,9 +72,9 @@ class Recording:
     recorded: datetime  # UTC
     time_source: str
     header: Path | None = None  # LabVIEW .txt/.tcs
-    images: int | None = None  # new software: images saved
+    images: int | None = None  # images saved; LabVIEW: None if the header does not give the image size
     expected_images: int | None = None  # new software: images requested
-    image_size: tuple[int, int] | None = None  # (width, height), new software
+    image_size: tuple[int, int] | None = None  # (width, height); LabVIEW: from the header
 
     @property
     def name(self) -> str:
@@ -79,7 +85,9 @@ class Recording:
         if self.software == NEW:
             count = f"{self.images} images" + (f" in {len(self.files)} steps" if len(self.files) > 1 else "")
         else:
-            count = f"{len(self.files)} files"
+            suffixes = "/".join(sorted({path.suffix.lower() for path in self.files}))
+            count = f"{self.header.name if self.header else 'no header'}: {len(self.files)} {suffixes}, " \
+                + (f"{self.image_size[0]} x {self.image_size[1]} px" if self.image_size else "size not in the header")
         return f"{self.name}   ({count}, {self.recorded.astimezone():%d %b %H:%M})"
 
 
@@ -136,8 +144,15 @@ def _new_recordings(folder: Path) -> list[Recording]:
 
 
 def _labview(recording) -> Recording:
+    """The recording with the size its header gives; ``ValueError`` if an image file does not have that size."""
+    try:
+        width, height, _ = labview_image_size(recording, ParityOptions())
+    except ValueError:  # no size in the header: the new software's is used when comparing
+        size = images = None
+    else:
+        size, images = (width, height), check_labview_files(recording, width, height)
     return Recording(LABVIEW, recording.path, recording.images, _file_time(recording.images),
-                     "file time of the first image", header=recording.header)
+                     "file time of the first image", header=recording.header, images=images, image_size=size)
 
 
 def find_recordings(path: str | Path, software: str) -> list[Recording]:
@@ -239,8 +254,10 @@ def run_part(part: str, recordings: Sequence[Recording], darks: Sequence[Recordi
     if not recordings:
         raise ValueError("Choose at least one recording.")
     options = options or ParityOptions()
-    size = next((item.image_size for item in (*recordings, *darks) if item.image_size is not None), None)
-    options = replace(options, fallback_shape=options.fallback_shape or size)
+    size = next((item.image_size for item in (*recordings, *darks)
+                 if item.software == NEW and item.image_size is not None), None)
+    options = replace(options, fallback_shape=options.fallback_shape or size, trigger_rate_hz=(
+        options.trigger_rate_hz or DEFAULT_TRIGGER_HZ) if part == PART_TRIGGER else None)
     subtract = usable_darks(darks) if part in DARK_PART_OF else []
     notes = part_notes(part, recordings, darks)
     data_folders = [item.path if item.path.is_dir() else item.path.parent for item in (*recordings, *subtract)]
@@ -249,10 +266,11 @@ def run_part(part: str, recordings: Sequence[Recording], darks: Sequence[Recordi
     log(f"{PART_TITLES[part]}: {len(recordings)} recording(s)" + (f", {len(subtract)} dark(s)" if subtract else ""))
     for note in notes:
         log(f"Note: {note}")
-    blocks = make_blocks(recordings, subtract, DARK if part in (PART_DARK, PART_TC_DARK) else HHG)
+    kind = HHG if part in (PART_HHG, PART_TC_SCAN) else DARK
+    blocks = make_blocks(recordings, subtract, kind)
     if part == PART_TC_SCAN:
         from .software_parity_tc import run_tc_scan
 
         return run_tc_scan(blocks, output, options, notes=notes, log=log)
-    return run_parity_blocks(blocks, output, replace(options, focus=DARK if part != PART_HHG else HHG),
+    return run_parity_blocks(blocks, output, replace(options, focus=kind),
                              notes=notes, title=PART_TITLES[part], log=log)

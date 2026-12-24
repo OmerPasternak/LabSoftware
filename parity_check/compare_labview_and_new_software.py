@@ -1,9 +1,9 @@
 """Compare data recorded with LabVIEW and with the new software.
 
 Easiest: double-click run_parity_check.bat (this folder), or run this script
-with no arguments. A window opens with four boxes: Dark, HHG, TC dark and TC
-scan. Add recordings, press Compare, and the report opens in the browser. File
-names do not matter. What to record: PARITY_CHECK_MEASUREMENTS.txt; details:
+with no arguments. A window opens with five boxes: Dark, HHG, TC dark, TC scan
+and External trigger. Add recordings (LabVIEW: the .txt or .tcs header), press
+Compare, and the report opens in the browser. File names do not matter. What to record: PARITY_CHECK_MEASUREMENTS.txt; details:
 software_parity_verification.md. The data are only read.
 
 Without the window (each path is a folder or any file of a recording):
@@ -40,6 +40,7 @@ from parity_check.software_parity import (  # noqa: E402
 )
 from parity_check.software_parity_parts import (  # noqa: E402
     PART_TITLES,
+    PART_TRIGGER,
     find_recordings,
     interrupted_folders,
     run_part,
@@ -69,6 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="What one LabVIEW image holds: single (default), sum:N or mean:N images.")
     parser.add_argument("--labview-shape", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
                         help="LabVIEW image size in pixels, if neither the header nor the new software gives it.")
+    parser.add_argument("--labview-start", type=int, nargs=2, metavar=("X", "Y"),
+                        help="LabVIEW's first camera pixel, counted from 1. Default: the same as the new software's "
+                             "when the sizes agree, otherwise X 1 and centred in Y; checked with the darks.")
+    parser.add_argument("--trigger-rate", type=float, metavar="HZ",
+                        help="External trigger rate for --part trigger (default 1000).")
     parser.add_argument("--rows", type=int, nargs=2, metavar=("START", "STOP"),
                         help="Zero-based, half-open rows summed into each spectrum (default: all but row 0).")
     parser.add_argument("--harmonics", type=Path,
@@ -109,6 +115,8 @@ def main(argv: list[str] | None = None, window=open_window) -> int:
         options = ParityOptions(
             labview_image=LabviewImageKind.parse(args.labview_image),
             labview_shape=tuple(args.labview_shape) if args.labview_shape else None,
+            labview_start=tuple(args.labview_start) if args.labview_start else None,
+            trigger_rate_hz=args.trigger_rate if args.part == PART_TRIGGER else None,
             rows=tuple(args.rows) if args.rows else None,
             harmonics_path=args.harmonics,
             saturation_adu=args.saturation_adu,

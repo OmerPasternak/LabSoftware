@@ -1,11 +1,12 @@
 """Point-and-click window for the LabVIEW vs new-software check.
 
-Four boxes, one per part: plain-HHG dark, plain HHG, TC dark, TC scan. In each
-box the user adds LabVIEW recordings on the left and new-software recordings
-on the right, by folder or by picking a file, and presses Compare. The list
-shows exactly what will be compared; file names do not matter. The HHG and TC
-scan boxes subtract the darks listed in the box to their left, if both
-programs have one there.
+Five boxes, one per part: plain-HHG dark, plain HHG, TC dark, TC scan, and a
+dark with the external trigger. In each box the user adds LabVIEW recordings on
+the left (by their header; the ``.bin`` images are found next to it) and
+new-software recordings on the right, and presses Compare. The list shows
+exactly what will be compared; file names do not matter. The HHG and TC scan
+boxes subtract the darks listed in the box to their left, if both programs have
+one there.
 
 The window only reads saved files. The work is done by
 ``parity_check.software_parity_parts`` in a background thread;
@@ -21,15 +22,16 @@ from pathlib import Path
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QListWidget, QListWidgetItem, QMainWindow, QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QDoubleSpinBox, QListWidget, QListWidgetItem, QMainWindow, QPlainTextEdit, QPushButton, QScrollArea,
+    QSpinBox, QVBoxLayout, QWidget,
 )
 
 from .software_parity import (
     DIFFERENT, FAIL, LABVIEW, NEW, PASS, SOFTWARE_NAMES, LabviewImageKind, ParityOptions,
 )
 from .software_parity_parts import (
-    DARK_PART_OF, PART_DARK, PART_HHG, PART_TC_DARK, PART_TC_SCAN, Recording, find_recordings, interrupted_folders,
-    run_part, usable_darks,
+    DARK_PART_OF, DEFAULT_TRIGGER_HZ, PART_DARK, PART_HHG, PART_TC_DARK, PART_TC_SCAN, PART_TRIGGER, Recording,
+    find_recordings, interrupted_folders, run_part, usable_darks,
 )
 
 BOXES = (  # part, title, hint, grid row, grid column
@@ -37,8 +39,11 @@ BOXES = (  # part, title, hint, grid row, grid column
     (PART_HHG, "2. HHG", "Normal HHG", 0, 1),
     (PART_TC_DARK, "3. TC dark", "Laser blocked, TC scan settings", 1, 0),
     (PART_TC_SCAN, "4. TC scan", "Same start, step and number of steps in both programs", 1, 1),
+    (PART_TRIGGER, "5. External trigger", "Laser blocked, trigger signal running. Compared like box 1, plus: did "
+                                          "every trigger give one image?", 2, 0),
 )
-FILE_FILTERS = {LABVIEW: "LabVIEW recording (*.txt *.tcs *.bin *.pic)", NEW: "New-software recording (*.h5)"}
+FILE_FILTERS = {LABVIEW: "LabVIEW header (*.txt *.tcs);;LabVIEW image (*.bin *.pic)",
+                NEW: "New-software recording (*.h5)"}
 VERDICT_COLORS = {PASS: "#dff3e0", DIFFERENT: "#f9d6d5", FAIL: "#f9d6d5"}
 OTHER_VERDICT_COLOR = "#fdf0c8"
 
@@ -72,7 +77,7 @@ class CompareTask(QThread):
         except Exception as exc:  # shown to the user; the data are only read
             self.failed.emit(str(exc) or type(exc).__name__)
         else:
-            self.done.emit({key: results[key] for key in ("overall", "output_dir", "report_html")})
+            self.done.emit({key: results[key] for key in ("overall", "scope", "output_dir", "report_html")})
 
 
 class RecordingList(QWidget):
@@ -90,20 +95,24 @@ class RecordingList(QWidget):
         layout.addWidget(QLabel(f"<b>{SOFTWARE_NAMES[software]}</b>"))
         self.list = QListWidget()
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.list.setMinimumHeight(64)
+        self.list.setMinimumHeight(44)
         layout.addWidget(self.list)
         buttons = QHBoxLayout()
         self.btn_folder = QPushButton("Add folder…")
         self.btn_folder.setToolTip("Adds every recording in the folder and its sub-folders.")
-        self.btn_file = QPushButton("Add file…")
-        self.btn_file.setToolTip("Pick any file of a recording to add only that recording.")
+        labview = software == LABVIEW
+        self.btn_file = QPushButton("Add header…" if labview else "Add file…")
+        self.btn_file.setToolTip("Pick the recording's .txt header (.tcs for a TC scan). Its .bin files are found "
+                                 "next to it and checked against the size in the header." if labview else
+                                 "Pick any .h5 file of a recording to add only that recording.")
         self.btn_remove = QPushButton("Remove")
         self.btn_remove.setToolTip("Removes the selected recordings from the list (or all, if none is selected). "
                                    "The files stay where they are.")
         self.btn_folder.clicked.connect(self.add_folder)
         self.btn_file.clicked.connect(self.add_files)
         self.btn_remove.clicked.connect(self.remove)
-        for button in (self.btn_folder, self.btn_file, self.btn_remove):
+        order = (self.btn_file, self.btn_folder) if labview else (self.btn_folder, self.btn_file)
+        for button in (*order, self.btn_remove):
             buttons.addWidget(button)
         layout.addLayout(buttons)
 
@@ -162,7 +171,10 @@ class PartBox(QGroupBox):
         self.part = part
         self.report: Path | None = None
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(hint))
+        top = QHBoxLayout()
+        top.addWidget(QLabel(hint))
+        top.addStretch(1)
+        layout.addLayout(top)
         columns = QHBoxLayout()
         self.lists = {software: RecordingList(software) for software in (LABVIEW, NEW)}
         for widget in self.lists.values():
@@ -173,6 +185,14 @@ class PartBox(QGroupBox):
         self.chk_darks.setChecked(True)
         self.chk_darks.setVisible(part in DARK_PART_OF)
         layout.addWidget(self.chk_darks)
+        self.spn_rate = QDoubleSpinBox()  # shown only in the external-trigger box
+        if part == PART_TRIGGER:
+            self.spn_rate.setRange(0.1, 100_000.0)
+            self.spn_rate.setDecimals(1)
+            self.spn_rate.setValue(DEFAULT_TRIGGER_HZ)
+            self.spn_rate.setSuffix(" Hz")
+            top.addWidget(QLabel("Trigger rate"))
+            top.addWidget(self.spn_rate)
         row = QHBoxLayout()
         self.btn_compare = QPushButton("Compare")
         self.btn_compare.setStyleSheet("font-weight: bold; padding: 6px;")
@@ -204,14 +224,17 @@ class PartBox(QGroupBox):
 
 
 class ParityWindow(QMainWindow):
-    """The four boxes, the one setting they share, and a log."""
+    """The five boxes, the one setting they share, and a log."""
 
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("LabVIEW vs new software")
         self.task: CompareTask | None = None
         central = QWidget()
-        self.setCentralWidget(central)
+        scroll = QScrollArea()  # so that nothing is out of reach on a small screen
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(central)
+        self.setCentralWidget(scroll)
         layout = QVBoxLayout(central)
 
         setting = QHBoxLayout()
@@ -240,14 +263,14 @@ class ParityWindow(QMainWindow):
                 widget.message.connect(self.log)
                 widget.changed.connect(self.refresh_darks)
             self.boxes[part] = box
-            grid.addWidget(box, row, column)
+            grid.addWidget(box, row, column, 1, 2 if part == PART_TRIGGER else 1)
         layout.addLayout(grid, 1)
 
         bottom = QHBoxLayout()
         self.txt_log = QPlainTextEdit()
         self.txt_log.setReadOnly(True)
         self.txt_log.setMaximumBlockCount(2000)
-        self.txt_log.setFixedHeight(110)
+        self.txt_log.setFixedHeight(90)
         self.btn_stop = QPushButton("Stop")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.stop)
@@ -255,7 +278,7 @@ class ParityWindow(QMainWindow):
         bottom.addWidget(self.btn_stop)
         layout.addLayout(bottom)
         self.refresh_darks()
-        self.resize(1120, 760)
+        self.resize(1160, 800)
 
     # The browser call is a method so that tests can replace it.
     def show_report(self, path: Path | None) -> None:
@@ -277,7 +300,8 @@ class ParityWindow(QMainWindow):
 
     def options(self) -> ParityOptions:
         mode = self.cmb_image.currentData()
-        return ParityOptions(labview_image=LabviewImageKind(mode, 1 if mode == "single" else self.spn_images.value()))
+        return ParityOptions(labview_image=LabviewImageKind(mode, 1 if mode == "single" else self.spn_images.value()),
+                             trigger_rate_hz=self.boxes[PART_TRIGGER].spn_rate.value())
 
     def start(self, part: str) -> None:
         if self.task is not None:
@@ -305,7 +329,10 @@ class ParityWindow(QMainWindow):
     def finished(self, box: PartBox, results: dict) -> None:
         box.report = Path(results["report_html"])
         box.btn_report.setEnabled(True)
-        box.set_verdict(results["overall"], VERDICT_COLORS.get(results["overall"], OTHER_VERDICT_COLOR))
+        text = results["overall"] + (f" ({results['scope']})" if results["scope"] else "")
+        color = OTHER_VERDICT_COLOR if results["scope"] and results["overall"] == PASS \
+            else VERDICT_COLORS.get(results["overall"], OTHER_VERDICT_COLOR)
+        box.set_verdict(text, color)
         self.show_report(box.report)
 
     def stopped(self, box: PartBox, text: str) -> None:

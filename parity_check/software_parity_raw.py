@@ -19,7 +19,10 @@ section comes first in the report, before any verdict that needs statistics:
 Row 0 holds the camera timestamp, so sums, averages and extremes leave it out;
 the pictures of the first image show it as saved. Pixel positions in the
 tables count from 1 and are given as (x, y), as MATLAB indexes the arrays it
-reads from both file formats. Units: ADU (camera counts), pixels.
+reads from both file formats. If the programs saved different parts of the
+sensor, only the pixels both have are shown (``Block.crop``), and positions
+count from the first of those; the MATLAB lines give the position in the file.
+Units: ADU (camera counts), pixels.
 """
 
 from __future__ import annotations
@@ -139,7 +142,7 @@ def _glance_lines(summaries: list[BlockSummary], kind: str) -> list[str]:
         group = groups.get(software)
         if not group:
             return "-"
-        sizes = sorted({f"{s.image_shape[1]} x {s.image_shape[0]}" for s in group})
+        sizes = sorted({f"{s.saved_shape[1]} x {s.saved_shape[0]}" for s in group})
         return f"{' + '.join(str(s.images) for s in group)} images, {', '.join(sizes)} px"
 
     lines = [f"### {KIND_NAMES[kind]}", "",
@@ -178,13 +181,15 @@ def _hand_check_lines(summaries: list[BlockSummary]) -> list[str]:
         positions = _check_positions(summaries, kind)
         for software, group in groups.items():
             s = group[0]
+            top, left = s.block.origin  # the same camera pixel sits elsewhere in a file that holds more of them
             cells = []
             for y, x in positions:
                 inside = y < s.image_shape[0] and x < s.image_shape[1]
+                y, x = y + top, x + left
                 cells.append(f"{int(s.first_frame[y, x])} at ({x + 1}, {y + 1})" if inside else "-")
             lines.append(f"| {_name(s)} | " + " | ".join(cells) + " |")
-            y, x = positions[1]
-            height, width = s.image_shape
+            y, x = positions[1][0] + top, positions[1][1] + left
+            height, width = s.saved_shape
             path = s.files[0].replace("'", "''")
             if software == NEW:
                 commands.append(f"h5read('{path}', '/images', [{x + 1} {y + 1} 1], [1 1 1])")
@@ -396,11 +401,14 @@ def write_raw_arrays(summaries: list[BlockSummary], path: Path) -> None:
     with h5py.File(filesystem_path(path), "x") as h5:
         h5.attrs["description"] = ("Raw look of the parity report. first_image: first image as saved. "
                                    "average_image: plain average of all images. counts_by_column: rows summed, "
-                                   "averaged over images. counts_per_image: total counts of every image.")
+                                   "averaged over images. counts_per_image: total counts of every image. All but "
+                                   "first_image hold only the pixels both programs saved; first_compared_pixel_xy "
+                                   "is the first of them in the file, counted from 1.")
         for s in summaries:
             group = h5.create_group(f"block_{s.block.order:02d}_{s.block.software}_{s.block.kind}")
             group.attrs["source_path"] = str(s.block.path)
             group.attrs["units"] = "ADU"
+            group.attrs["first_compared_pixel_xy"] = [s.block.origin[1] + 1, s.block.origin[0] + 1]
             group.create_dataset("first_image", data=s.first_frame)
             group.create_dataset("average_image", data=s.mean_image)
             group.create_dataset("counts_by_column", data=s.spectra.mean(axis=0, dtype=np.float64))
@@ -412,7 +420,8 @@ def raw_look_lines(summaries: list[BlockSummary], figures: list[str]) -> list[st
     lines = ["## Raw look", "",
              "Straight from the files: nothing subtracted, normalized, smoothed or lined up. LabVIEW is on the "
              "left, the new software on the right, with the same axes. Row 1 (camera timestamp) is left out of "
-             "the numbers.", ""]
+             "the numbers." + (" Only the camera pixels that both programs saved are shown."
+                               if any(s.block.crop is not None for s in summaries) else ""), ""]
     for kind in (DARK, HHG):
         lines += _glance_lines(summaries, kind)
     lines += [f"![{name}](figures/{name})" for name in figures] + [""]

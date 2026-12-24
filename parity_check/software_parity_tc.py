@@ -63,10 +63,12 @@ from .software_parity import (
     _plain,
     _resolve_rows,
     align_profiles,
+    check_labview_files,
     check_report_folder,
     detect_harmonic_windows,
     find_labview_recording,
     interrupted_files,
+    labview_files_check,
     labview_image_size,
     read_labview_file,
     subtracted_dark_problems,
@@ -91,7 +93,8 @@ class ScanSummary:
     readback_mm: np.ndarray | None  # new software: position read just before each recording
     direction: int  # +1 or -1: how the position changed with time; 0 if unknown
     images_per_step: list[int]
-    image_shape: tuple[int, int]
+    image_shape: tuple[int, int]  # rows x columns compared
+    saved_shape: tuple[int, int]  # rows x columns in the files
     spectra: np.ndarray  # [position, x]: rows summed, average image of that position
     first_image: np.ndarray  # average image at the first position
     first_frame: np.ndarray  # first image in the first file, exactly as saved
@@ -164,6 +167,7 @@ def _read_labview_scan(block: Block, options: ParityOptions, tick) -> ScanSummar
     recording = LabviewRecording(block.path, block.header, block.files) if block.files \
         else find_labview_recording(block.path)
     width, height, note = labview_image_size(recording, options)
+    total_images = check_labview_files(recording, width, height)
     images = list(recording.images)
     header_stem = recording.header.stem if recording.header is not None else ""
     positions, source = positions_from_names([image.stem for image in images], header_stem)
@@ -171,24 +175,25 @@ def _read_labview_scan(block: Block, options: ParityOptions, tick) -> ScanSummar
     if positions is not None:
         order = np.argsort(positions)
         images, positions, times = [images[i] for i in order], positions[order], times[order]
-    rows = _resolve_rows(options.rows, height)
-    spectra, counts, total, first_image, first_frame = [], [], np.zeros((height, width)), None, None
+    spectra, counts, total, first_image, first_frame = [], [], 0.0, None, None
     low, high = math.inf, -math.inf
     for index, path in enumerate(images):
         tick(f"{block.name}: position {index + 1} of {len(images)}")
-        data = read_labview_file(path, width, height)
+        saved = read_labview_file(path, width, height)
+        data = block.compared_part(saved)
         image = data.mean(axis=0, dtype=np.float64)
         if first_image is None:
-            first_image, first_frame = image, data[0]
+            first_image, first_frame = image, saved[0]
+            rows = _resolve_rows(options.rows, image.shape[0])
         spectra.append(image[rows[0]:rows[1]].sum(axis=0))
         counts.append(len(data))
         total += image
-        picture = data[:, 1:] if height > 1 else data
+        picture = data[:, 1:] if data.shape[1] > 1 else data
         low, high = min(low, float(picture.min())), max(high, float(picture.max()))
     return ScanSummary(
-        block, positions, source, None, _direction(positions, times), counts, (height, width), np.stack(spectra),
-        first_image, first_frame, total / len(images), low, high, [str(path) for path in images],
-        {"image_width_px": width, "image_height_px": height,
+        block, positions, source, None, _direction(positions, times), counts, first_image.shape, (height, width),
+        np.stack(spectra), first_image, first_frame, total / len(images), low, high, [str(path) for path in images],
+        {"image_width_px": width, "image_height_px": height, "image_files": len(images), "images": total_images,
          "header_file": str(recording.header) if recording.header else "none"},
         notes=[note] if note else [])
 
@@ -230,16 +235,19 @@ def _read_new_scan(block: Block, options: ParityOptions, tick) -> ScanSummary:
             if key in meta and settings.setdefault(key, _plain(meta[key])) != _plain(meta[key]):
                 problems.append(f"step {index + 1}: {key} differs from the other steps")
         frames, summed, counters, times = 0, None, [], []
-        for batch in iter_scan_step_frames(path, batch_size=options.batch_size):
+        for saved in iter_scan_step_frames(path, batch_size=options.batch_size):
+            batch = block.compared_part(saved)
             if first_frame is None:
-                first_frame = np.array(batch[0], copy=True)
+                first_frame, saved_shape = np.array(saved[0], copy=True), saved.shape[1:]
+            elif saved.shape[1:] != saved_shape:
+                raise ValueError(f"{path.name}: image size changes inside the scan.")
             part = batch.sum(axis=0, dtype=np.float64)
             summed = part if summed is None else summed + part
             frames += len(batch)
             picture = batch[:, 1:] if batch.shape[1] > 1 else batch
             low, high = min(low, float(picture.min())), max(high, float(picture.max()))
-            if batch.shape[2] >= TIMESTAMP_PIXELS:
-                for frame in batch:
+            if saved.shape[2] >= TIMESTAMP_PIXELS:
+                for frame in saved:
                     decoded = decode_bcd_timestamp(frame[0, :TIMESTAMP_PIXELS])
                     if decoded is not None:
                         counters.append(decoded[0])
@@ -249,8 +257,6 @@ def _read_new_scan(block: Block, options: ParityOptions, tick) -> ScanSummary:
         image = summed / frames
         if total is None:
             total, first_image = np.zeros_like(image), image
-        elif image.shape != total.shape:
-            raise ValueError(f"{path.name}: image size changes inside the scan.")
         total += image
         rows = _resolve_rows(options.rows, image.shape[0])
         spectra.append(image[rows[0]:rows[1]].sum(axis=0))
@@ -266,8 +272,8 @@ def _read_new_scan(block: Block, options: ParityOptions, tick) -> ScanSummary:
         if bad:
             problems.append(f"step {index + 1}: {bad} missing, repeated or reordered image(s) by camera counter")
     names = [str(path) for _, (path, _) in numbered]
-    return ScanSummary(block, positions, source, readback, direction, counts, total.shape, np.stack(spectra), first_image,
-                       first_frame, total / len(steps), low, high, names, settings, problems,
+    return ScanSummary(block, positions, source, readback, direction, counts, total.shape, saved_shape,
+                       np.stack(spectra), first_image, first_frame, total / len(steps), low, high, names, settings, problems,
                        counters_checked=checked == len(steps),
                        arrival_tolerance_mm=float(_plain(steps[0][1].get("motor_arrival_tolerance_mm", 0.0))))
 
@@ -412,12 +418,14 @@ def _corrected_spectra(scan: ScanSummary, darks: dict[str, np.ndarray], alignmen
 
 def compare_scans(scans: list[ScanSummary], options: ParityOptions,
                   darks: dict[str, np.ndarray] | None = None,
-                  dark_problems: list[str] | None = None) -> dict[str, Any]:
+                  dark_problems: list[str] | None = None,
+                  area_checks: list[dict[str, str]] | None = None) -> dict[str, Any]:
     """Every check on the scans.
 
     ``darks`` are the programs' dark counts per column (both or none);
     ``dark_problems`` says why the given darks do not fit the scans, and is
-    None when no darks were given.
+    None when no darks were given. ``area_checks`` say which camera pixels
+    are compared, from ``software_parity_area.match_areas``.
     """
     darks = darks or {}
     checks: list[dict[str, str]] = []
@@ -431,6 +439,9 @@ def compare_scans(scans: list[ScanSummary], options: ParityOptions,
     first = groups[LABVIEW][0] if both else scans[0]
 
     # Files and motor of each program on its own
+    files_check = labview_files_check(scans)
+    if files_check is not None:
+        checks.append(files_check)
     for software, group in groups.items():
         if not group:
             continue
@@ -461,8 +472,11 @@ def compare_scans(scans: list[ScanSummary], options: ParityOptions,
     if both:
         shapes = {software: sorted({s.image_shape for s in group}) for software, group in groups.items()}
         same_shape = len(shapes[LABVIEW]) == 1 and shapes[LABVIEW] == shapes[NEW]
-        add_check("Image size", PASS if same_shape else FAIL,
-                  f"LabVIEW {shapes[LABVIEW]}, new software {shapes[NEW]} (rows, columns)")
+        if area_checks:
+            checks.extend(area_checks)
+        else:
+            add_check("Image size", PASS if same_shape else FAIL,
+                      f"LabVIEW {shapes[LABVIEW]}, new software {shapes[NEW]} (rows, columns)")
         if any(s.positions_mm is None for s in scans):
             steps = {s.name: len(s.spectra) for s in scans}
             if len(set(steps.values())) > 1:
@@ -739,7 +753,7 @@ def _glance_lines(scans: list[ScanSummary]) -> list[str]:
     for label, show in (
             ("Motor positions", positions), ("Images per position", images),
             ("Scan direction", lambda s: {1: "up", -1: "down", 0: "unknown"}[s.direction]),
-            ("Image size (px)", lambda s: f"{s.image_shape[1]} x {s.image_shape[0]}"),
+            ("Image size as saved (px)", lambda s: f"{s.saved_shape[1]} x {s.saved_shape[0]}"),
             ("Average pixel (ADU)", lambda s: _show(float(body(s).mean()))),
             ("Darkest pixel (ADU)", lambda s: _show(s.min_value)),
             ("Brightest pixel (ADU)", lambda s: _show(s.max_value)),
@@ -754,11 +768,14 @@ def _glance_lines(scans: list[ScanSummary]) -> list[str]:
 def _write_arrays(scans: list[ScanSummary], path: Path) -> None:
     with h5py.File(filesystem_path(path), "x") as h5:
         h5.attrs["description"] = ("Raw look of the TC scan report. counts_by_column: rows summed, average image of "
-                                   "each motor position. first_image: first image as saved.")
+                                   "each motor position. first_image: first image as saved. All but first_image hold "
+                                   "only the pixels both programs saved; first_compared_pixel_xy is the first of "
+                                   "them in the file, counted from 1.")
         for s in scans:
             group = h5.create_group(f"scan_{s.block.order:02d}_{s.block.software}")
             group.attrs["source_path"] = str(s.block.path)
             group.attrs["units"] = "ADU"
+            group.attrs["first_compared_pixel_xy"] = [s.block.origin[1] + 1, s.block.origin[0] + 1]
             if s.positions_mm is not None:
                 group.create_dataset("motor_position_mm", data=s.positions_mm)
             group.create_dataset("counts_by_column", data=s.spectra)
@@ -820,9 +837,13 @@ def run_tc_scan(blocks: list[Block], output_dir: str | Path, options: ParityOpti
     options = options or ParityOptions()
     output = Path(output_dir)
     check_report_folder(output, [block.data_folder for block in blocks])
+    from .software_parity_area import match_areas  # it needs software_parity, like this module
+
+    area = match_areas(blocks, options, [block for block in blocks if block.kind != DARK], log)
+    notes = [*(notes or []), *([area.note] if area.note else [])]
     scans = []
     dark_summaries = []
-    for block in blocks:
+    for block in area.blocks:
         log(f"Reading {block.name.replace(' hhg', ' TC scan')}: {block.path}")
         if block.kind == DARK:
             dark_summaries.append(summarize_block(block, ParityOptions(
@@ -839,11 +860,11 @@ def run_tc_scan(blocks: list[Block], output_dir: str | Path, options: ParityOpti
             if columns:
                 darks[software] = np.mean(columns, axis=0)
     log("Comparing ...")
-    results = compare_scans(scans, options, darks if len(darks) == 2 else None, dark_problems)
+    results = compare_scans(scans, options, darks if len(darks) == 2 else None, dark_problems, area.checks)
     filesystem_path(output).mkdir(parents=True, exist_ok=True)
     raw_figures, figures = _write_figures(scans, results, output / "figures") if options.make_figures else ([], [])
     _write_arrays(scans, output / "raw_look.h5")
-    report = _markdown(scans, results, options, list(notes or []), raw_figures, figures)
+    report = _markdown(scans, results, options, notes, raw_figures, figures)
     write_report_pages(output, report, f"TC scan: {results['overall']}")
     stored = {key: value for key, value in results.items() if key != "curves"}
     stored["notes"] = notes

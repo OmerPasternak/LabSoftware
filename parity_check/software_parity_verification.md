@@ -2,8 +2,9 @@
 
 This checks that the new acquisition software gives the same data as the
 legacy LabVIEW program, for plain HHG and for TC (two-colour) scans. The same
-light is recorded with both programs and compared in four separate parts, each
-with its own report: **Dark**, **HHG**, **TC dark** and **TC scan**.
+light is recorded with both programs and compared in five separate parts, each
+with its own report: **Dark**, **HHG**, **TC dark**, **TC scan** and
+**External trigger**.
 
 Everything here only reads the saved files. It never changes them, and it
 never moves the motor.
@@ -70,7 +71,7 @@ Fill this in for **both** programs. Every line must be the same.
 | Setting | LabVIEW | New software |
 | --- | --- | --- |
 | Exposure time | | |
-| ROI (x0, y0, x1, y1), same pixels | | |
+| ROI (x0, y0, x1, y1), same rows; X may differ (see "Different picture sizes") | | |
 | Pixel rate / readout mode | | |
 | Trigger mode and source | | |
 | Timestamp mode (binary) | | |
@@ -98,6 +99,7 @@ every time and note how long it takes.
 | TC dark | 1 per program, with the TC scan settings | as Dark, in the TC scan mode |
 | **TC scan, minimum** | 1 scan per program | motor positions, scan direction, oscillation period |
 | **TC scan, recommended** | LabVIEW, new, LabVIEW again | also oscillation depth and shift along the motor axis |
+| External trigger | 1 dark per program with the trigger signal running | whether every trigger gave exactly one image, and the jitter |
 | Tight limits | 4 darks and 8 HHG, LabVIEW, new, new, LabVIEW, ... (12) | drift fitted and removed; smallest intervals |
 
 Darks: laser blocked, everything else as for HHG. Their order does not matter.
@@ -143,10 +145,12 @@ Double-click `run_parity_check.bat` in the `parity_check` folder. A window opens
 with one box per part. In each box:
 
 1. Add the LabVIEW recordings on the left and the new-software recordings on
-   the right. **Add folder** adds every recording in the folder and its
-   sub-folders; **Add file** adds the one recording that file belongs to (as
-   picking the `.txt` or `.tcs` in ShowScanGUI). The list shows exactly what
-   will be compared; **Remove** takes entries off the list.
+   the right. For LabVIEW, **Add header** takes the `.txt` (or `.tcs`) as in
+   ShowScanGUI: the `.bin` files next to it whose names start with the header's
+   name are read, and refused if one does not have the size the header gives.
+   **Add folder** adds every recording in the folder and its sub-folders, and
+   **Add file** the one recording an `.h5` file belongs to. The list shows
+   exactly what will be compared; **Remove** takes entries off the list.
 2. Press **Compare**. The report opens in the browser. With recordings from
    one program only, the button says **Show raw look** and nothing is compared.
 
@@ -161,7 +165,7 @@ The same from PowerShell, with options:
 ```
 
 Each path is a folder or any file of a recording. `--part` is `dark`, `hhg`,
-`tc-dark` or `tc-scan`.
+`tc-dark`, `tc-scan` or `trigger`.
 
 - `--labview-image`: what one LabVIEW image holds (part A, step 2). If the
   LabVIEW dark level comes out a whole multiple of the new one, the report
@@ -173,6 +177,9 @@ Each path is a folder or any file of a recording. `--part` is `dark`, `hhg`,
 - `--rows START STOP`: the rows summed into each spectrum (zero-based,
   half-open). The default is all rows except row 0, which holds the timestamp.
 - `--labview-shape WIDTH HEIGHT`: only if the `.txt` header cannot be read.
+- `--labview-start X Y`: LabVIEW's first camera pixel, counted from 1; normally
+  found by itself (see "Different picture sizes").
+- `--trigger-rate HZ`: the trigger rate for `--part trigger` (default 1000).
 - `--no-drift-model`: compare plain means (not recommended).
 
 The report goes to a new folder `parity_report_<part>_<UTC time>` next to the
@@ -190,6 +197,22 @@ data:
 Notes about the recordings (no dark from one program, HHG not interleaved)
 appear at the top of the report. The exit code is 0 for PASS, 2 for DIFFERENT
 or FAIL, 3 for INCONCLUSIVE or NOT COMPARED, and 1 for an error.
+
+## Different picture sizes
+
+The programs may read different parts of the sensor, for example LabVIEW X 1 to
+2500 and the new software all 2560 columns. Only the camera pixels that both
+saved are compared, and the report says which.
+
+The new software stores its ROI in every file; LabVIEW's header gives only the
+size. LabVIEW's picture is first assumed to start at X 1, with its rows centred
+on the new software's. A dark from each program then checks this: every pixel
+has its own small offset, so the two average darks fit together at one place
+only. If that is another place, it is used and reported. For HHG and TC scans,
+the darks in the box to the left are used.
+
+Pictures of the same size but from other camera pixels are reported as FAIL,
+because then one program did not read the ROI you set.
 
 ## What the raw look shows
 
@@ -214,7 +237,9 @@ files.
 
 | Check | How | Catches |
 | --- | --- | --- |
-| Image size | rows × columns per program | different ROI or binning |
+| LabVIEW header and image files | every `.bin` has the size the header gives | a wrong header, incomplete files |
+| Image size | rows × columns per program; if they differ, the common pixels are compared (INFO) | different ROI or binning |
+| Same camera pixels | the per-pixel dark pattern of both programs | a ROI that is off by a few pixels |
 | Darks fit (HHG, TC scan) | the darks to subtract: complete, no lost images, same image size, exposure, ROI, pixel rate and readout as the light recordings | a wrong or damaged dark |
 | Orientation and position (HHG) | best flip and shift between mean spectra (x and y) | mirrored, transposed or shifted images |
 | Orientation (dark fixed pattern) | correlation of the per-pixel dark maps as saved vs flipped | mirrored images, even without light |
@@ -243,7 +268,20 @@ TC scans have the image-size and orientation checks above, and:
 | Oscillation depth | amplitude / mean of the same fit | recording before the motor settled, images saved at the wrong step |
 | Shift along the motor axis | position of the maximum, relative to the first LabVIEW scan | motor offset, backlash |
 
-The period, depth and shift do not depend on whether a LabVIEW image is a
+External trigger has all dark checks, and:
+
+| Check | How | Catches |
+| --- | --- | --- |
+| Recorded with external trigger (new software) | trigger mode in the files | a free-running recording |
+| One image per trigger | time between images (camera clock) against the trigger period; gaps of 2, 3, ... periods are missed triggers | missed triggers, a camera that runs on its own, exposure plus readout longer than the period |
+| Trigger jitter | scatter of the time between images: at most 1.5 × LabVIEW's plus 2 µs | unsteady triggering |
+
+It needs the camera's binary timestamp in the images. Without it LabVIEW's
+timing is NOT CHECKED, and the verdict says so. It cannot show when the
+exposure opens relative to the laser pulse; that needs an oscilloscope
+(`docs/external_trigger_validation.md`).
+
+The period, depth and shift of TC scans do not depend on whether a LabVIEW image is a
 single image, a sum or an average. If no motor position can be read from
 LabVIEW's file names, the scans are compared by step number.
 
