@@ -359,11 +359,16 @@ def test_triggered_tab_refuses_without_a_disk_test_and_runs_with_one(qtbot, tmp_
     tabs.chk_soak.setChecked(False)
     tabs.btn_triggered.click()
     assert shown and "Run the disk speed test first" in shown[-1] and window.active_scan_task is None
+    # A real disk test, but with a fixed speed: on a busy PC the measured one can drop below
+    # the 31 MB/s that 40 rows need, and the sweep then rightly stops at the first height.
+    summary = disk_speed._summary
+    monkeypatch.setattr(disk_speed, "_summary", lambda *args: {**summary(*args), "sustained_mb_s": 5000.0})
     disk_speed.run_disk_speed_test(tmp_path, 2**20, roi=(800, 1052, 1056, 1108), chunk_bytes=64 * 2**10)
     roi_before, trigger_before = camera.get_roi(), camera.get_trigger_mode()
     tabs.btn_triggered.click()
     assert not tabs.btn_triggered.isEnabled()
-    qtbot.waitUntil(lambda: window.active_scan_task is None
+    # The button has its own handler for the worker's end, which can run a moment after the window's.
+    qtbot.waitUntil(lambda: window.active_scan_task is None and tabs.btn_triggered.isEnabled()
                     and "Triggered ROI test complete" in dialog.lbl_result.text(), timeout=60000)
     assert tabs.triggered_table.rowCount() == 2
     assert [tabs.triggered_table.item(i, 0).text() for i in range(2)] == ["40", "60"]
