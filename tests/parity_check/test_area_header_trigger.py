@@ -282,13 +282,17 @@ def _times(periods, seed: int, jitter_us: float = 1.0) -> np.ndarray:
     return np.rint(times + np.random.default_rng(seed).normal(0, jitter_us, len(times))).astype(np.int64) + 100
 
 
-def test_one_image_per_trigger_in_both_programs_passes(tmp_path):
+FOLLOWS_LABVIEW, FOLLOWS_NEW = "Follows the trigger (LabVIEW)", "Follows the trigger (New software)"
+
+
+def test_an_image_on_every_trigger_in_both_programs_passes(tmp_path):
     ones = np.ones(FRAMES - 1)
     results = _triggered(tmp_path, {"times_us": _times(ones, 1)}, {"times_us": _times(ones, 2)}, make_figures=True)
     assert results["overall"] == parity.PASS and results["scope"] == "", _failing(results)
-    for name in ("One image per trigger (LabVIEW)", "One image per trigger (New software)", "Trigger jitter",
+    for name in (FOLLOWS_LABVIEW, FOLLOWS_NEW, "Trigger jitter",
                  "Recorded with external trigger (New software)", "Dark map, pixel by pixel"):
         assert _check(results, name)["verdict"] == parity.PASS
+    assert "no trigger skipped" in _check(results, FOLLOWS_NEW)["detail"]
     output = Path(results["output_dir"])
     assert output.name.startswith("parity_report_trigger_")
     page = (output / "report.html").read_text(encoding="utf-8")
@@ -296,41 +300,79 @@ def test_one_image_per_trigger_in_both_programs_passes(tmp_path):
     assert (output / "figures" / "raw_graphs_trigger.png").is_file()
 
 
-def test_missed_triggers_are_counted_and_lost_images_are_not_mistaken_for_them(tmp_path):
+def test_skipped_triggers_are_counted_but_lost_images_still_fail(tmp_path):
     gaps = np.ones(FRAMES - 1)
     gaps[20], gaps[40] = 2, 4  # 1 + 3 triggers without an image
     results = _triggered(tmp_path, {}, {"times_us": _times(gaps, 2)})
-    missed = _check(results, "One image per trigger (New software)")
-    assert missed["verdict"] == parity.FAIL and "4 trigger(s) without an image in 2 gap(s)" in missed["detail"]
-    assert _check(results, "One image per trigger (LabVIEW)")["verdict"] == parity.PASS
+    skipped = _check(results, FOLLOWS_NEW)
+    assert skipped["verdict"] == parity.PASS and results["overall"] == parity.PASS, _failing(results)
+    assert "4 trigger(s) without an image" in skipped["detail"] and "2 gap(s) longer than usual" in skipped["detail"]
+    assert _check(results, FOLLOWS_LABVIEW)["verdict"] == parity.PASS
     assert _check(results, "Frame count and order (New software)")["verdict"] == parity.PASS  # the counter sees nothing
     counters = np.cumsum(np.concatenate([[1], gaps])).astype(int)  # here the images were taken, but not saved
     lost = _triggered(tmp_path / "lost", {}, {"times_us": _times(gaps, 2), "counters": counters})
-    assert _check(lost, "One image per trigger (New software)")["verdict"] == parity.PASS
+    assert "no trigger skipped" in _check(lost, FOLLOWS_NEW)["detail"]
     assert _check(lost, "Frame count and order (New software)")["verdict"] == parity.FAIL
+    assert lost["overall"] == parity.DIFFERENT
 
 
-def test_free_running_every_second_trigger_and_jitter(tmp_path):
+def test_a_camera_slower_than_the_trigger_passes(tmp_path):
+    """The lab case: 333 images/s at 1 kHz in the new software, LabVIEW far slower and uneven."""
+    thirds = 3 * np.ones(FRAMES - 1)
+    uneven = np.random.default_rng(5).integers(80, 140, FRAMES - 1)
+    results = _triggered(tmp_path, {"times_us": _times(uneven, 1)}, {"times_us": _times(thirds, 2)})
+    assert results["overall"] == parity.PASS and results["scope"] == "", _failing(results)
+    detail = _check(results, FOLLOWS_NEW)["detail"]
+    assert "one image every 3 trigger(s), 333 images per second" in detail and "118 trigger(s) without" in detail
+    assert _check(results, FOLLOWS_LABVIEW)["verdict"] == parity.PASS
+    report = (Path(results["output_dir"]) / "report.md").read_text(encoding="utf-8")
+    assert f"| Triggers without an image | {int(uneven.sum()) - (FRAMES - 1)} | 118 |" in report
+
+
+def test_slow_images_that_do_not_follow_the_trigger_are_still_caught(tmp_path):
+    uneven = np.random.default_rng(5).uniform(8, 30, FRAMES - 1)  # any time, not whole periods
+    results = _triggered(tmp_path / "own", {}, {"times_us": _times(uneven, 2)})
+    assert _check(results, FOLLOWS_NEW)["verdict"] == parity.FAIL and results["overall"] == parity.DIFFERENT
+    own_rate = _triggered(tmp_path / "rate", {}, {"times_us": np.arange(FRAMES) * 2160})  # free-running, 126 rows
+    assert _check(own_rate, FOLLOWS_NEW)["verdict"] == parity.FAIL
+    between = np.where(np.arange(FRAMES - 1) % 4 == 3, 3.5, 3.0)  # typically 3 periods, but every 4th in between
+    scattered = _triggered(tmp_path / "between", {}, {"times_us": _times(between, 2)})
+    assert _check(scattered, FOLLOWS_NEW)["verdict"] == parity.FAIL
+
+
+@pytest.mark.parametrize("image_time_us, dropped", [(10_020, ()), (10_020, (20, 41)), (100_000, ())])
+def test_slow_and_even_images_do_not_prove_a_trigger(tmp_path, image_time_us, dropped):
+    """A free-running camera at 10 ms exposure takes about 10 trigger periods per image."""
+    times = np.delete(np.arange(FRAMES + len(dropped)) * image_time_us, dropped)
+    results = _triggered(tmp_path, {"times_us": times}, {})
+    assert _check(results, FOLLOWS_LABVIEW)["verdict"] == parity.NOT_CHECKED
+    assert results["overall"] == parity.PASS and results["scope"] == "trigger timing not checked for LabVIEW"
+
+
+def test_free_running_double_images_and_jitter(tmp_path):
     free = np.arange(FRAMES) * 1130
     results = _triggered(tmp_path / "free", {}, {"times_us": free}, mode="auto sequence")
     assert _check(results, "Recorded with external trigger (New software)")["verdict"] == parity.FAIL
-    assert "ran on its own" in _check(results, "One image per trigger (New software)")["detail"]
-    second = _triggered(tmp_path / "second", {}, {"times_us": _times(2 * np.ones(FRAMES - 1), 1)})
-    assert "one image every 2 triggers" in _check(second, "One image per trigger (New software)")["detail"]
+    assert "ran on its own" in _check(results, FOLLOWS_NEW)["detail"]
+    times = _times(np.ones(299), 1)
+    times[30] = times[29] + 100  # an image right after the one before, on no trigger of its own
+    double = _triggered(tmp_path / "double", {}, {"times_us": times})
+    assert _check(double, FOLLOWS_NEW)["verdict"] == parity.FAIL
+    assert "1 image(s) came less than half a trigger period" in _check(double, FOLLOWS_NEW)["detail"]
     ones = np.ones(FRAMES - 1)
     unsteady = _triggered(tmp_path / "jitter", {"times_us": _times(ones, 1)}, {"times_us": _times(ones, 2, 30.0)})
     assert _check(unsteady, "Trigger jitter")["verdict"] == parity.DIFFERENT
-    assert _check(unsteady, "One image per trigger (New software)")["verdict"] == parity.PASS
+    assert _check(unsteady, FOLLOWS_NEW)["verdict"] == parity.PASS
     slower = _triggered(tmp_path / "rate", {"times_us": 10 * _times(ones, 1)}, {"times_us": 10 * _times(ones, 2)},
                         trigger_rate_hz=100.0)
-    assert _check(slower, "One image per trigger (New software)")["verdict"] == parity.PASS
+    assert _check(slower, FOLLOWS_NEW)["verdict"] == parity.PASS
 
 
 def test_labview_without_camera_time_is_said_openly(tmp_path):
     frames = _frames(1, NARROW)
     frames[:, 0, :14] = 100
     results = _compare("trigger", _labview(tmp_path / "l", frames), _new(tmp_path / "n", _frames(2, WIDE), WIDE, EXTERNAL))
-    assert _check(results, "One image per trigger (LabVIEW)")["verdict"] == parity.NOT_CHECKED
+    assert _check(results, FOLLOWS_LABVIEW)["verdict"] == parity.NOT_CHECKED
     assert results["overall"] == parity.PASS and results["scope"] == "trigger timing not checked for LabVIEW"
 
 

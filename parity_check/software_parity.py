@@ -1805,7 +1805,7 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
         (DARK, HHG): "", (DARK,): "darks only, HHG not compared yet",
         (HHG,): "HHG only, no darks from both programs"}.get(
             tuple(compared), "no dark or HHG recordings from both programs to compare")
-    unchecked = [software for software, row in results.get("trigger", {}).items() if not row["checked"]]
+    unchecked = [software for software, row in results.get("trigger", {}).items() if row.get("follows") is None]
     if unchecked and not results["scope"]:
         results["scope"] = "trigger timing not checked for " + " and ".join(SOFTWARE_NAMES[s] for s in unchecked)
     if FAIL in verdicts or DIFFERENT in verdicts:

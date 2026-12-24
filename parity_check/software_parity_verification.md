@@ -99,7 +99,7 @@ every time and note how long it takes.
 | TC dark | 1 per program, with the TC scan settings | as Dark, in the TC scan mode |
 | **TC scan, minimum** | 1 scan per program | motor positions, scan direction, oscillation period |
 | **TC scan, recommended** | LabVIEW, new, LabVIEW again | also oscillation depth and shift along the motor axis |
-| External trigger | 1 dark per program with the trigger signal running | whether every trigger gave exactly one image, and the jitter |
+| External trigger | 1 dark per program with the trigger signal running | whether the images follow the trigger, how many triggers were skipped, and the jitter |
 | Tight limits | 4 darks and 8 HHG, LabVIEW, new, new, LabVIEW, ... (12) | drift fitted and removed; smallest intervals |
 
 Darks: laser blocked, everything else as for HHG. Their order does not matter.
@@ -273,8 +273,17 @@ External trigger has all dark checks, and:
 | Check | How | Catches |
 | --- | --- | --- |
 | Recorded with external trigger (new software) | trigger mode in the files | a free-running recording |
-| One image per trigger | time between images (camera clock) against the trigger period; gaps of 2, 3, ... periods are missed triggers | missed triggers, a camera that runs on its own, exposure plus readout longer than the period |
+| Follows the trigger | time between images (camera clock) is a whole number of trigger periods; skipped triggers are counted but do not fail | a camera that runs on its own, a wrong trigger rate, images without a trigger |
 | Trigger jitter | scatter of the time between images: at most 1.5 × LabVIEW's plus 2 µs | unsteady triggering |
+
+The camera is not expected to reach the trigger rate: with 126 rows it needs
+about 2.2 ms per image, so at 1 kHz it takes every third pulse. The report says
+how many triggers gave no image. Images that were taken and then lost still
+fail, under "Frame count and order".
+
+A camera that runs on its own is caught unless its own image time happens to be
+a whole number of trigger periods. Images that always come 10 or more periods
+apart are therefore NOT CHECKED: use a short exposure (0.5 ms) for this dark.
 
 It needs the camera's binary timestamp in the images. Without it LabVIEW's
 timing is NOT CHECKED, and the verdict says so. It cannot show when the

@@ -39,8 +39,8 @@ BOXES = (  # part, title, hint, grid row, grid column
     (PART_HHG, "2. HHG", "Normal HHG", 0, 1),
     (PART_TC_DARK, "3. TC dark", "Laser blocked, TC scan settings", 1, 0),
     (PART_TC_SCAN, "4. TC scan", "Same start, step and number of steps in both programs", 1, 1),
-    (PART_TRIGGER, "5. External trigger", "Laser blocked, trigger signal running. Compared like box 1, plus: did "
-                                          "every trigger give one image?", 2, 0),
+    (PART_TRIGGER, "5. External trigger", "Laser blocked, trigger signal running. Compared like box 1, plus: do "
+                                          "the images follow the trigger? Skipped triggers are fine", 2, 0),
 )
 FILE_FILTERS = {LABVIEW: "LabVIEW header (*.txt *.tcs);;LabVIEW image (*.bin *.pic)",
                 NEW: "New-software recording (*.h5)"}
