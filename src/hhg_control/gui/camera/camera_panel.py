@@ -70,6 +70,9 @@ from .motor_axis import (
 
 IMAGE_AXIS_RECT = (0.12, 0.08, 0.83, 0.86)
 COLOR_AXIS_RECT = (0.95, 0.08, 0.05, 0.86)
+# Color limits (ADU) when the window opens; the minimum is the LabVIEW panel's.
+COLOR_SCALE_START_LOW = 90
+COLOR_SCALE_START_HIGH = 65535
 MOVE_FAILED_NOTE = " — move failed; see log"
 
 # How often the shown TC motor position is read while nothing else uses the motor.
@@ -286,8 +289,8 @@ class CameraMainWindow(QMainWindow):
         self._exposure_limited_at_connect: Optional[tuple[float, float]] = None
         self._after_connect_records = False
         self._disconnect_pending = False
-        self._clim_low: int = 0          # current lower color limit (ADU)
-        self._clim_high: int = 65535     # current upper color limit (ADU)
+        self._clim_low: int = COLOR_SCALE_START_LOW     # current lower color limit (ADU)
+        self._clim_high: int = COLOR_SCALE_START_HIGH   # current upper color limit (ADU)
         self._current_displayed_roi: Optional[tuple[int, int, int, int]] = None
         self._is_dragging_roi: bool = False
         self._preview_edit_until = 0.0
@@ -463,7 +466,7 @@ class CameraMainWindow(QMainWindow):
 
         self.spn_clim_high = QSpinBox()
         self.spn_clim_high.setRange(1, 65535)
-        self.spn_clim_high.setValue(65535)
+        self.spn_clim_high.setValue(COLOR_SCALE_START_HIGH)
         self.spn_clim_high.setFixedSize(80, 26)
         self.spn_clim_high.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self.spn_clim_high.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -475,7 +478,7 @@ class CameraMainWindow(QMainWindow):
 
         self.spn_clim_low = QSpinBox()
         self.spn_clim_low.setRange(0, 65534)
-        self.spn_clim_low.setValue(0)
+        self.spn_clim_low.setValue(COLOR_SCALE_START_LOW)
         self.spn_clim_low.setFixedSize(80, 26)
         self.spn_clim_low.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self.spn_clim_low.setAlignment(Qt.AlignmentFlag.AlignRight)

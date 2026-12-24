@@ -45,6 +45,7 @@ legacy API mode and is not the GUI's Global Shutter selection.
 The bright color bar touches the image, and its adjacent endpoint numbers are editable: click the top
 number for maximum ADU or the bottom number for minimum ADU, then press Enter.
 The colors are those of the LabVIEW camera picture: blue at the minimum, green halfway, red at the maximum.
+The scale opens at 90 to 65535 ADU.
 
 Open **Diagnostics…** for automatic
 [camera-delay characterization](docs/camera_delay_characterization.md). Choose one

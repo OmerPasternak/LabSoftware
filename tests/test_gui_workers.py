@@ -557,7 +557,7 @@ def test_bright_scale_endpoints_are_directly_editable_and_axis_labels_fit(qtbot)
     qtbot.keyClicks(window.spn_clim_high, "5000")
     qtbot.keyPress(window.spn_clim_high, Qt.Key.Key_Return)
     assert window.spn_clim_high.value() == 5000
-    assert window._image_artist.get_clim() == (0, 5000)
+    assert window._image_artist.get_clim() == (90, 5000)
 
 
 def test_typing_y_start_keeps_off_center_mock_roi(qtbot):

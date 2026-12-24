@@ -173,8 +173,11 @@ def test_camera_picture_uses_the_labview_colors(qtbot):
     qtbot.addWidget(window)
     window._update_display(np.zeros((216, 256), dtype=np.uint16),
                            {"roi": (0, 0, 2560, 2160)})
-    window._set_clim(90, 2000)
     image = window._image_artist
+    # The window opens with LabVIEW's minimum of 90 and the camera's full maximum.
+    assert image.get_clim() == (90, 65535)
+    assert (window.spn_clim_low.value(), window.spn_clim_high.value()) == (90, 65535)
+    window._set_clim(90, 2000)
     # Height on the LabVIEW bar (0 = minimum, 1 = maximum) and the pixel there.
     # Screenshot of 2026-12-09, left bar: minimum at row 315, maximum at row 102.
     for row, pixel in ((313, (1, 68, 215)), (290, (23, 109, 168)), (262, (49, 159, 110)),
