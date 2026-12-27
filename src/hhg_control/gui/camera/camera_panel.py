@@ -59,6 +59,7 @@ from .workers import (
     StorageDirectoryTask,
 )
 from .diagnostics import build_diagnostics_window
+from .exposure_box import ExposureBox
 from .labview_colors import LABVIEW_COLORMAP
 from .motor_axis import (
     MOTOR_APPROACH_MM,
@@ -211,6 +212,7 @@ class CameraMainWindow(QMainWindow):
         self._exposure_change_pending = False
         self._resume_live_after_exposure = False
         self._exposure_change_succeeded = False
+        self._measure_after_exposure = False  # Take Measurement waits for the typed exposure
 
         # Worker tasks
         self.active_scan_task: Optional[ScanSequenceTask] = None
@@ -545,7 +547,7 @@ class CameraMainWindow(QMainWindow):
 
         self.lbl_exposure = QLabel("Exposure (ms, 0.5–2,000):")
         lay_cam.addWidget(self.lbl_exposure, 0, 0)
-        self.spn_exposure = QDoubleSpinBox()
+        self.spn_exposure = ExposureBox()
         self.spn_exposure.setMinimumWidth(84)
         self.spn_exposure.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.spn_exposure.setRange(0.5, 2000.0)
@@ -823,7 +825,11 @@ class CameraMainWindow(QMainWindow):
             "position is read back before and after every step's recording.\n"
             "To record at one position only, use 1 step."
         )
-        self.btn_take_measurement.clicked.connect(self._toggle_measurement_scan)
+        # Pressing the button must not leave an exposure box that is being edited:
+        # that starts the change and locks the input before the click is complete.
+        # _on_take_measurement_clicked leaves the box instead.
+        self.btn_take_measurement.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.btn_take_measurement.clicked.connect(self._on_take_measurement_clicked)
         scan_btn_row.addWidget(self.btn_take_measurement, stretch=3)
 
         self.btn_cut_measurement = QPushButton("Cut")
@@ -1855,7 +1861,15 @@ class CameraMainWindow(QMainWindow):
             return
         self._stop_disconnect_pending = True
         self._stop_disconnect_timer.start()
+        # STOP ends the live view, not a typed exposure: the box already shows it, so
+        # the camera still gets it once the live view has stopped. An unknown camera
+        # gets no commands; it is disconnected below.
+        apply_exposure = (self._after_live_stopped if self._exposure_change_pending
+                          and self.active_live_task is not None and not self._hardware_state_unknown
+                          and not getattr(self.camera, "state_unknown", False) else None)
+        shutter_canceled = self._mode_change_pending
         self._after_live_stopped = None
+        self._measure_after_exposure = False
         if self._configuration_display_preserved:
             self._configuration_display_preserved = False
             self._set_go_button_style(active=False)
@@ -1865,8 +1879,10 @@ class CameraMainWindow(QMainWindow):
         self._resume_live_after_mode = False
         self._resume_live_after_trigger = False
         self._roi_change_pending = False
-        self._exposure_change_pending = False
+        self._exposure_change_pending = apply_exposure is not None
         self._mode_change_pending = False
+        if shutter_canceled:
+            self._show_actual_readout_mode()
         if self._trigger_change_pending:
             self._trigger_change_pending = False
             self._after_live_stopped = None
@@ -1879,7 +1895,11 @@ class CameraMainWindow(QMainWindow):
             self._after_live_stopped = None
         self._after_connect = None
         if self._is_live_active or self.active_live_task is not None:
-            self._stop_live()
+            def apply_exposure_when_stopped():
+                self.lbl_system_status.setText("Status: Live Paused")
+                apply_exposure()
+
+            self._stop_live(after_stop=apply_exposure_when_stopped if apply_exposure is not None else None)
 
         if self.active_scan_task is not None and self.active_scan_task.isRunning():
             self.lbl_system_status.setText("Status: Aborting scan at next safe frame batch...")
@@ -1910,6 +1930,10 @@ class CameraMainWindow(QMainWindow):
             self._hardware_state_unknown = True
             self._append_log("[STOP] Disconnecting camera after unknown-state error.")
             self._begin_camera_disconnect()
+        elif self._command_input_locked and not self._configuration_busy():
+            # STOP canceled a setting change before its worker started, so no
+            # finished handler will unlock the window.
+            self._configuration_controls(False)
 
     def _connect_camera(self, after_connect: Optional[Callable[[], None]] = None, *,
                         records_data: bool = False) -> None:
@@ -2433,7 +2457,8 @@ class CameraMainWindow(QMainWindow):
     def _on_preview_error(self, err_msg: str) -> None:
         if getattr(self.camera, "state_unknown", False):
             self._hardware_state_unknown = True
-            self._after_live_stopped = None
+            self._after_live_stopped = None  # nothing is sent to a camera in an unknown state
+            self._exposure_change_pending = self._measure_after_exposure = False
         self._append_log(f"[ERROR] Live frame error: {err_msg}")
         self._stop_live()
 
@@ -2445,6 +2470,9 @@ class CameraMainWindow(QMainWindow):
             self.close()
         elif self._disconnect_pending:
             self._begin_camera_disconnect()
+        elif (self.camera.is_connected and not self._configuration_busy() and not self._hardware_state_unknown
+                and not self._scan_running() and self._exposure_box_differs()):
+            self._on_exposure_changed(self.spn_exposure.value())  # typed during the preview
 
     # =========================================================================
     # Display & Color Scale
@@ -3088,11 +3116,13 @@ class CameraMainWindow(QMainWindow):
         """Commit exposure in a worker after the live reader has stopped."""
         if not self.camera.is_connected:
             return
-        if self._configuration_busy() or self.active_preview_task is not None or self._hardware_state_unknown:
+        if self._configuration_busy() or self._hardware_state_unknown:
             self.spn_exposure.blockSignals(True)
             self.spn_exposure.setValue(self.camera._exposure_time_s * 1000)
             self.spn_exposure.blockSignals(False)
             return
+        if self.active_preview_task is not None:
+            return  # _on_preview_task_finished applies the box
         self._resume_live_after_exposure = self._is_live_active
         self._exposure_change_pending = True
         self._append_log(f"[EXPOSURE REQUEST] {self.camera._exposure_time_s:.6f} s -> {value_ms / 1000:.6f} s")
@@ -3102,11 +3132,33 @@ class CameraMainWindow(QMainWindow):
         else:
             self._start_exposure_change(value_ms / 1000)
 
+    def _exposure_box_differs(self) -> bool:
+        """Whether the box shows another exposure (ms) than the one the camera was last asked for."""
+        half_a_digit = 0.5 * 10 ** -self.spn_exposure.decimals()
+        asked_ms = self.camera.get_requested_exposure_time() * 1000
+        return abs(self.spn_exposure.value() - asked_ms) > half_a_digit
+
+    def _commit_typed_exposure(self) -> bool:
+        """Use an exposure typed without Enter for the measurement being started.
+
+        Returns False while the camera is still being set to it;
+        ``_on_exposure_finished`` then starts the measurement. Call only while
+        no other camera command is running.
+        """
+        self.spn_exposure.interpretText()  # a new value starts the change (valueChanged)
+        self._measure_after_exposure = self._exposure_change_pending or self.active_exposure_task is not None
+        return not self._measure_after_exposure
+
     def _start_exposure_change(self, exposure_s: float) -> None:
         """Run exposure configuration without waiting on the Qt event thread."""
         self._exposure_change_pending = False
         if self._closing:
             self.close()
+            return
+        if self._hardware_state_unknown or getattr(self.camera, "state_unknown", False):
+            # Stopping the live view failed: send nothing to a camera in an unknown state.
+            self._measure_after_exposure = self._resume_live_after_exposure = False
+            self._configuration_controls(False)
             return
         self._exposure_change_succeeded = False
         self.active_exposure_task = CameraExposureTask(self.scan_manager, exposure_s)
@@ -3143,10 +3195,15 @@ class CameraMainWindow(QMainWindow):
         self._configuration_controls(False)
         resume = self._resume_live_after_exposure and self._exposure_change_succeeded
         self._resume_live_after_exposure = False
+        measure = self._measure_after_exposure and self._exposure_change_succeeded
+        self._measure_after_exposure = False
         if self._closing:
             self.close()
-        elif resume:
+            return
+        if resume:
             self._start_live()
+        if measure:
+            self._toggle_measurement_scan()
 
     # =========================================================================
     # Storage Directory Handlers
@@ -3212,6 +3269,19 @@ class CameraMainWindow(QMainWindow):
                 os.path.normcase(os.path.abspath(os.path.expanduser(self.txt_storage_dir.text().strip()))),
                 tuple(self._scan_metadata_values().items()))
 
+    def _on_take_measurement_clicked(self) -> None:
+        """Apply the text of the box being edited, then start (or stop) the measurement.
+
+        If that starts an exposure change, ``_on_exposure_finished`` starts the
+        measurement. A click during any other camera command is still refused.
+        """
+        if not self._configuration_busy():
+            self.btn_take_measurement.setFocus()  # commits the text, as clicking elsewhere does
+            if self._exposure_change_pending or self.active_exposure_task is not None:
+                self._measure_after_exposure = True
+                return
+        self._toggle_measurement_scan()
+
     def _toggle_measurement_scan(self) -> None:
         """Start scan, stop in-progress scan, or continue paused scan."""
         if not self.camera.is_connected:
@@ -3248,6 +3318,9 @@ class CameraMainWindow(QMainWindow):
             self._resume_live_if_scan_not_started()
             return
 
+        if not self._commit_typed_exposure():
+            return  # the measurement starts as soon as the camera has the typed exposure
+
         # Stop live stream cleanly before starting multi-step scan
         if self.active_live_task is not None:
             self._resume_live_after_scan = self._is_live_active
@@ -3283,13 +3356,17 @@ class CameraMainWindow(QMainWindow):
         # positions with labels.
         move = self._paused_step is None or self._run_moves_motor
         fingerprint = self._measurement_fingerprint()
-        if self._paused_step is not None and fingerprint != self._run_fingerprint:
+        # The exposure box decides, like the ROI boxes: if the camera has another
+        # exposure (s) for any reason, the worker sets the box's before recording.
+        box_exposure_s = self.spn_exposure.value() / 1000.0 if self._exposure_box_differs() else None
+        if self._paused_step is not None and (fingerprint != self._run_fingerprint or box_exposure_s is not None):
             self._clear_paused_scan("Acquisition settings or destination changed; starting a new run.")
         start_step = self._paused_step if self._paused_step is not None else 0
         if self._paused_step is None:
             self._current_run_id = datetime.now().strftime("%Y%m%dT%H%M%S_%f")
             self._scan_active_elapsed_s = 0.0
-            self._run_fingerprint = fingerprint
+            self._run_fingerprint = (fingerprint if box_exposure_s is None
+                                     else (box_exposure_s, *fingerprint[1:]))
         else:
             self._current_run_id = self._paused_run_id
 
@@ -3400,7 +3477,7 @@ class CameraMainWindow(QMainWindow):
             num_frames=num_frames,
             start_step=start_step,
             run_id=self._current_run_id,
-            expected_roi=selected_roi, expected_trigger=requested_trigger,
+            expected_roi=selected_roi, expected_trigger=requested_trigger, exposure_s=box_exposure_s,
             measurement_attrs=measurement_attrs,
             motor=self.motor if motor_plan is not None else None,
             motor_plan=motor_plan, motor_source="physical", motor_gate=self._motor_gate,

@@ -316,6 +316,7 @@ class ScanSequenceTask(QThread):
         run_id: str | None = None,
         expected_roi=None,
         expected_trigger=None,
+        exposure_s: float | None = None,
         measurement_attrs: dict | None = None,
         motor=None,
         motor_plan=None,
@@ -327,6 +328,8 @@ class ScanSequenceTask(QThread):
         the setpoints are labels only (one recording spans all files).
         ``motor_gate`` is held while the motor is used, so the window's position
         refresh cannot interfere.
+        ``exposure_s`` (seconds) is set on the camera before the first step;
+        None keeps the camera's exposure.
         ``measurement_attrs`` (the operator's scan metadata) are written as
         root attributes in every step file."""
         super().__init__()
@@ -343,6 +346,7 @@ class ScanSequenceTask(QThread):
         self.start_step = start_step
         self.run_id = run_id
         self.expected_roi, self.expected_trigger = expected_roi, expected_trigger
+        self.exposure_s = exposure_s
         self._abort_requested = False
         self._current_step = start_step
         # First step whose file has not been saved yet. A STOP or an error
@@ -378,6 +382,8 @@ class ScanSequenceTask(QThread):
                     raise RuntimeError("Camera ROI readback differs from the requested acquisition coordinates.")
             if self.expected_trigger is not None and self.scan_mgr.get_trigger_mode() != self.expected_trigger:
                 raise RuntimeError("Camera trigger changed since the GUI configuration was verified.")
+            if self.exposure_s is not None:
+                self.scan_mgr.set_exposure_time(self.exposure_s)  # raises if the camera does not confirm it
             self.acquisition_started = True
             def on_start(step: int, value: float) -> None:
                 self._current_step = step
