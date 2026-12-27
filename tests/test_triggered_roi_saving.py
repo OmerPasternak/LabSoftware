@@ -418,3 +418,14 @@ def test_disk_tests_and_measurements_never_overlap(qtbot, tmp_path, monkeypatch,
         assert window.active_scan_task is None and "disk test" in shown[-1]
     finally:
         tabs.disk_task = None
+
+
+@pytest.mark.parametrize("capacity, percent", [(1000, 1.0), (40, 20.0)])
+def test_queue_fill_is_judged_against_a_queue_reduced_for_lack_of_memory(capacity, percent):
+    """1 batch of 8 bytes: 1 % of the 800-byte budget, but 20 % of a queue cut to 40 bytes."""
+    from types import SimpleNamespace
+    timing = {"reader": {"peak_pending_batches": 1, "capacity_bytes": capacity, "wanted_capacity_bytes": 800}}
+    row = triggered_roi._file_row("sweep", 1, (0, 0, 1, 1), 1, None, timing, 4, None, None,
+                                  SimpleNamespace(writer_queue_byte_budget=800), _config(), None)
+    assert row["queue_peak_pct"] == percent
+    assert row["queue_capacity_bytes"] == capacity

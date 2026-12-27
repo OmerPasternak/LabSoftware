@@ -332,10 +332,188 @@ def test_short_step_with_large_configured_budget_still_works_on_development_pc(c
     source.close()
 
 
+GIB = 2**30
+
+
 def test_expanded_reader_memory_reserve_is_enforced_before_recording(camera, monkeypatch):
-    monkeypatch.setattr(pipeline, "available_physical_memory_bytes", lambda: int(1.25 * 2**30))
+    """A queue above the small size is planned only from memory above the reserve."""
+    monkeypatch.setattr(pipeline, "available_physical_memory_bytes", lambda: 3 * GIB)
+    source = pipeline.BufferedCamera(camera, 1_000_000, 4, 4 * GIB, 2 * GIB, lambda: None)
+    assert source.expanded
+    assert GIB // 2 < source.capacity_bytes < GIB
+    assert source.capacity_bytes + source.reserve + source.working_bytes <= source.available_before
+    source.close()
+
+
+def test_recording_is_refused_when_not_even_a_small_queue_fits(camera, monkeypatch):
+    monkeypatch.setattr(pipeline, "available_physical_memory_bytes", lambda: int(0.4 * GIB))
     with pytest.raises(MemoryError, match="preflight"):
-        pipeline.BufferedCamera(camera, 1_000_000, 4, 2**30, 2**30, lambda: None)
+        pipeline.BufferedCamera(camera, 1_000_000, 4, GIB, GIB, lambda: None)
+
+
+@pytest.mark.parametrize("free_gib, expanded, least_gib, most_gib", [
+    (40.0, True, 10.34, 10.35),   # room for all 1001 frames: the whole recording, as before
+    (24.18, True, 7.5, 7.9),      # lab PC, 2026-12-27: this was refused ("needs 26.63 GiB")
+    (16.9, False, 0.4, 0.5),      # hardly anything above the reserve: small queue
+    (6.0, False, 0.4, 0.5),       # below the reserve: small queue
+])
+def test_full_sensor_recording_plans_a_queue_that_fits(camera, monkeypatch, free_gib, expanded,
+                                                       least_gib, most_gib):
+    """1001 full-sensor frames (10.3 GiB) with the GUI's 16 GiB budget and reserve."""
+    monkeypatch.setattr(pipeline, "available_physical_memory_bytes", lambda: int(free_gib * GIB))
+    camera.set_roi((0, 0, 2560, 2160))
+    source = pipeline.BufferedCamera(camera, 1001, 4, 16 * GIB, 16 * GIB, lambda: None)
+    assert source.expanded is expanded
+    assert least_gib < source.capacity_bytes / GIB < most_gib
+    summary = source.summary()
+    assert summary["capacity_bytes"] == source.capacity_bytes
+    assert summary["wanted_capacity_bytes"] == 251 * 4 * 2560 * 2160 * 2
+    assert summary["available_memory_before_bytes"] == int(free_gib * GIB)
+    source.close()
+
+
+BATCH_BYTES = 4 * 64 * 16 * 2  # one batch of the camera fixture
+
+
+def _little_memory(monkeypatch, *, above_reserve_batches, reserve, other_use=lambda: 0):
+    """Simulate a PC whose free memory falls as batches are queued.
+
+    Returns the list that must hold the source under test. ``other_use`` adds
+    bytes taken by something else, such as Windows' disk cache.
+    """
+    sources = []
+    start = reserve + above_reserve_batches * BATCH_BYTES
+
+    def available():
+        held = (sources[0].retrieved - sources[0].delivered) // 4 if sources else 0
+        return start - held * BATCH_BYTES - other_use()
+
+    monkeypatch.setattr(pipeline, "SMALL_QUEUE_BYTES", 3 * BATCH_BYTES)
+    monkeypatch.setattr(pipeline, "available_physical_memory_bytes", available)
+    return sources
+
+
+def _kept_frames(camera):
+    """Record a copy of every frame the simulated camera returns."""
+    original, kept = camera.iter_frames, []
+
+    def recorded(*args, **kwargs):
+        for images, metadata in original(*args, **kwargs):
+            kept.append(images.copy())
+            yield images, metadata
+
+    camera.iter_frames = recorded
+    return kept
+
+
+def _save(source, folder, frames):
+    return CameraScanManager(source, folder)._acquire_and_save_step(
+        "memory", 0, "Delay (fs)", 1.0, frames, run_id="test", batch_size=4, queue_batches=1,
+        abort_check=None, source=source)
+
+
+def test_reduced_queue_fills_up_and_every_frame_is_saved(camera, tmp_path, monkeypatch):
+    """A slow disk fills the reduced queue; with no other memory use the reserve is not reached."""
+    sources = _little_memory(monkeypatch, above_reserve_batches=20, reserve=GIB)
+    kept = _kept_frames(camera)
+    source = pipeline.BufferedCamera(camera, 160, 4, GIB, GIB, lambda: None)
+    sources.append(source)
+    assert source.expanded and 3 < source.capacity < 40  # 40 batches would hold the whole recording
+    original = pipeline._metadata_digest
+
+    def slow(metadata):
+        if source.delivered == 0:
+            for _ in range(5000):  # the disk stalls until the camera has filled the queue
+                if source.full_events:
+                    break
+                threading.Event().wait(0.001)
+        return original(metadata)
+
+    monkeypatch.setattr(pipeline, "_metadata_digest", slow)
+    try:
+        path, _ = _save(source, tmp_path, 160)
+        manifest = source.finish_manifest()
+    finally:
+        source.close()
+    assert source.peak_batches == source.capacity  # it really was full
+    with h5py.File(filesystem_path(path)) as h5:
+        assert h5.attrs["complete"]
+        assert np.array_equal(h5["images"][:], np.concatenate(kept))
+    assert pipeline.verify_file(path, manifest)["pixels_equal_source"]
+
+
+def test_reserve_does_not_stop_a_recording_that_keeps_up(camera, tmp_path, monkeypatch):
+    """Windows' disk cache takes the memory above the reserve; the backlog is short."""
+    sources = _little_memory(monkeypatch, above_reserve_batches=20, reserve=GIB,
+                             other_use=lambda: 25 * BATCH_BYTES if sources and sources[0].retrieved > 20 else 0)
+    kept = _kept_frames(camera)
+    original = camera.iter_frames
+
+    def in_step(*args, **kwargs):
+        for batch in original(*args, **kwargs):
+            for _ in range(5000):  # the camera is slower than the disk
+                if not source.pending.qsize():
+                    break
+                threading.Event().wait(0.001)
+            yield batch
+
+    camera.iter_frames = in_step
+    source = pipeline.BufferedCamera(camera, 80, 4, GIB, GIB, lambda: None)
+    sources.append(source)
+    assert source.expanded
+    try:
+        path, _ = _save(source, tmp_path, 80)
+    finally:
+        source.close()
+    assert source.min_available < source.reserve
+    with h5py.File(filesystem_path(path)) as h5:
+        assert np.array_equal(h5["images"][:], np.concatenate(kept))
+
+
+def test_reserve_still_stops_a_long_backlog(camera, monkeypatch):
+    """Nothing is written and memory runs out: stop with a reason, before the reserve is used."""
+    sources = _little_memory(monkeypatch, above_reserve_batches=20, reserve=GIB,
+                             other_use=lambda: 8 * BATCH_BYTES if sources and sources[0].retrieved > 8 else 0)
+    source = pipeline.BufferedCamera(camera, 160, 4, GIB, GIB, lambda: None)
+    sources.append(source)
+    try:
+        source.reader.start()
+        assert source.done.wait(timeout=5)
+        assert isinstance(source.error, AcquisitionBackpressure)
+        assert "RAM reserve" in str(source.error) and "reduced from" in str(source.error)
+        assert source.pending.qsize() < source.capacity
+    finally:
+        source.close()
+
+
+def test_reduced_queue_overflow_keeps_every_returned_frame(camera, tmp_path, monkeypatch):
+    """A real camera cannot wait: the recording stops with an error and loses nothing silently."""
+    from tests.test_acquisition_recovery import recovered_records
+    monkeypatch.setattr(type(camera), "can_pause_acquisition", property(lambda self: False))
+    sources = _little_memory(monkeypatch, above_reserve_batches=20, reserve=GIB)
+    kept = _kept_frames(camera)
+    source = pipeline.BufferedCamera(camera, 160, 4, GIB, GIB, lambda: None)
+    sources.append(source)
+    original = pipeline._metadata_digest
+
+    def stalled(metadata):
+        source.done.wait(timeout=5)  # the disk does not recover until the camera has stopped
+        return original(metadata)
+
+    monkeypatch.setattr(pipeline, "_metadata_digest", stalled)
+    try:
+        with pytest.raises(RuntimeError, match="queue filled.*reduced from"):
+            _save(source, tmp_path, 160)
+    finally:
+        source.close()
+    assert not list(tmp_path.rglob("*.h5"))  # never published as a complete file
+    returned = np.concatenate(kept)
+    assert len(returned) < 160
+    with h5py.File(filesystem_path(next(tmp_path.rglob("*.h5.partial")))) as h5:
+        saved = h5["images"][:int(h5.attrs["frames_written"])]
+    recovered = [pixels.reshape(-1, 16, 64) for pixels, _, _ in recovered_records(tmp_path)]
+    everything = np.concatenate([saved, *recovered])
+    assert np.array_equal(everything, returned)
 
 
 def test_stop_before_scan_starts_does_not_start_camera_or_publish_files(camera, tmp_path):
@@ -464,3 +642,94 @@ def test_metadata_reference_allows_equivalent_json_serialization(camera,tmp_path
         records=h5['frame_metadata/json']
         records[0]=json.dumps(json.loads(records[0]),indent=2,sort_keys=False)
     assert pipeline.verify_file(path,manifest)['metadata_equal_source']
+
+
+@pytest.mark.parametrize("press_stop", [False, True], ids=["wait", "press_stop"])
+@pytest.mark.parametrize("with_motor", [False, True], ids=["camera_only", "motor_scan"])
+def test_window_shows_a_full_buffer_at_once_and_keeps_every_image(qtbot, camera, tmp_path, monkeypatch,
+                                                                  with_motor, press_stop):
+    """The disk hangs: the error is visible before the disk recovers, and nothing is lost.
+
+    Pressing STOP while the rest is saved must not hide the error either.
+    """
+    from hhg_control.gui.camera import camera_panel
+    from PyQt6.QtWidgets import QMessageBox
+    from tests.fakes.window import allow_motor_scan, connect_window, record_without_motor
+    from tests.test_acquisition_recovery import recovered_records
+    dialogs = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: dialogs.append(args[2]))
+    monkeypatch.setattr(camera_panel, "APPLICATION_WRITER_QUEUE_GIB", 6 * BATCH_BYTES / GIB)
+    monkeypatch.setattr(type(camera), "can_pause_acquisition", property(lambda self: False))
+    kept = _kept_frames(camera)
+    disk_works, original_write = threading.Event(), CameraScanManager._write_batch
+
+    def hanging_write(*args):
+        assert disk_works.wait(timeout=30)
+        return original_write(*args)
+
+    monkeypatch.setattr(CameraScanManager, "_write_batch", hanging_write)
+    window = camera_panel.CameraMainWindow()
+    qtbot.addWidget(window)
+    connect_window(qtbot, window, camera)
+    if with_motor:
+        allow_motor_scan(monkeypatch, window)
+    else:
+        record_without_motor(window)
+    window.txt_storage_dir.setText(str(tmp_path))
+    window.scan_manager.set_storage_dir(tmp_path)
+    for widget, value in zip((window.spn_roi_x0, window.spn_roi_y0,
+                              window.spn_roi_x1, window.spn_roi_y1), camera.get_roi()):
+        widget.setValue(value)
+    window.spn_frames.setValue(100)
+    window.spn_num_steps.setValue(1)
+    qtbot.waitUntil(lambda: not window._configuration_busy(), timeout=5000)
+    window._toggle_measurement_scan()
+    try:
+        qtbot.waitUntil(lambda: "[ERROR] Recording stopped" in window.txt_activity_log.toPlainText(), timeout=10000)
+        assert window.active_scan_task is not None and not dialogs  # the disk still hangs
+        assert "queue filled" in window.txt_activity_log.toPlainText()
+        assert "Recording stopped" in window.lbl_system_status.text()
+        if press_stop:
+            task = window.active_scan_task
+            window._toggle_measurement_scan()
+            assert task.is_abort_requested
+    finally:
+        disk_works.set()
+    qtbot.waitUntil(lambda: window.active_scan_task is None, timeout=15000)
+    assert len(dialogs) == 1 and "queue filled" in dialogs[0] and "Buffer:" in dialogs[0]
+    assert window.txt_activity_log.toPlainText().count("[ERROR] Recording stopped") == 1
+    assert "[SCAN COMPLETE]" not in window.txt_activity_log.toPlainText()
+    assert window.lbl_system_status.text() == "Status: Scan Error"
+    assert not list(tmp_path.rglob("*.h5"))
+    returned = np.concatenate(kept)
+    assert 0 < len(returned) < 100
+    partial = next(tmp_path.rglob("*.h5.partial"))
+    with h5py.File(filesystem_path(partial)) as h5:
+        assert not h5.attrs["complete"]
+        saved = h5["images"][:int(h5.attrs["frames_written"])]
+    recovered = [pixels.reshape(-1, 16, 64) for pixels, _, _ in recovered_records(partial.parent)]
+    assert np.array_equal(np.concatenate([saved, *recovered]), returned)
+
+
+def test_stop_button_is_not_reported_as_a_recording_error(camera, tmp_path):
+    from hhg_control.camera.sequencer.measurement_preview import MeasurementPreview
+    stop, preview, original = threading.Event(), MeasurementPreview(), camera.iter_frames
+
+    stopped_by_reader = []
+
+    def stopping(num_frames, batch_size, stop_check):
+        """Like a driver that reports STOP as an exception from inside its wait."""
+        yield next(iter(original(num_frames, batch_size=batch_size)))
+        stop.set()
+        for _ in range(5000):
+            if stop_check():
+                stopped_by_reader.append(True)
+                raise AcquisitionAborted("driver stopped")
+            threading.Event().wait(0.001)
+
+    camera.iter_frames = stopping
+    manager = CameraScanManager(camera, tmp_path)
+    list(manager.execute_scan("stop", "setpoint", 0, 1, 1, 400, abort_check=stop.is_set, preview=preview,
+                              continuous=True))
+    assert stopped_by_reader  # the reader did end with an exception
+    assert preview.last_error is None and preview.take_error() is None

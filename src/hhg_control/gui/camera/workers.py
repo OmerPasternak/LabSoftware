@@ -417,6 +417,7 @@ class ScanSequenceTask(QThread):
                     step, self.num_steps, value, self.param_name, latest_frame, filepath
                 )
             if self._abort_requested and self._next_step < self.num_steps:
+                self._raise_recording_error()
                 value = self.start_val + self._next_step * self.step_size
                 self.scan_aborted.emit(
                     self._next_step, self.num_steps, value, self.param_name
@@ -426,6 +427,16 @@ class ScanSequenceTask(QThread):
         except Exception as exc:
             self.resume_step_after_error = self._resume_step_for(exc)
             self.error_occurred.emit(str(exc))
+
+    def _raise_recording_error(self) -> None:
+        """Report a camera-reader failure although STOP was pressed after it.
+
+        After a failure (e.g. a full buffer) the images still in memory are
+        saved. A STOP pressed meanwhile must not turn the failed recording
+        into an ordinary stopped one.
+        """
+        if self.preview.last_error is not None:
+            raise RuntimeError(self.preview.last_error)
 
     def _resume_step_for(self, exc: BaseException) -> int | None:
         """Step to continue from after ``exc``, or None if the run must be cut.
@@ -478,6 +489,7 @@ class ScanSequenceTask(QThread):
         # step's file closed, before the next move) must not offer that saved
         # step again: it would be recorded twice into the same measurement.
         if self._abort_requested and self._next_step < self.num_steps:
+            self._raise_recording_error()
             value = self.motor_plan.setpoint(self._next_step)
             self.scan_aborted.emit(self._next_step, self.num_steps, value, self.param_name)
         else:

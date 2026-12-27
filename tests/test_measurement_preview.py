@@ -165,3 +165,13 @@ def test_gui_displays_before_step_finishes_and_zoom_cannot_change_scan(qtbot, tm
             window.active_scan_task.request_abort()
             qtbot.waitUntil(lambda: window.active_scan_task is None, timeout=15000)
         window.close()
+
+
+def test_every_reported_error_is_shown_once():
+    """A benchmark shares one preview between its runs, and each run can fail."""
+    preview = MeasurementPreview()
+    assert preview.take_error() is None
+    for text in ("first run: buffer full", "second run: buffer full"):
+        preview.report_error(RuntimeError(text))
+        assert preview.take_error() == text and preview.take_error() is None
+        assert preview.last_error == text

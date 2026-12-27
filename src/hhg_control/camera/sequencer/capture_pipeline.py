@@ -24,6 +24,12 @@ from ...safe_io import available_physical_memory_bytes, filesystem_path
 from ..payload import CameraPayload, PayloadLedger, combine_errors
 
 
+# A reader queue up to this size may run without the GUI's memory reserve, as
+# short recordings always have. It is also the smallest queue a recording falls
+# back to when the reserve leaves less room than this.
+SMALL_QUEUE_BYTES = 512 * 2**20
+
+
 class FileVerificationError(RuntimeError):
     """A closed step file failed, or can no longer finish, its fsync and re-read.
 
@@ -59,6 +65,12 @@ class BufferedCamera:
     The default reader stops at a physical step boundary. Explicit continuous
     mode slices one recording across metadata-only files, as in 4F/4G. Units
     are bytes and frames; continuous mode must not span actuator changes.
+
+    The queue need not hold the whole recording, because frames are written
+    while the camera runs. With little free memory it is planned smaller, not
+    refused; ``reserve`` bytes stay free for Windows and other programs. If the
+    disk then falls too far behind, the recording stops with an error and keeps
+    what was saved. Frames are never dropped to make room.
     """
 
     yields_owned_batches = True
@@ -92,14 +104,24 @@ class BufferedCamera:
         batch_bytes = min(frames, batch_size) * math.prod(self.shape) * 2
         if budget < 2 * batch_bytes:
             raise MemoryError("Acquisition RAM budget must fit a reader and a writer batch.")
-        self.capacity = min(math.ceil(frames / batch_size), budget // batch_bytes - 1)
-        self.capacity_bytes = self.capacity * batch_bytes
+        wanted = min(math.ceil(frames / batch_size), budget // batch_bytes - 1)
         self.reserve = reserve
+        self.batch_bytes = batch_bytes
         self.working_bytes = 6 * batch_bytes
         self.available_before = available_physical_memory_bytes()
         # Preserve small-queue operation on development PCs; expanded lab queues
         # must leave the explicit GUI reserve plus active working arrays free.
-        self.expanded = (self.capacity + 1) * batch_bytes > 512 * 2**20
+        # Take what fits above the reserve, but never less than a small queue. The
+        # working arrays count twice: once in use, once kept free by ``_read``.
+        # The planned size is an upper limit. Memory that others take later, such
+        # as the camera's own FIFO or Windows' disk cache, can make ``_read``
+        # stop at the reserve before the queue is full.
+        above_reserve = (self.available_before - reserve - 2 * self.working_bytes) // batch_bytes - 1
+        small = max(1, SMALL_QUEUE_BYTES // batch_bytes - 1)
+        self.capacity = min(wanted, max(above_reserve, small))
+        self.wanted_bytes = wanted * batch_bytes
+        self.capacity_bytes = self.capacity * batch_bytes
+        self.expanded = (self.capacity + 1) * batch_bytes > SMALL_QUEUE_BYTES
         needed = (self.capacity + 1) * batch_bytes + self.working_bytes
         if self.expanded:
             needed += reserve
@@ -174,6 +196,14 @@ class BufferedCamera:
                                                  "trigger_mode", "readout_mode", "scan_step_index")}}
         self._manifest.write(json.dumps(header, separators=(",", ":")) + "\n")
 
+    def _buffer_text(self):
+        """Describe the planned queue in GiB, for the error of a stopped recording."""
+        text = f"Buffer: {self.capacity_bytes / 2**30:.2f} GiB"
+        if self.capacity_bytes < self.wanted_bytes:
+            text += (f", reduced from {self.wanted_bytes / 2**30:.2f} GiB because only "
+                     f"{self.available_before / 2**30:.2f} GiB of memory was free at the start")
+        return text + "."
+
     def _read(self):
         """Own iterator creation, SDK reads and iterator cleanup on one thread."""
         from .scan_manager import AcquisitionBackpressure
@@ -202,8 +232,13 @@ class BufferedCamera:
                 self.retrieved += len(images)
                 available = available_physical_memory_bytes()
                 self.min_available = min(self.min_available, available)
-                if self.expanded and available < self.reserve + self.working_bytes:
-                    raise AcquisitionBackpressure("Camera reader reached the RAM reserve; partial data retained.")
+                # Only a backlog above the small queue may not use the reserve:
+                # Windows' own disk cache also lowers the free memory, and a
+                # short backlog must not end a recording that is keeping up.
+                if (self.expanded and available < self.reserve + self.working_bytes
+                        and (self.pending.qsize() + 2) * self.batch_bytes > SMALL_QUEUE_BYTES):
+                    raise AcquisitionBackpressure("Camera reader reached the RAM reserve; partial data retained. "
+                                                  + self._buffer_text())
                 while not self.stop.is_set():
                     try:
                         self.pending.put(batch, timeout=0.05)
@@ -213,8 +248,9 @@ class BufferedCamera:
                     except Full as exc:
                         self.full_events += 1
                         if not self.camera.can_pause_acquisition:
-                            raise AcquisitionBackpressure("Camera-reader RAM queue filled; downstream processing "
-                                                          "cannot keep up; partial data retained.") from exc
+                            raise AcquisitionBackpressure("Camera-reader RAM queue filled: saving to disk cannot "
+                                                          "keep up with the camera; partial data retained. "
+                                                          + self._buffer_text()) from exc
                 if self.preview is not None and self.pending.qsize() <= 1:
                     # Owned batch remains unchanged; the GUI makes its own copy.
                     # Yield display offers when storage has a reader backlog.
@@ -223,6 +259,8 @@ class BufferedCamera:
                 raise RuntimeError(f"Camera returned {self.retrieved} frames; expected {self.frames}.")
         except BaseException as exc:
             self.error = exc
+            if self.preview is not None and not self.stop.is_set():
+                self.preview.report_error(exc)
         finally:
             try:
                 if iterator is not None:
@@ -360,7 +398,8 @@ class BufferedCamera:
         return {"scope": "recording", "frames_retrieved": self.retrieved, "frames_delivered": self.delivered,
                 "buffered_unsaved_frames": max(0, self.retrieved-self.delivered-self.recovery_transferred),
                 "frames_transferred_to_recovery": self.recovery_transferred,
-                "capacity_bytes": self.capacity_bytes, "peak_pending_batches": self.peak_batches,
+                "capacity_bytes": self.capacity_bytes, "wanted_capacity_bytes": self.wanted_bytes,
+                "available_memory_before_bytes": self.available_before, "peak_pending_batches": self.peak_batches,
                 "queue_full_events": self.full_events, "minimum_available_memory_bytes": self.min_available,
                 "source_hash_s": self.hash_s, "first_frame_id": self.first_id, "last_frame_id": self.last_id,
                 "fifo_capacity_frames": getattr(self.camera, "last_fifo_capacity_frames", None),

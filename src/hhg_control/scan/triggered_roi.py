@@ -402,6 +402,8 @@ def _file_row(kind: str, rows: int, roi, repeat: int, path: Path | None, timing:
     batch_bytes = min(frames, BATCH_FRAMES) * frame_bytes
     peak = reader.get("peak_pending_batches")
     budget = getattr(scan_manager, "writer_queue_byte_budget", None)
+    if reader.get("capacity_bytes", 0) < reader.get("wanted_capacity_bytes", 0):
+        budget = reader["capacity_bytes"]  # little free memory: the queue was planned smaller
     queue_pct = peak * batch_bytes / budget * 100 if peak is not None and budget else None
     write_s = sum(float(timing.get(k, 0.0)) for k in ("hdf5_batch_write_s", "hdf5_periodic_flush_s",
                                                        "hdf5_final_flush_s")) + float(verification.get("sync_s") or 0.0)
@@ -420,6 +422,7 @@ def _file_row(kind: str, rows: int, roi, repeat: int, path: Path | None, timing:
         "fifo_overflow": int(error is not None and "fifo overflow" in str(error).lower()),
         "integrity": verification.get("status", "MISSING"),
         "queue_peak_pct": queue_pct, "queue_full_events": reader.get("queue_full_events"),
+        "queue_capacity_bytes": reader.get("capacity_bytes"),  # below the budget if little memory was free
         "write_mb_s": saved * frame_bytes / write_s / MB if write_s > 0 and saved else float("nan"),
         "fsync_s": verification.get("sync_s"),
         "data_rate_mb_s": frame_bytes * fps / MB if fps == fps else float("nan"),

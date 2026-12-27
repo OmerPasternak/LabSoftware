@@ -245,9 +245,11 @@ class CameraScanManager:
     ) -> None:
         """Set the lazy RAM backlog budget and physical-memory safety reserve.
 
-        Values are bytes. An expanded queue is checked before capture and
-        while it fills. If the reserve would be consumed, acquisition stops
-        and retains an incomplete file instead of risking system instability.
+        Values are bytes. In a scan, the camera reader's queue is planned from
+        the memory free above the reserve, so it may be smaller than the
+        budget. If a backlog above 512 MiB would consume the reserve while
+        recording, acquisition stops and retains an incomplete file instead of
+        risking system instability.
         """
         if byte_budget < 1 or (reserve_bytes is not None and reserve_bytes < 0):
             raise ValueError("Writer queue budget must be positive and memory reserve non-negative.")

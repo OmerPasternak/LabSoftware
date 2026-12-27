@@ -3743,6 +3743,8 @@ class CameraMainWindow(QMainWindow):
         self._append_log(f"[SCAN FINALIZED] Scan cut at Step {stopped}. Next scan will start from Step 1.")
 
     def _on_scan_error(self, err_msg: str) -> None:
+        if self.active_scan_task is not None:
+            self.active_scan_task.preview.take_error()  # this handler and its dialog say it now
         self._scan_preflight_failed = self.active_scan_task is not None and not self.active_scan_task.acquisition_started
         self._hardware_state_unknown = self._hardware_state_unknown or getattr(self.camera, "state_unknown", False)
         self._scan_completed_successfully = False
@@ -3801,7 +3803,10 @@ class CameraMainWindow(QMainWindow):
         The reader never waits for this timer. Pixel copies and painting happen
         here, on separate display arrays, with no extra SDK reads or HDF5 reads.
         """
-        if self.active_scan_task is None or self._is_dragging_roi:
+        if self.active_scan_task is None:
+            return
+        self._show_recording_error(self.active_scan_task.preview.take_error())
+        if self._is_dragging_roi:
             return
         if perf_counter() < self._preview_edit_until:
             return
@@ -3816,6 +3821,20 @@ class CameraMainWindow(QMainWindow):
         except Exception as exc:
             self._scan_preview_timer.stop()
             self._append_log(f"[DISPLAY] Measurement preview stopped: {exc}")
+
+    def _show_recording_error(self, reason: Optional[str]) -> None:
+        """Say at once that the camera reader stopped, e.g. because its buffer is full.
+
+        The error dialog (``_on_scan_error``) follows when the images still in
+        memory are saved. That can take minutes on a slow disk.
+        """
+        if reason is None:
+            return
+        self._append_log(f"[ERROR] Recording stopped: {reason} Saving the images still in memory; "
+                         "this can take a while. Do not close the window.")
+        self.lbl_system_status.setText("Status: Recording stopped by an error - saving the rest")
+        self.lbl_system_status.setStyleSheet(
+            "font-weight: bold; font-size: 13px; color: #dc3545; padding-left: 8px;")
 
     def _on_scan_task_finished(self) -> None:
         # A cancelled reader can discover a failed stop during final cleanup.
