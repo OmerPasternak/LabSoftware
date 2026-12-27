@@ -9,6 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
@@ -299,6 +300,8 @@ def window(qtbot, monkeypatch):
     monkeypatch.setattr(ParityWindow, "show_report", lambda self, path: shown.append(path))
     window = ParityWindow()
     window.shown = shown
+    # These made-up pictures have no pixel pattern, so the window asks for LabVIEW's ROI start: "Not sure".
+    window.ask_start = lambda question: SimpleNamespace(answer=None)
     qtbot.addWidget(window)
     return window
 

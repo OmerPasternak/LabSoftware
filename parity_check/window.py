@@ -17,18 +17,20 @@ from __future__ import annotations
 
 import sys
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QDoubleSpinBox, QListWidget, QListWidgetItem, QMainWindow, QPlainTextEdit, QPushButton, QScrollArea,
+    QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QListWidget, QListWidgetItem, QMainWindow, QPlainTextEdit, QPushButton, QScrollArea,
     QSpinBox, QVBoxLayout, QWidget,
 )
 
 from .software_parity import (
     DIFFERENT, FAIL, LABVIEW, NEW, PASS, SOFTWARE_NAMES, LabviewImageKind, ParityOptions,
 )
+from .software_parity_area import SENSOR_SIZE, LabviewStartNeeded
 from .software_parity_parts import (
     DARK_PART_OF, DEFAULT_TRIGGER_HZ, PART_DARK, PART_HHG, PART_TC_DARK, PART_TC_SCAN, PART_TRIGGER, Recording,
     find_recordings, interrupted_folders, run_part, usable_darks,
@@ -58,6 +60,7 @@ class CompareTask(QThread):
     progress = pyqtSignal(str)
     done = pyqtSignal(dict)
     failed = pyqtSignal(str)
+    unsure = pyqtSignal(object)  # LabviewStartNeeded: only the user knows which pixels LabVIEW saved
 
     def __init__(self, part: str, recordings: list[Recording], darks: list[Recording],
                  options: ParityOptions) -> None:
@@ -74,6 +77,11 @@ class CompareTask(QThread):
             results = run_part(self.part, self.recordings, self.darks, options=self.options, log=self._log)
         except Stopped:
             self.failed.emit("Stopped.")
+        except LabviewStartNeeded as question:
+            if self.isInterruptionRequested():
+                self.failed.emit("Stopped.")
+            else:
+                self.unsure.emit(question)
         except Exception as exc:  # shown to the user; the data are only read
             self.failed.emit(str(exc) or type(exc).__name__)
         else:
@@ -161,6 +169,44 @@ class RecordingList(QWidget):
         self.changed.emit()
 
 
+class StartDialog(QDialog):
+    """Ask for LabVIEW's ROI start. ``answer``: (x, y) counted from 1, or None for "not sure"."""
+
+    def __init__(self, question: LabviewStartNeeded, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Which camera pixels did LabVIEW save?")
+        self.answer: tuple[int, int] | None = None
+        layout = QVBoxLayout(self)
+        text = QLabel(f"<b>{question.path.name}</b> holds {question.width} x {question.height} pixels, but not which ones, "
+                      "and the camera's pixel pattern is too weak to show it.<br><br>What was the ROI start in LabVIEW? "
+                      f"Type it as on LabVIEW's panel (for Y 1017, height {question.height}: type 1017).")
+        text.setWordWrap(True)
+        layout.addWidget(text)
+        form = QFormLayout()
+        self.spins = []
+        for name, saved, sensor, guess in zip(("X start", "Y start"), (question.width, question.height), SENSOR_SIZE,
+                                              question.guess):
+            spin = QSpinBox()
+            spin.setRange(1, max(1, sensor - saved + 1))
+            spin.setValue(guess)
+            self.spins.append(spin)
+            form.addRow(name, spin)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox()
+        self.btn_use = buttons.addButton("Use these", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.btn_unsure = buttons.addButton("Not sure", QDialogButtonBox.ButtonRole.ActionRole)
+        self.btn_unsure.setToolTip("Compares with the tool's own guess; the report then says that this is not confirmed.")
+        self.btn_cancel = buttons.addButton("Cancel", QDialogButtonBox.ButtonRole.RejectRole)
+        self.btn_use.clicked.connect(self.use)
+        self.btn_unsure.clicked.connect(self.accept)
+        self.btn_cancel.clicked.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def use(self) -> None:
+        self.answer = (self.spins[0].value(), self.spins[1].value())
+        self.accept()
+
+
 class PartBox(QGroupBox):
     """One part: both programs' recordings, a Compare button and the last verdict."""
 
@@ -230,6 +276,8 @@ class ParityWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("LabVIEW vs new software")
         self.task: CompareTask | None = None
+        self.question: LabviewStartNeeded | None = None
+        self.closing = False
         central = QWidget()
         scroll = QScrollArea()  # so that nothing is out of reach on a small screen
         scroll.setWidgetResizable(True)
@@ -303,20 +351,31 @@ class ParityWindow(QMainWindow):
         return ParityOptions(labview_image=LabviewImageKind(mode, 1 if mode == "single" else self.spn_images.value()),
                              trigger_rate_hz=self.boxes[PART_TRIGGER].spn_rate.value())
 
-    def start(self, part: str) -> None:
+    # A method so that tests can answer.
+    def ask_start(self, question: LabviewStartNeeded) -> StartDialog | None:
+        """The answered dialog, or None if the user cancelled."""
+        dialog = StartDialog(question, self)
+        return dialog if dialog.exec() == QDialog.DialogCode.Accepted else None
+
+    def start(self, part: str, starts: dict | None = None) -> None:
+        """Compare one box. ``starts``: the user's answers about LabVIEW's ROI in this comparison so far."""
         if self.task is not None:
             return
+        starts = starts or {}
         box = self.boxes[part]
         darks = []
         if part in DARK_PART_OF and box.chk_darks.isEnabled() and box.chk_darks.isChecked():
             darks = self.boxes[DARK_PART_OF[part]].recordings()
         self.txt_log.clear()
         box.set_verdict("working…")
-        self.task = CompareTask(part, box.recordings(), darks, self.options())
+        self.question = None
+        self.task = CompareTask(part, box.recordings(), darks, replace(self.options(), labview_starts=starts,
+                                                                      ask_labview_start=True))
         self.task.progress.connect(self.log)
         self.task.done.connect(lambda results, b=box: self.finished(b, results))
         self.task.failed.connect(lambda text, b=box: self.stopped(b, text))
-        self.task.finished.connect(self.task_ended)
+        self.task.unsure.connect(lambda question: setattr(self, "question", question))
+        self.task.finished.connect(lambda: self.task_ended(part, starts))
         self.set_busy(True)
         self.task.start()
 
@@ -339,9 +398,17 @@ class ParityWindow(QMainWindow):
         box.set_verdict("no result", OTHER_VERDICT_COLOR)
         self.log(text)
 
-    def task_ended(self) -> None:
+    def task_ended(self, part: str, starts: dict) -> None:
         self.task = None
         self.set_busy(False)
+        question, self.question = self.question, None
+        if question is None or self.closing:
+            return
+        dialog = self.ask_start(question)
+        if dialog is None:
+            self.stopped(self.boxes[part], "Cancelled: LabVIEW's ROI start is needed to compare the same pixels.")
+        else:
+            self.start(part, {**starts, (question.width, question.height): dialog.answer})
 
     def stop(self) -> None:
         if self.task is not None:
@@ -350,6 +417,7 @@ class ParityWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         """Stop a running comparison and wait for it, so no thread outlives the window."""
+        self.closing = True
         if self.task is not None:
             self.task.requestInterruption()
             self.task.wait()

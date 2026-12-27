@@ -26,7 +26,7 @@ NARROW = (0, 10, 160, 50)  # LabVIEW: X 1 to 160
 LOOSE = dict(parity.DEFAULT_TOLERANCES, harmonic_rel_fluctuation=("rel", 0.6), total_rel_fluctuation=("rel", 0.6),
              harmonic_lag1_autocorrelation=("abs", 1.0), total_lag1_autocorrelation=("abs", 1.0),
              harmonic_yield_adu=("rel", 0.2), total_yield_adu=("rel", 0.2), harmonic_width_y_px=("abs", 0.8),
-             harmonic_centroid_y_px=("abs", 0.8))
+             harmonic_centroid_y_px=("abs", 0.8), harmonic_light_adu=("rel", 0.2))
 
 
 def _sensor() -> np.ndarray:
@@ -174,12 +174,158 @@ def test_hhg_and_its_darks_use_the_same_pixels(tmp_path):
         assert _check(results, "Darks fit the HHG recordings")["verdict"] == parity.PASS
         assert _check(results, "Orientation and position (HHG spectra)")["verdict"] == parity.PASS
         assert results["hhg"]["dark_subtracted"] and len(results["hhg"]["windows"]) == count
-    without = _compare("hhg", *light)
-    assert _check(without, "Same camera pixels")["verdict"] == parity.NOT_CHECKED  # nothing to check it with
-    assert "a dark from each program" in _check(without, "Same camera pixels")["detail"]
+    without = _compare("hhg", *light)  # the pixel pattern also shows in the light recordings
+    assert _check(without, "Same camera pixels")["verdict"] == parity.PASS
 
 
-def test_tc_scans_with_different_widths(tmp_path):
+def test_the_place_is_found_without_darks_and_said_to_be_unchecked_without_a_pattern(tmp_path, monkeypatch):
+    # 40 rows of LabVIEW against 38 rows that are not centred on them, as with Y 1018 to 1144 in the new software.
+    fewer = (0, 12, 200, 50)
+    recordings = (_labview(tmp_path / "l", _frames(3, NARROW, light=True)),
+                  _new(tmp_path / "n", _frames(4, fewer, light=True), fewer))
+    place = _check(_compare("hhg", *recordings), "Same camera pixels")
+    assert place["verdict"] == parity.INFO and "Y 11 to 50" in place["detail"]
+    monkeypatch.setattr(area, "find_offset", lambda *_, **__: None)
+    place = _check(_compare("hhg", *recordings), "Same camera pixels")
+    assert place["verdict"] == parity.NOT_CHECKED and "A dark from each program" in place["detail"]
+
+
+@pytest.mark.parametrize("rows_down", [2, 10])
+def test_a_roi_changed_between_two_labview_recordings_is_found(tmp_path, rows_down):
+    moved = (0, 10 + rows_down, 200, 50 + rows_down)  # the same size as WIDE, further down
+    first = _labview(tmp_path / "l1", _frames(1, WIDE, light=True))
+    second = _labview(tmp_path / "l2", _frames(5, moved, light=True))
+    new = _new(tmp_path / "n", _frames(2, WIDE, light=True), WIDE)
+    blocks = [parity.Block(1, parity.LABVIEW, parity.HHG, first), parity.Block(2, parity.NEW, parity.HHG, new),
+              parity.Block(3, parity.LABVIEW, parity.HHG, second)]
+    matched = area.match_areas(blocks, parity.ParityOptions(), blocks)
+    place = next(c for c in matched.checks if c["check"] == "Same camera pixels")
+    assert place["verdict"] == parity.FAIL and "#3 LabVIEW hhg shows other camera pixels" in place["detail"]
+    # Every recording is still cut to the same camera pixels.
+    rows = 40 - rows_down
+    assert [block.crop for block in matched.blocks] == [(rows_down, 40, 0, 200), (rows_down, 40, 0, 200), (0, rows, 0, 200)]
+    assert matched.places[1] == "X 1 to 200, Y 11 to 50"
+    assert matched.places[3] == f"X 1 to 200, Y {11 + rows_down} to {50 + rows_down}"
+    place = next(c for c in area.match_areas(blocks[:2], parity.ParityOptions(), blocks[:2]).checks
+                 if c["check"] == "Same camera pixels")
+    assert place["verdict"] == parity.PASS
+
+
+def test_the_user_is_asked_when_the_files_do_not_show_the_place(tmp_path, monkeypatch):
+    monkeypatch.setattr(area, "find_offset", lambda *_, **__: None)  # no recognizable pixel pattern
+    fewer = (0, 12, 200, 50)  # 38 rows: LabVIEW's 40 could lie at several places
+    blocks = [parity.Block(1, parity.LABVIEW, parity.DARK, _labview(tmp_path / "l", _frames(1, WIDE))),
+              parity.Block(2, parity.NEW, parity.DARK, _new(tmp_path / "n", _frames(2, fewer), fewer))]
+
+    def match(**options):
+        matched = area.match_areas(blocks, parity.ParityOptions(**options), blocks)
+        return matched, next(c for c in matched.checks if c["check"] == "Same camera pixels")
+
+    with pytest.raises(area.LabviewStartNeeded) as question:
+        match(ask_labview_start=True)
+    assert (question.value.width, question.value.height, question.value.guess) == (200, 40, (1, 12))
+    matched, place = match(ask_labview_start=True, labview_starts={(200, 40): (1, 11)})
+    assert place["verdict"] == parity.INFO and "Y 11 to 50" in place["detail"] and "as you entered it" in place["detail"]
+    assert [block.crop for block in matched.blocks] == [(2, 40, 0, 200), None]
+    for options in ({"ask_labview_start": True, "labview_starts": {(200, 40): None}}, {}):  # "not sure"; no window
+        assert match(**options)[1]["verdict"] == parity.NOT_CHECKED
+    # The overall verdict says so too, so a PASS never looks as if the pixels had been confirmed.
+    results = _compare("dark", tmp_path / "l", tmp_path / "n")
+    assert results["scope"] == "camera pixels not confirmed"
+    assert "(camera pixels not confirmed)" in (Path(results["output_dir"]) / "report.md").read_text(encoding="utf-8")
+
+
+def test_a_dark_from_other_camera_pixels_is_not_subtracted(tmp_path):
+    moved = (0, 13, 200, 53)  # LabVIEW's dark: the same size as its light recording, three rows further down
+    light = (_labview(tmp_path / "l", _frames(3, WIDE, light=True)), _new(tmp_path / "n", _frames(4, WIDE, light=True), WIDE))
+    darks = [_labview(tmp_path / "dl", _frames(1, moved)), _new(tmp_path / "dn", _frames(2, WIDE), WIDE)]
+    results = _compare("hhg", *light, darks)
+    fit = _check(results, "Darks fit the HHG recordings")
+    assert fit["verdict"] == parity.FAIL and "does not hold all the camera pixels" in fit["detail"]
+    assert results["hhg"]["dark_subtracted"] is False
+    assert _check(results, "Same camera pixels")["verdict"] == parity.FAIL
+
+
+def test_time_text_in_a_dark_is_never_subtracted_from_the_light(tmp_path):
+    dark = _frames(1, WIDE)
+    dark[:, :8, 16:100] = np.where(np.random.default_rng(1).random((len(dark), 8, 84)) < 0.3, 65535, 0)
+    light = (_labview(tmp_path / "l", _frames(3, WIDE, light=True)), _new(tmp_path / "n", _frames(4, WIDE, light=True), WIDE))
+    results = _compare("hhg", *light, [_labview(tmp_path / "dl", dark), _new(tmp_path / "dn", _frames(2, WIDE), WIDE)])
+    assert results["hhg"]["dark_subtracted"] is True and results["overall"] in (parity.PASS, parity.INCONCLUSIVE)
+    report = (Path(results["output_dir"]) / "report.md").read_text(encoding="utf-8")
+    assert "left out for both programs: Y 11 to 18." in report
+
+
+def test_stop_and_close_while_the_place_is_unknown(qtbot, monkeypatch, tmp_path):
+    from parity_check import window as window_module
+
+    def undecided(*_args, **_kwargs):
+        window.task.requestInterruption()  # the user presses Stop while the place is being searched
+        raise area.LabviewStartNeeded(parity.Block(1, parity.LABVIEW, parity.DARK, tmp_path), 200, 40, (1, 11))
+
+    monkeypatch.setattr(window_module, "run_part", undecided)
+    window = window_module.ParityWindow()
+    qtbot.addWidget(window)
+    window.ask_start = lambda question: pytest.fail("asked although stopped")
+    window.start("dark")
+    qtbot.waitUntil(lambda: window.task is None, timeout=10_000)
+    assert "Stopped." in window.txt_log.toPlainText() and window.boxes["dark"].lbl_verdict.text() == "no result"
+    window.close()
+    window.question = area.LabviewStartNeeded(parity.Block(1, parity.LABVIEW, parity.DARK, tmp_path), 200, 40, (1, 11))
+    window.task_ended("dark", {})  # a question that arrives after the window was closed
+
+
+def test_the_window_asks_and_goes_on_with_the_answer(qtbot, monkeypatch, tmp_path):
+    from parity_check import window as window_module
+
+    monkeypatch.setattr(area, "find_offset", lambda *_, **__: None)
+    monkeypatch.setattr(window_module.ParityWindow, "show_report", lambda self, path: None)
+    window = window_module.ParityWindow()
+    qtbot.addWidget(window)
+    box = window.boxes["dark"]
+    fewer = (0, 12, 200, 50)
+    box.lists[parity.LABVIEW].add_paths([str(_labview(tmp_path / "l", _frames(1, WIDE)))])
+    box.lists[parity.NEW].add_paths([str(_new(tmp_path / "n", _frames(2, fewer), fewer))])
+    asked = []
+
+    def cancel(question):
+        asked.append(question)
+
+    window.ask_start = cancel
+    box.btn_compare.click()
+    qtbot.waitUntil(lambda: window.task is None and bool(asked), timeout=60_000)
+    assert box.lbl_verdict.text() == "no result" and "ROI start is needed" in window.txt_log.toPlainText()
+
+    def answer(question):
+        asked.append(question)
+        dialog = window_module.StartDialog(question, window)
+        assert "scan.txt" in question.path.name and [spin.value() for spin in dialog.spins] == [1, 12]
+        dialog.spins[1].setValue(11)
+        dialog.btn_use.click()
+        return dialog
+
+    window.ask_start = answer
+    box.btn_compare.click()
+    qtbot.waitUntil(lambda: window.task is None and box.report is not None, timeout=60_000)
+    assert len(asked) == 2  # once per comparison
+    report = (box.report.parent / "report.md").read_text(encoding="utf-8")
+    assert "as you entered it" in report and "X 1 to 200, Y 11 to 50" in report
+    unsure = window_module.StartDialog(asked[0], window)
+    unsure.btn_unsure.click()
+    assert unsure.answer is None and unsure.result() == window_module.QDialog.DialogCode.Accepted
+
+
+def test_the_light_alone_does_not_give_a_place():
+    """Harmonics at the same place, but pixels that have nothing in common or are mirrored."""
+    mine = _frames(1, WIDE, light=True).mean(axis=0)
+    assert area.find_offset(mine, _frames(2, WIDE, light=True).mean(axis=0), (0, 0), light=True) == (0, 0)
+    light = _frames(3, WIDE, light=True).mean(axis=0) - _sensor()[10:50]
+    stranger = light + 100 + np.random.default_rng(99).normal(0, 2, light.shape)
+    assert area.find_offset(mine, stranger, (0, 0), light=True) is None
+    assert area.find_offset(mine, mine[:, ::-1], (0, 0), light=True) is None
+
+
+def test_tc_scans_with_different_widths(tmp_path, monkeypatch):
     def scan_images(seed, step, roi):
         images = _frames(seed + step, roi, light=True, times_us=np.arange(2) * 1000).astype(float)
         return np.rint(images * (1 + 0.2 * np.cos(2 * np.pi * step / 5.8))).astype(np.uint16)
@@ -202,6 +348,10 @@ def test_tc_scans_with_different_widths(tmp_path):
     assert _check(results, "Oscillation period")["verdict"] != parity.DIFFERENT
     with h5py.File(Path(results["output_dir"]) / "raw_look.h5", "r") as h5:
         assert {h5[name]["counts_by_column"].shape for name in h5} == {(24, 160)}
+    monkeypatch.setattr(area, "find_offset", lambda *_, **__: None)  # no recognizable pixel pattern
+    unsure = _compare("tc-scan", folder / "tc.tcs", tmp_path / "n")
+    heading = (Path(unsure["output_dir"]) / "report.md").read_text(encoding="utf-8").splitlines()[2]
+    assert heading.endswith("** (camera pixels not confirmed)")
 
 
 def test_find_offset_needs_a_clear_pattern():

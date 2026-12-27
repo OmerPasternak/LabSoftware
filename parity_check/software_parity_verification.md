@@ -71,6 +71,7 @@ Fill this in for **both** programs. Every line must be the same.
 | Setting | LabVIEW | New software |
 | --- | --- | --- |
 | Exposure time | | |
+| Delay from the trigger to the exposure | | |
 | ROI (x0, y0, x1, y1), same rows; X may differ (see "Different picture sizes") | | |
 | Pixel rate / readout mode | | |
 | Trigger mode and source | | |
@@ -82,7 +83,21 @@ Fill this in for **both** programs. Every line must be the same.
 
 The new software records most of these in every `.h5` file, and the report
 lists them. LabVIEW's `.txt` header is printed in the report for comparison by
-eye.
+eye, but it holds neither the exposure nor the trigger delay. Read those back
+from the camera:
+
+1. Record with LabVIEW, then close it. Leave the camera on and do not open the
+   new software.
+2. Double-click `read_camera_settings.bat` and type 1. Do the same after a
+   recording with the new software and type 2. The two are shown next to each
+   other, and lines that differ are marked (also saved in `camera_settings.txt`).
+3. Check the ROI line. If it is the ROI set in LabVIEW, the delay and exposure
+   are LabVIEW's too. If it is the whole sensor, LabVIEW reset the camera on
+   closing and the reading says nothing.
+
+It only asks the camera; it changes no setting and records nothing. It shows
+the delay that was **set**. When the exposure really opens has to be measured
+with an oscilloscope on the camera's exposure output.
 
 Only one program may hold the camera. **Close LabVIEW completely before
 connecting the new software, and the reverse.** Do the switch the same way
@@ -175,7 +190,8 @@ Each path is a folder or any file of a recording. `--part` is `dark`, `hhg`,
   Without it, peaks are found automatically. That is fine for a first look,
   but use reviewed windows for the final report.
 - `--rows START STOP`: the rows summed into each spectrum (zero-based,
-  half-open). The default is all rows except row 0, which holds the timestamp.
+  half-open, counted from the first compared row). The default is all rows
+  except row 0, which holds the timestamp.
 - `--labview-shape WIDTH HEIGHT`: only if the `.txt` header cannot be read.
 - `--labview-start X Y`: LabVIEW's first camera pixel, counted from 1; normally
   found by itself (see "Different picture sizes").
@@ -209,10 +225,52 @@ size. LabVIEW's picture is first assumed to start at X 1, with its rows centred
 on the new software's. A dark from each program then checks this: every pixel
 has its own small offset, so the two average darks fit together at one place
 only. If that is another place, it is used and reported. For HHG and TC scans,
-the darks in the box to the left are used.
+the darks in the box to the left are used as well; in the light recordings the
+smooth light is removed first. Every recording is placed on its own, in case the
+ROI was changed in between, and the "Blocks" table lists the camera pixels each
+one saved.
+
+If the pattern is too weak to tell, the window asks for the ROI start you set in
+LabVIEW (X and Y as on its panel, counted from 1). With **Not sure**, or without
+the window, the assumption is used and "Same camera pixels" says NOT CHECKED.
+
+LabVIEW's camera setting "binary & ascii" writes the time as readable text (0
+and 65535) over the top 8 rows. Those are not measured pixels, so these rows are
+left out for both programs, and the report says which. The files keep them. With
+the timestamp set to **binary** in LabVIEW, nothing is lost.
 
 Pictures of the same size but from other camera pixels are reported as FAIL,
 because then one program did not read the ROI you set.
+
+## Raw difference against noise
+
+This section comes first in the reports of the Dark, HHG, TC dark and External
+trigger boxes. It needs recordings from both programs.
+
+- **Pixels:** the difference of the two average pictures, divided for each pixel
+  by the noise expected from its own image-to-image scatter. Pure noise puts
+  68.3 / 95.4 / 99.7 % of the pixels within 1 / 2 / 3 times the noise. The second
+  half of each recording minus its first half shows how much one program differs
+  from itself. "Beyond noise" is what is left in ADU after the noise is taken off.
+- **Whole rows:** offset of each row, and whether it is mirrored about the middle
+  of the sensor, as an offset from the camera's two-sided readout would be.
+- **Areas beyond noise:** averages over 10 × 6 pixels that differ by more than
+  chance allows anywhere in the picture (5 % for one false alarm), with a map and
+  a list of places.
+- **Light of each harmonic** in every recording, relative to the first LabVIEW
+  recording. If LabVIEW was repeated, its change stands next to the new
+  software's. The background beside each harmonic is taken off, so this works
+  without darks.
+- **Kind of change:** how much of the difference on the harmonics is one common
+  brightness factor (exposure, gain or a weaker laser), and how much is a factor
+  per harmonic, a shift, a tilt or a change of width (only the light can do that).
+- **Along the recording:** light of all harmonics and position of the brightest
+  one, in 20 groups of images.
+- **Noise against light:** the variance of a pixel grows in proportion to its
+  light. The slope is the camera gain and must be the same in both programs.
+
+The harmonics are found in the average pictures: columns at least 0.5 ADU
+brighter than their surroundings and 6 times the ripple of the background.
 
 ## What the raw look shows
 
@@ -245,10 +303,14 @@ files.
 | Orientation (dark fixed pattern) | correlation of the per-pixel dark maps as saved vs flipped | mirrored images, even without light |
 | Frame count and order | `expected_frames`, the in-image camera counter, the `frame_id` metadata | dropped, repeated or reordered frames |
 | New-software settings constant | camera readback in every `.h5` | a setting changed during the session |
+| Raw pixels within noise | difference of the average pictures between the harmonics, beyond the expected noise | anything done to the pixels, offsets |
+| Regions beyond noise | areas of 10 × 6 pixels (INFO) | where the pictures differ |
+| Camera gain | slope of the pixel variance against the light; INFO if there is too little light to tell | gain, scaling, bit shifts |
 | Dark mean and noise | per block, drift-corrected | offset or readout-mode differences |
 | Dark map, pixel by pixel | RMS difference between programs vs within one program | pixel shuffling, per-pixel corrections |
 | Hot pixels | same positions (Jaccard overlap) | geometry or a hot-pixel correction in one program |
 | Bit depth | odd-value fraction and unused codes in the dark histogram | bit shifts, 12- vs 16-bit handling |
+| Light of each harmonic | background beside the harmonic taken off, per harmonic | a change of the light, also without darks |
 | Harmonic yield, position, widths (x, y) | per window, dark-subtracted, drift-corrected | scaling, offsets, geometry |
 | Shot-to-shot fluctuation, lag-1 autocorrelation | per harmonic and total | averaging, frame mixing, timing |
 | Harmonic–harmonic correlations | Pearson matrix between programs vs within one program | frame mixing, overlapping exposures |
@@ -300,6 +362,9 @@ LabVIEW's file names, the scans are compared by step number.
 | --- | --- | --- |
 | `dark_mean_adu` | ±0.5 ADU | mean dark level |
 | `dark_noise_adu` | ±5 % | median per-pixel dark noise |
+| `beyond_noise_adu` | ≤ 0.5 ADU | typical pixel difference left after the noise is taken off (one image has about 4 ADU of noise) |
+| `gain_ratio` | ±0.1 | new / LabVIEW slope of noise against light |
+| `harmonic_light_adu` | ±5 % | light of each harmonic per image, background taken off |
 | `harmonic_yield_adu`, `total_yield_adu` | ±5 % | mean yield per image |
 | `harmonic_centroid_x_px` | ±0.2 px | harmonic position along the spectrum |
 | `harmonic_width_x_px` | ±0.3 px | rms width along the spectrum |

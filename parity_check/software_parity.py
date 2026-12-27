@@ -104,12 +104,17 @@ DEFAULT_TOLERANCES: dict[str, tuple[str, float]] = {
     "pearson_matrix_ratio": ("max", 1.5),
     "hot_pixel_jaccard": ("min", 0.5),
     "lsb_fraction_difference": ("max", 0.1),
+    # Raw difference against noise (software_parity_noise.py), between the harmonics.
+    "beyond_noise_adu": ("max", 0.5),
+    "harmonic_light_adu": ("rel", 0.05),
+    "gain_ratio": ("abs", 0.1),
 }
 
 METRIC_UNITS = {
     "dark_mean_adu": "ADU",
     "dark_noise_adu": "ADU",
     "harmonic_yield_adu": "ADU/image",
+    "harmonic_light_adu": "ADU/image",
     "total_yield_adu": "ADU/image",
     "harmonic_centroid_x_px": "px",
     "harmonic_width_x_px": "px",
@@ -173,6 +178,9 @@ class ParityOptions:
     labview_shape: tuple[int, int] | None = None  # (width, height) override
     fallback_shape: tuple[int, int] | None = None  # (width, height) if no LabVIEW header gives the size
     labview_start: tuple[int, int] | None = None  # LabVIEW's first camera pixel (x, y), counted from 1; None: found
+    # The user's answers, by LabVIEW picture size (width, height): first pixel, or None for "not sure".
+    labview_starts: dict[tuple[int, int], tuple[int, int] | None] = field(default_factory=dict)
+    ask_labview_start: bool = False  # raise LabviewStartNeeded instead of assuming the first pixel
     trigger_rate_hz: float | None = None  # judge the image times against this external trigger; None: do not
     rows: tuple[int, int] | None = None  # zero-based half-open y range for spectra
     harmonics_path: Path | None = None
@@ -529,6 +537,14 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _saved_trigger_delay(meta: dict[str, Any]) -> float | None:
+    """Delay from trigger to exposure start (s) in the camera readback the new software saves, or None."""
+    try:
+        return float(json.loads(_plain(meta["camera_configuration_json"]))["delay time"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def interrupted_files(block: Block, files: list[Path]) -> list[Path]:
     """The ``.h5.partial`` files of this recording; in a folder shared by several runs, only those of its run."""
     runs = {path.name.split("_step_")[0] for path in files}  # <experiment>_<run id>
@@ -570,6 +586,10 @@ def _open_new_block(block: Block, batch_size: int) -> _Source:
                 if key in settings and settings[key] != value:
                     problems.append(f"setting {key} differs between the block's files")
                 settings.setdefault(key, value)
+        delay = _saved_trigger_delay(meta)
+        if delay is not None:
+            if settings.setdefault("trigger_delay_s", delay) != delay:
+                problems.append("setting trigger_delay_s differs between the block's files")
         with h5py.File(filesystem_path(path), "r") as h5:
             records = h5["frame_metadata/json"][:] if "frame_metadata/json" in h5 else []
         if len(records) != shape[0]:
@@ -1377,6 +1397,8 @@ def subtracted_dark_problems(darks: list[BlockSummary], light: list[Any]) -> lis
         for other in (item for item in light if item.block.software == dark.block.software):
             if other.saved_shape != dark.saved_shape:
                 found.append(f"image size {dark.saved_shape} instead of {other.saved_shape} (rows, columns)")
+            elif other.image_shape != dark.image_shape:
+                found.append("it does not hold all the camera pixels that are compared, so it is not subtracted")
             for key, label in _DARK_MUST_MATCH.items():
                 mine, theirs = dark.settings.get(key), other.settings.get(key)
                 same = mine == theirs or (isinstance(mine, float) and isinstance(theirs, float)
@@ -1385,6 +1407,12 @@ def subtracted_dark_problems(darks: list[BlockSummary], light: list[Any]) -> lis
                     found.append(f"{label} {mine} instead of {theirs}")
         problems += [f"{dark.block.name}: {text}" for text in dict.fromkeys(found)]
     return problems
+
+
+def unconfirmed_pixels(checks: list[dict[str, Any]]) -> str:
+    """What to add to the overall verdict when nothing shows that both programs' camera pixels are the same."""
+    return "camera pixels not confirmed" if any(
+        check["check"] == "Same camera pixels" and check["verdict"] == NOT_CHECKED for check in checks) else ""
 
 
 def labview_files_check(items: list[Any]) -> dict[str, str] | None:
@@ -1405,11 +1433,13 @@ def labview_files_check(items: list[Any]) -> dict[str, str] | None:
 
 
 def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
-                   area_checks: list[dict[str, str]] | None = None) -> dict[str, Any]:
+                   area_checks: list[dict[str, str]] | None = None,
+                   noise_results: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run every comparison on summarized blocks; return a JSON-friendly result.
 
     ``area_checks`` say which camera pixels are compared, from
-    ``software_parity_area.match_areas``.
+    ``software_parity_area.match_areas``; ``noise_results`` are those of
+    ``software_parity_noise.compare_noise`` per kind.
     """
     checks: list[dict[str, Any]] = []
     results: dict[str, Any] = {"checks": checks}
@@ -1635,7 +1665,15 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
         add_check("Dark frames", NOT_CHECKED, "needs darks from both programs")
     results["dark"] = dark_info
 
-    # 5. HHG ----------------------------------------------------------------
+    # 5. Raw difference against noise --------------------------------------
+    from .software_parity_noise import noise_checks  # it imports this module
+
+    for kind, found in (noise_results or {}).items():
+        both = len(noise_results) > 1
+        for check in noise_checks(found, options):
+            checks.append({**check, "check": check["check"] + (f" ({kind})" if both else "")})
+
+    # 6. HHG ----------------------------------------------------------------
     hhg = by_kind[HHG]
     windows: list[dict[str, Any]] = []
     hhg_info: dict[str, Any] = {}
@@ -1658,8 +1696,13 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
                 windows = [w for w in windows if w["label"] not in outside]
             hhg_info["windows_source"] = str(options.harmonics_path)
         else:
-            windows = detect_harmonic_windows(reference)
-            hhg_info["windows_source"] = "detected automatically on the new-software mean spectrum"
+            # The search in the average pictures copes with a sloping dark level; the one in the spectrum with
+            # harmonics that fill the picture.
+            lit = (noise_results or {}).get(HHG, {}).get("windows", [])
+            windows = [{"label": name, "x_start": first, "x_stop": end, "peak_x": peak}
+                       for name, (first, end, peak) in zip(noise_results[HHG]["names"] if lit else [], lit)] \
+                or detect_harmonic_windows(reference)
+            hhg_info["windows_source"] = "detected automatically on the average picture"
         hhg_info["windows"] = windows
         hhg_info["windows_first_column"] = hhg_new[0].block.origin[1]
         hhg_info["reference_spectrum"] = reference
@@ -1778,6 +1821,16 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
         add_check("HHG comparison", NOT_CHECKED, "needs HHG recordings from both programs")
     results["hhg"] = hhg_info
 
+    # Light of each harmonic, background taken off; also when a "dark" turns out to contain light.
+    for kind, found in (noise_results or {}).items():
+        lights = {order: values for order, _, values in found.get("light", [])}
+        blocks = [s for s in by_kind[kind] if s.block.order in lights]
+        for number, name in enumerate(found["names"] if blocks else []):
+            values = [lights[s.block.order][number] for s in blocks]
+            metric_rows.append(_compare_metric(
+                blocks, [value for value, _, _ in values], "harmonic_light_adu", name, options,
+                [(error, dof) for _, error, dof in values], drift_excluded=_programs_alternate(blocks)))
+
     # Metric verdicts -------------------------------------------------------
     results["metrics"] = metric_rows
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -1808,6 +1861,7 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
     unchecked = [software for software, row in results.get("trigger", {}).items() if row.get("follows") is None]
     if unchecked and not results["scope"]:
         results["scope"] = "trigger timing not checked for " + " and ".join(SOFTWARE_NAMES[s] for s in unchecked)
+    results["scope"] = "; ".join(filter(None, (results["scope"], unconfirmed_pixels(checks))))
     if FAIL in verdicts or DIFFERENT in verdicts:
         overall = DIFFERENT if len(programs) == 2 else FAIL
     elif not compared:
@@ -2046,12 +2100,14 @@ def _markdown(summaries: list[BlockSummary], results: dict[str, Any], options: P
     for check in results["checks"]:
         lines.append(f"| {check['check']} | **{check['verdict']}** | {check['detail'].replace('|', '/')} |")
     lines += ["", "## Blocks", "",
-              "| Order | Program | Kind | Frames | Images compared | Size (rows x cols) | Max value | Path | Notes |",
-              "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+              "| Order | Program | Kind | Frames | Images compared | Size (rows x cols) | Camera pixels saved | Max value | "
+              "Path | Notes |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    places = results.get("camera_pixels", {})
     for s in summaries:
         lines.append(f"| {s.block.order} | {SOFTWARE_NAMES[s.block.software]} | {s.block.kind} | "
                      f"{_fmt(s.native_frames)} | {s.images} | {s.saved_shape[0]} x {s.saved_shape[1]} | "
-                     f"{_fmt(s.max_value, 6)} | `{s.block.path}` | {s.block.notes.replace('|', '/')} |")
+                     f"{places.get(s.block.order, '-')} | {_fmt(s.max_value, 6)} | `{s.block.path}` | {s.block.notes.replace('|', '/')} |")
     block_warnings = [f"{s.block.name}: {w}" for s in summaries for w in s.warnings]
     if block_warnings:
         lines += ["", "Warnings:", ""] + [f"- {w}" for w in block_warnings]
@@ -2284,6 +2340,7 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
     output = Path(output_dir)
     check_report_folder(output, [block.data_folder for block in blocks])
     from .software_parity_area import match_areas  # these import this module
+    from .software_parity_noise import compare_noise, noise_lines, stored_noise, write_noise_figures
     from .software_parity_raw import raw_look_lines, write_raw_arrays, write_raw_figures
 
     area = match_areas(blocks, options, [b for b in blocks if options.focus in (None, b.kind)], log)
@@ -2295,13 +2352,18 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
         log(f"Reading {block.name}: {block.path}")
         summaries.append(summarize_block(block, options))
     log("Comparing ...")
-    results = compare_blocks(summaries, options, area.checks)
-    filesystem_path(output).mkdir(parents=True, exist_ok=True)
     shown = focused(summaries, options)
+    kinds = [kind for kind in (DARK, HHG) if any(s.block.kind == kind for s in shown)]
+    noise = {kind: found for kind in kinds if (found := compare_noise(shown, kind, area.first_pixel_yx)) is not None}
+    results = compare_blocks(summaries, options, area.checks, noise)
+    results["camera_pixels"] = area.places
+    filesystem_path(output).mkdir(parents=True, exist_ok=True)
     raw_figures = write_raw_figures(shown, output / "figures") if options.make_figures else []
     figures = _write_figures(summaries, results, output / "figures", options) if options.make_figures else []
     write_raw_arrays(shown, output / "raw_look.h5")
-    raw = raw_look_lines(shown, raw_figures)
+    raw = [line for kind, found in noise.items() for line in noise_lines(
+        found, kind, write_noise_figures(found, kind, output / "figures") if options.make_figures else [])]
+    raw += raw_look_lines(shown, raw_figures)
     if options.trigger_rate_hz is not None:
         from .software_parity_trigger import trigger_lines, write_trigger_figure
 
@@ -2310,6 +2372,7 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
     report = _markdown(summaries, results, options, source, figures, notes, raw, title)
     write_report_pages(output, report, f"{title}: {results['overall']}")
     stored = {key: value for key, value in results.items() if key not in ("dark_histograms",)}
+    stored["noise"] = {kind: stored_noise(found) for kind, found in noise.items()}
     stored["source"] = source
     stored["notes"] = notes
     stored["options"] = {"labview_image": options.labview_image.describe(), "rows": options.rows,

@@ -76,7 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trigger-rate", type=float, metavar="HZ",
                         help="External trigger rate for --part trigger (default 1000).")
     parser.add_argument("--rows", type=int, nargs=2, metavar=("START", "STOP"),
-                        help="Zero-based, half-open rows summed into each spectrum (default: all but row 0).")
+                        help="Zero-based, half-open rows summed into each spectrum, counted from the first "
+                             "compared row (default: all but row 0).")
     parser.add_argument("--harmonics", type=Path,
                         help="Reviewed harmonic windows for plain HHG (JSON from scripts/mark_harmonic_limits.py). "
                              "Default: detect peaks automatically.")

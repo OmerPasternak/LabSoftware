@@ -26,7 +26,7 @@ LOOSE = dict(parity.DEFAULT_TOLERANCES, harmonic_rel_fluctuation=("rel", 0.6),
              total_rel_fluctuation=("rel", 0.6), harmonic_lag1_autocorrelation=("abs", 1.0),
              total_lag1_autocorrelation=("abs", 1.0), harmonic_yield_adu=("rel", 0.1),
              total_yield_adu=("rel", 0.1), harmonic_width_y_px=("abs", 0.8),
-             harmonic_centroid_y_px=("abs", 0.8))
+             harmonic_centroid_y_px=("abs", 0.8), harmonic_light_adu=("rel", 0.2))
 
 
 def _sensor_pattern() -> np.ndarray:

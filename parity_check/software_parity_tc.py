@@ -72,6 +72,7 @@ from .software_parity import (
     labview_image_size,
     read_labview_file,
     subtracted_dark_problems,
+    unconfirmed_pixels,
     summarize_block,
     write_report_pages,
     write_results_json,
@@ -611,7 +612,7 @@ def compare_scans(scans: list[ScanSummary], options: ParityOptions,
         results["overall"] = NOT_COMPARED
     else:
         results["overall"] = INCONCLUSIVE if INCONCLUSIVE in verdicts else PASS
-    results["scope"] = ""
+    results["scope"] = unconfirmed_pixels(checks)
     return results
 
 
@@ -785,8 +786,9 @@ def _write_arrays(scans: list[ScanSummary], path: Path) -> None:
 
 def _markdown(scans: list[ScanSummary], results: dict[str, Any], options: ParityOptions, notes: list[str],
               raw_figures: list[str], figures: list[str]) -> str:
-    overall = results["overall"]
-    lines = ["# LabVIEW vs new software: TC scan", "", f"## Overall verdict: **{overall}**", "",
+    overall, scope = results["overall"], results["scope"]
+    lines = ["# LabVIEW vs new software: TC scan", "",
+             f"## Overall verdict: **{overall}**" + (f" ({scope})" if scope and overall != NOT_COMPARED else ""), "",
              f"{overall}: {_VERDICT_MEANING[overall]}", ""]
     notes = notes + [f"{SOFTWARE_NAMES[s.block.software]} {s.name}: {note}" for s in scans for note in s.notes]
     if notes:

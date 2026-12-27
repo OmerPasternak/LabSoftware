@@ -20,8 +20,8 @@ Row 0 holds the camera timestamp, so sums, averages and extremes leave it out;
 the pictures of the first image show it as saved. Pixel positions in the
 tables count from 1 and are given as (x, y), as MATLAB indexes the arrays it
 reads from both file formats. If the programs saved different parts of the
-sensor, only the pixels both have are shown (``Block.crop``), and positions
-count from the first of those; the MATLAB lines give the position in the file.
+sensor, only the pixels both have are shown, without the rows of LabVIEW's time
+text (``Block.crop``), and positions count from the first of those; the MATLAB lines give the position in the file.
 Units: ADU (camera counts), pixels.
 """
 
@@ -420,7 +420,7 @@ def raw_look_lines(summaries: list[BlockSummary], figures: list[str]) -> list[st
     lines = ["## Raw look", "",
              "Straight from the files: nothing subtracted, normalized, smoothed or lined up. LabVIEW is on the "
              "left, the new software on the right, with the same axes. Row 1 (camera timestamp) is left out of "
-             "the numbers." + (" Only the camera pixels that both programs saved are shown."
+             "the numbers." + (" Only the camera pixels that are compared are shown."
                                if any(s.block.crop is not None for s in summaries) else ""), ""]
     for kind in (DARK, HHG):
         lines += _glance_lines(summaries, kind)
