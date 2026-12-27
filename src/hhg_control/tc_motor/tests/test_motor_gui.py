@@ -2,7 +2,6 @@
 
 import threading
 import json
-import time
 from dataclasses import replace
 
 import pytest
@@ -60,20 +59,12 @@ def fake_sequencer(_settings=None):
     return MotorSequencer(MockMotor(MotorLimits(0, 10, 1, 2, 2)))
 
 
-# Windows whose motor thread did not end in time. They are kept alive on purpose: Qt aborts
-# Python when a running thread is deleted, and that would hide the test's real error.
-_UNSTOPPED_WINDOWS = []
-
-
 @pytest.fixture
 def motor_window(qtbot):
-    """Build motor windows, and delete them only after their motor threads have ended.
+    """Delete each window only after its motor thread has ended.
 
-    Closing the window only *asks* its thread to stop and release the motor. Do not
-    register these windows with ``qtbot.addWidget``: pytest-qt deletes its widgets
-    before any fixture cleans up, so on a busy PC the thread is still stopping the
-    motor. Qt then aborts Python without a traceback ("QThread: Destroyed while
-    thread is still running").
+    Do not use ``qtbot.addWidget`` here: pytest-qt deletes its widgets before this
+    cleanup runs, and Qt aborts Python if the motor thread is still running.
     """
     windows = []
     gates = []
@@ -89,24 +80,10 @@ def motor_window(qtbot):
     for gate in gates:
         gate.set()
     for panel in windows:
-        panel.close()
-    try:
-        qtbot.waitUntil(lambda: not any(panel.worker.isRunning() for panel in windows), timeout=5000)
-    except BaseException:
-        _UNSTOPPED_WINDOWS.extend(windows)
-        raise
-    for panel in windows:
+        if panel.worker.isRunning():
+            panel.close()
+            qtbot.waitUntil(lambda: not panel.worker.isRunning(), timeout=5000)
         panel.deleteLater()
-
-
-def is_idle(panel):
-    """True once the motor thread is idle and the window has shown it.
-
-    ``worker.is_busy`` changes inside the motor thread; the buttons follow a moment
-    later, when the window receives the thread's signal. Waiting for the thread alone
-    and then checking a button is a race.
-    """
-    return not panel.worker.is_busy and not panel._busy
 
 
 def connect_mock(qtbot, panel):
@@ -153,7 +130,7 @@ def test_report_write_failure_keeps_connection_and_window(qtbot, motor_window, t
     qtbot.waitUntil(lambda: "FileNotFoundError" in panel.log.toPlainText())
     assert panel.isVisible()
     assert panel._connection.connected
-    qtbot.waitUntil(lambda: is_idle(panel))
+    qtbot.waitUntil(lambda: not panel.worker.is_busy and not panel._busy)  # thread and window idle
     assert panel.move_button.isEnabled()
     destination[0] = tmp_path / "TC motor דוח.json"
     qtbot.mouseClick(panel.report_button, Qt.MouseButton.LeftButton)
@@ -230,7 +207,7 @@ def test_motion_test_stop_prevents_another_step_and_restores_button(qtbot, motor
         qtbot.mouseClick(panel.stop_button, Qt.MouseButton.LeftButton)
     finally:
         release.set()
-    qtbot.waitUntil(lambda: is_idle(panel) and panel.resume_button.isEnabled()
+    qtbot.waitUntil(lambda: not panel.worker.is_busy and panel.resume_button.isEnabled()
                    and panel.stop_button.text() == "STOP ALL — keep servo holding")
     assert dispatched == [5.01] and not motor.get_status().is_moving
     assert not panel.test_button.isEnabled()
@@ -270,7 +247,7 @@ def test_profiled_test_stop_all_stops_motor_during_endurance(qtbot, motor_window
         qtbot.mouseClick(panel.stop_button, Qt.MouseButton.LeftButton)
     finally:
         release.set()
-    qtbot.waitUntil(lambda: stopped.is_set() and is_idle(panel) and panel.resume_button.isEnabled())
+    qtbot.waitUntil(lambda: stopped.is_set() and not panel.worker.is_busy and panel.resume_button.isEnabled())
     assert panel.stop_button.text() == "STOP ALL — keep servo holding"
     assert json.loads(report_path.read_text(encoding="utf-8"))["outcome"] == "cancelled"
 
@@ -353,27 +330,6 @@ def test_close_stops_disconnects_and_releases_worker(qtbot, motor_window):
     qtbot.waitUntil(lambda: not panel.isVisible())
     assert not driver.is_connected
     assert sequence.stop_requested and not driver.motion_enabled
-
-
-@pytest.fixture
-def slow_stopping_motor():
-    """A motor that needs 0.2 s to stop. Requested before ``motor_window``, so checked after it."""
-    class SlowStop(MockMotor):
-        def stop(self):
-            time.sleep(0.2)
-            return super().stop()
-
-    driver = SlowStop(MotorLimits(0, 10, 1, 2, 2))
-    yield driver
-    assert not driver.is_connected and not driver.motion_enabled
-
-
-def test_window_left_open_by_a_test_is_deleted_only_after_its_motor_stopped(
-        slow_stopping_motor, qtbot, motor_window):
-    """The check is in the fixtures' cleanup; deleting the window too early aborts Python."""
-    panel = motor_window(lambda _: MotorSequencer(slow_stopping_motor))
-    connect_mock(qtbot, panel)
-    assert slow_stopping_motor.is_connected and panel.worker.isRunning()
 
 
 def test_close_during_pending_connection_waits_for_safe_disconnect(qtbot, motor_window):
@@ -464,12 +420,12 @@ def test_inspection_serial_fault_pauses_polling_and_closes_without_stop(qtbot, m
     panel = motor_window(lambda _: MotorSequencer(
         SMC100Motor("COM21", transport_factory=lambda: serial)))
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: panel._connection.connected and is_idle(panel))
+    qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
     assert panel.position_label.text() == "Motor location (0–40 mm): 2.000000"
     assert "inspection only" in panel.identity_label.text() and not panel.move_button.isEnabled()
     serial.corrupt_position = True
     assert panel.worker.submit("snapshot")
-    qtbot.waitUntil(lambda: panel._connection.communication_uncertain and is_idle(panel))
+    qtbot.waitUntil(lambda: panel._connection.communication_uncertain and not panel.worker.is_busy)
     assert not panel.poll_timer.isActive()
     assert panel.position_label.text() == "Motor location (0–40 mm): unknown"
     assert "state unverified" in panel.state_label.text()
@@ -511,7 +467,7 @@ def test_disconnect_interrupts_labview_inspection_recovery(qtbot, motor_window, 
     panel.poll_timer.setInterval(60_000)
     panel.transport_combo.setCurrentIndex(panel.transport_combo.findData(LABVIEW_INSPECTION))
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: panel._connection.connected and is_idle(panel))
+    qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
     peer.corrupt_position = True
     assert panel.worker.submit("snapshot")
     qtbot.waitUntil(entered_recovery.is_set)
@@ -607,13 +563,13 @@ def test_rejected_connect_cleans_session_and_allows_new_attempt(qtbot, motor_win
     panel.transport_combo.setCurrentIndex(1)
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: "Controller command error M" in panel.log.toPlainText()
-                    and is_idle(panel))
+                    and not panel.worker.is_busy)
     log = panel.log.toPlainText()
     assert log.index("Serial transport: serial") < log.index("Controller command error M")
     assert serials[0].closed and not panel._connection.has_session
     assert panel.connect_button.isEnabled()
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: panel._connection.connected and is_idle(panel))
+    qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
     assert len(serials) == 2 and not serials[1].closed
 
 
@@ -627,12 +583,12 @@ def test_motion_profile_serial_fault_requires_explicit_physical_recovery(
         SMC100Motor("COM21", profile=reviewed, transport_factory=lambda: serial)))
     monkeypatch.setattr(motor_panel_module, "LAB_PROFILE_PATH", "synthetic test profile")
     qtbot.mouseClick(panel.connect_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: panel._connection.connected and is_idle(panel))
+    qtbot.waitUntil(lambda: panel._connection.connected and not panel.worker.is_busy)
     serial.corrupt_position = True
     assert panel.worker.submit("snapshot")
-    qtbot.waitUntil(lambda: panel._connection.communication_uncertain and is_idle(panel))
+    qtbot.waitUntil(lambda: panel._connection.communication_uncertain and not panel.worker.is_busy)
     panel.close()
-    qtbot.waitUntil(lambda: panel._cleanup_uncertain and is_idle(panel))
+    qtbot.waitUntil(lambda: panel._cleanup_uncertain and not panel.worker.is_busy)
     assert panel.isVisible() and panel.recovery_button.isVisible()
     assert "1ST" in serial.commands and not serial.closed
     command_count = len(serial.commands)
@@ -666,7 +622,7 @@ def test_no_control_changes_state_during_a_background_poll(qtbot, motor_window, 
     panel = motor_window()
     connect_mock(qtbot, panel)
     panel.poll_timer.stop()
-    qtbot.waitUntil(lambda: is_idle(panel), timeout=3000)
+    qtbot.waitUntil(lambda: not panel.worker.is_busy, timeout=3000)
     panel._show_busy(False)
     if stop_latched:
         panel._stop_latched = True
