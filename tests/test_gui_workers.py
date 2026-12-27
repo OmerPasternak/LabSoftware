@@ -10,7 +10,7 @@ from PyQt6.QtCore import Qt
 pytest.importorskip("pytestqt")
 
 from tests.fakes.camera import MockPcoCamera
-from tests.fakes.window import connect_window, fake_scan_motor
+from tests.fakes.window import connect_window, fake_scan_motor, record_without_motor
 from hhg_control.drivers.base_camera import TriggerMode
 from hhg_control.sequencer.scan_manager import CameraScanManager
 from hhg_control.ui.camera.camera_panel import CameraMainWindow
@@ -162,6 +162,7 @@ def test_external_trigger_checkbox_applies_and_reads_back_mock_mode(qtbot, tmp_p
     window.scan_manager.set_storage_dir(tmp_path)
     window.txt_storage_dir.setText(str(tmp_path))
     connect_window(qtbot, window, camera)
+    record_without_motor(window)
     window.spn_roi_x0.setValue(800)
     window.spn_roi_x1.setValue(1056)
     window.spn_roi_y0.setValue(1052)

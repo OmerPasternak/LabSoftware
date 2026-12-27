@@ -11,11 +11,13 @@ pytest.importorskip("pytestqt")
 
 from hhg_control.camera.drivers.base_camera import TriggerMode
 from tests.fakes.camera import MockPcoCamera
+from tests.fakes.motor import SIMULATED_SCAN_MOTOR_LIMITS, MockMotor
 from tests.fakes.window import connect_window
 from hhg_control.gui.camera.camera_panel import CameraMainWindow
 import hhg_control.gui.camera.camera_panel as camera_panel
 from hhg_control.tc_motor.drivers.base import MotorStatus
 from hhg_control.tc_motor.lab_settings import MOTOR_SETTLE_S
+from hhg_control.tc_motor.sequencer import MotorSequencer
 
 
 def _connected_window(qtbot, tmp_path):
@@ -47,6 +49,41 @@ def test_motor_connects_with_camera(qtbot, tmp_path):
     assert not window.btn_motor_connect.isEnabled()  # retry only after a failed connection
     window._on_camera_disconnected()
     qtbot.waitUntil(lambda: window.motor is None and window.active_motor_task is None, timeout=5000)
+
+
+def test_start_opens_at_the_motor_position(qtbot, tmp_path, monkeypatch):
+    """Start used to open at 0, so a measurement could be taken away from the motor's position."""
+    window = _connected_window(qtbot, tmp_path)  # the fake motor stands at 5 mm
+    assert window.spn_start_val.value() == 5.0
+    assert window.spn_end_val.value() == pytest.approx(5.0 + 9 * 0.05)  # Step and Steps unchanged
+    assert window.motor.snapshot().position_mm == pytest.approx(5.0)  # connecting moved nothing
+    # Another program may move the motor in between: the next GO reads it again.
+    _disconnect_motor(qtbot, window)
+    moved = MotorSequencer(MockMotor(SIMULATED_SCAN_MOTOR_LIMITS, initial_position_mm=7.25))
+    moved.connect()
+    monkeypatch.setattr(camera_panel, "create_scan_motor", lambda: moved)
+    window._connect_motor()
+    qtbot.waitUntil(lambda: window.motor is moved and window.active_motor_task is None, timeout=5000)
+    assert window.spn_start_val.value() == 7.25
+
+
+@pytest.mark.parametrize("box, value", [("spn_start_val", 12.0), ("spn_end_val", 13.5)])
+def test_a_range_typed_before_the_motor_connects_is_kept(qtbot, tmp_path, box, value):
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    getattr(window, box).setValue(value)
+    typed = window.spn_start_val.value(), window.spn_step_size.value(), window.spn_end_val.value()
+    camera = MockPcoCamera()
+    camera.connect()
+    connect_window(qtbot, window, camera)
+    assert (window.spn_start_val.value(), window.spn_step_size.value(), window.spn_end_val.value()) == typed
+
+
+def test_reconnecting_keeps_the_range_of_a_paused_measurement(qtbot, tmp_path):
+    window = _connected_window(qtbot, tmp_path)
+    window._paused_step = 2
+    window._open_start_at_motor(9.0)
+    assert window.spn_start_val.value() == 5.0
 
 
 def _wait_motor_idle(qtbot, window):

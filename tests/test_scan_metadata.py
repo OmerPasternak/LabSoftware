@@ -137,7 +137,7 @@ def test_motor_scan_files_carry_metadata_next_to_motor_readbacks(tmp_path):
 def _window(qtbot, tmp_path, **kwargs):
     pytest.importorskip("pytestqt")
     from hhg_control.gui.camera.camera_panel import CameraMainWindow
-    from tests.fakes.window import connect_window
+    from tests.fakes.window import connect_window, record_without_motor
 
     camera = MockPcoCamera()
     camera.connect()
@@ -151,6 +151,7 @@ def _window(qtbot, tmp_path, **kwargs):
     window.spn_roi_y0.setValue(1052)
     window.spn_roi_y1.setValue(1108)
     connect_window(qtbot, window, camera)
+    record_without_motor(window)
     return window
 
 

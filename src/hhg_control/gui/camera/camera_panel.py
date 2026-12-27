@@ -247,6 +247,7 @@ class CameraMainWindow(QMainWindow):
         self._is_live_active: bool = False
         self._is_rendering: bool = False
         self._is_updating_range: bool = False
+        self._scan_range_edited: bool = False  # Start or End set by the operator, not by GO
         self._is_updating_roi: bool = False
         self._paused_step: Optional[int] = None
         self._paused_run_id: Optional[str] = None
@@ -760,6 +761,8 @@ class CameraMainWindow(QMainWindow):
         self.spn_start_val.setRange(-1e6, 1e6)
         self.spn_start_val.setDecimals(4)
         self.spn_start_val.setValue(0.0)
+        self.spn_start_val.setToolTip(
+            "First position in mm. GO sets it to where the TC motor is, unless you already changed Start or End.")
         self.spn_start_val.valueChanged.connect(self._on_start_val_changed)
         lay_exp.addWidget(self.spn_start_val, 1, 0, 1, 3)
 
@@ -1231,6 +1234,7 @@ class CameraMainWindow(QMainWindow):
             f"{limits.range_text()}; at {status.position_mm:.4f} mm."
         )
         self.spn_motor_target.setValue(status.position_mm)
+        self._open_start_at_motor(status.position_mm)
         self._show_motor_status(status)
         self._refresh_motor_controls()
 
@@ -2978,9 +2982,22 @@ class CameraMainWindow(QMainWindow):
     # =========================================================================
     # Two-Way Automatic Calculation & Display Sync for Experiment Parameters
     # =========================================================================
+    def _open_start_at_motor(self, position_mm: float) -> None:
+        """Set Start to the motor's position (mm) when it connects; nothing moves.
+
+        End follows from Step and Steps. A Start or End the operator changed is
+        kept, and so is the range of a paused measurement.
+        """
+        if self._scan_range_edited or self._paused_step is not None:
+            return
+        self.spn_start_val.setValue(position_mm)
+        self._scan_range_edited = False  # set by this change, not by the operator
+        self._append_log(f"[MOTOR] Start set to the motor's position, {self.spn_start_val.value():.4f} mm.")
+
     def _on_start_val_changed(self) -> None:
         if self._is_updating_range:
             return
+        self._scan_range_edited = True
         self._is_updating_range = True
         try:
             start = self.spn_start_val.value()
@@ -3021,6 +3038,7 @@ class CameraMainWindow(QMainWindow):
     def _on_end_val_changed(self) -> None:
         if self._is_updating_range:
             return
+        self._scan_range_edited = True
         self._is_updating_range = True
         try:
             start = self.spn_start_val.value()

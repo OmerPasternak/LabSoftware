@@ -392,13 +392,14 @@ def test_long_run_timing_history_is_bounded_without_losing_totals():
 def test_gui_measurement_button_waits_for_verified_completion(qtbot, camera, tmp_path, monkeypatch):
     from hhg_control.ui.camera.camera_panel import CameraMainWindow
     from PyQt6.QtWidgets import QMessageBox
-    from tests.fakes.window import connect_window
+    from tests.fakes.window import connect_window, record_without_motor
     def unexpected_warning(*args):
         pytest.fail(f"Unexpected GUI warning: {args[1:]}")
     monkeypatch.setattr(QMessageBox, "warning", unexpected_warning)
     window = CameraMainWindow()
     qtbot.addWidget(window)
     connect_window(qtbot, window, camera)
+    record_without_motor(window)
     window.txt_storage_dir.setText(str(tmp_path))
     window.scan_manager.set_storage_dir(tmp_path)
     for widget, value in zip((window.spn_roi_x0, window.spn_roi_y0,

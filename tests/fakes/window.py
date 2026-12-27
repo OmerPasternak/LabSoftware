@@ -22,6 +22,15 @@ def connect_window(qtbot, window, camera) -> None:
     qtbot.waitUntil(lambda: window.motor is not None and window.active_motor_task is None, timeout=5000)
 
 
+def record_without_motor(window) -> None:
+    """Make Take Measurement record with the camera alone; call it once the motor is connected.
+
+    Connecting sets Start to the motor's position. At 0 the motor cannot go to Start, so
+    the window asks, and ``tests/conftest.py`` answers "Record without moving".
+    """
+    window.spn_start_val.setValue(0.0)
+
+
 def allow_motor_scan(monkeypatch, window, start_mm=5.0) -> list:
     """Give Take Measurement a Start inside the motor's range, so that it moves the motor.
 
