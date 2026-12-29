@@ -272,6 +272,15 @@ trigger boxes. It needs recordings from both programs.
 The harmonics are found in the average pictures: columns at least 0.5 ADU
 brighter than their surroundings and 6 times the ripple of the background.
 
+## Motor position
+
+The report starts with where the TC motor stood in every recording, and
+`results.json` has the same as its first entry, `motor_position`. For the new
+software it is the motor's readback in the `.h5` file, or, if the recording did
+not move the motor, the position in the first `.verification.json` (recordings
+since 2026-12-29). LabVIEW's files do not hold it: compare with **Current TCS
+position** on its panel. It changes no verdict.
+
 ## What the raw look shows
 
 Nothing is subtracted, normalized, smoothed or lined up. Every graph is a pair

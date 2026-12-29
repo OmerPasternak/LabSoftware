@@ -2340,6 +2340,7 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
     output = Path(output_dir)
     check_report_folder(output, [block.data_folder for block in blocks])
     from .software_parity_area import match_areas  # these import this module
+    from .software_parity_motor import motor_lines, motor_positions
     from .software_parity_noise import compare_noise, noise_lines, stored_noise, write_noise_figures
     from .software_parity_raw import raw_look_lines, write_raw_arrays, write_raw_figures
 
@@ -2369,9 +2370,11 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
 
         trigger_figures = write_trigger_figure(shown, output / "figures") if options.make_figures else []
         raw = trigger_lines(results["trigger"], options.trigger_rate_hz, trigger_figures) + raw
-    report = _markdown(summaries, results, options, source, figures, notes, raw, title)
+    motor = motor_positions(shown)
+    report = _markdown(summaries, results, options, source, figures, notes, motor_lines(motor) + raw, title)
     write_report_pages(output, report, f"{title}: {results['overall']}")
-    stored = {key: value for key, value in results.items() if key not in ("dark_histograms",)}
+    stored = {"motor_position": motor,  # first, to be found at a glance
+              **{key: value for key, value in results.items() if key not in ("dark_histograms",)}}
     stored["noise"] = {kind: stored_noise(found) for kind, found in noise.items()}
     stored["source"] = source
     stored["notes"] = notes
