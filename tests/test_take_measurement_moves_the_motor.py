@@ -328,7 +328,7 @@ def test_continue_never_mixes_real_positions_with_labels(qtbot, window, moves, a
             names.add(h5f.attrs["scan_parameter_name"])
             assert "motor_setpoint_mm" in h5f.attrs
     assert names == {"TC motor position (mm)"} and len(list(tmp_path.rglob("*.h5"))) == 3
-    assert "TC motor position (mm): 6.0000" in window.lbl_scan_progress.text()
+    assert "TC motor position: 6.0000" in window.lbl_scan_progress.text()
     assert not window.txt_scan_param.isReadOnly() and window.txt_scan_param.text() == "Delay Stage (mm)"
 
 

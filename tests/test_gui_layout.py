@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 from PyQt6.QtCore import QEvent, QObject, QPoint, Qt
-from PyQt6.QtWidgets import QApplication, QLabel, QToolTip, QWidget
+from PyQt6.QtWidgets import QAbstractSpinBox, QApplication, QLabel, QToolTip, QWidget
 
 from hhg_control.drivers.base_camera import ReadoutMode
 from tests.fakes.camera import MockPcoCamera
@@ -112,6 +112,9 @@ def test_full_frame_and_color_scale_fit_when_window_resizes():
         assert not window.grp_color_scale.isVisible()
         assert not window.spn_clim_high.isVisible()
         assert not window.spn_clim_low.isVisible()
+        # Before the first frame: the full sensor in black, as on the LabVIEW panel.
+        assert window.axis.get_facecolor() == (0, 0, 0, 1)
+        assert window.axis.get_xlim() == (0, 2560) and window.axis.get_ylim() == (2160, 0)
         frame = np.arange(216 * 256, dtype=np.uint16).reshape(216, 256)
         window._update_display(frame, {"roi": (0, 0, 2560, 2160)})
         assert window.grp_color_scale.isVisible()
@@ -150,16 +153,22 @@ def test_full_frame_and_color_scale_fit_when_window_resizes():
             assert window.spn_clim_high.geometry().bottom() < window.btn_auto_clim.y()
             assert window.btn_auto_clim.geometry().bottom() < window.btn_set_clim.y()
             assert window.btn_set_clim.geometry().bottom() < window.spn_clim_low.y()
+            middle_center = window.grp_color_scale.y() + window.lbl_clim_middle.geometry().center().y()
+            assert abs(middle_center - (bar_top + bar_bottom) / 2) <= 2
+            assert window.lbl_clim_middle.text() == "– 32812"  # halfway between 90 and 65535
             assert not window.canvas.grab().isNull()
         window.spn_clim_low.setValue(10)
         window.spn_clim_high.setValue(100)
         window.btn_set_clim.click()
         assert window._image_artist.get_clim() == (10, 100)
+        assert window.lbl_clim_middle.text() == "– 55"
         window.btn_auto_clim.click()
         assert window._image_artist.get_clim() == (int(frame.min()), int(frame.max()))
         window._on_camera_disconnected()
         app.processEvents()
         assert not window.grp_color_scale.isVisible()
+        assert window.axis.get_facecolor() == (0, 0, 0, 1)
+        assert window.axis.get_xlim() == (0, 2560) and window.axis.get_ylim() == (2160, 0)
         window._update_display(frame, {"roi": (0, 0, 2560, 2160)})
         app.processEvents()
         assert window.grp_color_scale.isVisible()
@@ -193,6 +202,25 @@ def test_camera_picture_uses_the_labview_colors(qtbot):
     window.close()
 
 
+def test_scan_progress_leaves_out_mm_but_the_parameter_name_keeps_it(qtbot):
+    """Only the progress line is shortened; the name saved with the data is not."""
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    window.spn_num_steps.setValue(3)
+    assert window.lbl_scan_progress.text() == "Scan Progress: Ready (0 of 3 steps) | Delay Stage: 0.0000"
+    assert window._run_parameter_name() == window.txt_scan_param.text() == "Delay Stage (mm)"
+    window.close()
+
+
+def test_motor_step_has_one_up_down_pair(qtbot):
+    """The step box has no arrows of its own: ▲ and ▼ beside it move the motor."""
+    window = CameraMainWindow()
+    qtbot.addWidget(window)
+    assert window.spn_motor_step.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
+    assert (window.btn_motor_plus.text(), window.btn_motor_minus.text()) == ("▲", "▼")
+    window.close()
+
+
 def test_gui_offers_actual_global_shutter_mode():
     """The mode selector must not present global reset as global shutter."""
     app = QApplication.instance() or QApplication([])
@@ -221,7 +249,7 @@ def test_camera_controls_name_counts_and_show_exposure_range():
         labels = {label.text() for label in window.findChildren(QLabel)}
         assert window.lbl_exposure.text() == "Exposure (ms, 0.5–2,000):"
         assert "Frames/step:" in labels
-        assert "Steps:" in labels
+        assert {"Step size:", "Number of steps:"} <= labels
         assert "N:" not in labels
         assert window.lbl_exposure.geometry().right() < window.spn_exposure.geometry().left()
         assert window.chk_external_trigger.geometry().left() > window.spn_exposure.geometry().right()

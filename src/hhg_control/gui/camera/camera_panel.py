@@ -167,6 +167,8 @@ class ColorScaleControls(QFrame):
             top = max(0, round(self.height() * top_fraction + inset - self.high_spin.height() / 2))
             bottom = max(0, round(self.height() * bottom_fraction + inset - self.low_spin.height() / 2))
             self.layout().setContentsMargins(2, top, 2, bottom)
+            middle = round(self.height() * (1 - COLOR_AXIS_RECT[1] - COLOR_AXIS_RECT[3] / 2))
+            self.middle_label.setGeometry(1, middle - 10, self.width() - 2, 20)
         super().resizeEvent(event)
 
 
@@ -426,7 +428,7 @@ class CameraMainWindow(QMainWindow):
         self.canvas.setFixedSize(550, 450)
         self.axis = self.figure.add_axes(IMAGE_AXIS_RECT)
         self.canvas.coordinate_axis = self.axis
-        self.axis.tick_params(axis="both", labelbottom=False, labelleft=False, colors="#263542")
+        self._show_empty_picture()
         self.canvas.mpl_connect("button_press_event", self._on_canvas_button_press)
         self.canvas.mpl_connect("button_release_event", self._on_canvas_button_release)
         self.canvas.mpl_connect("motion_notify_event", self._on_canvas_motion)
@@ -491,6 +493,12 @@ class CameraMainWindow(QMainWindow):
         self.spn_clim_low.editingFinished.connect(self._on_clim_changed)
         self.grp_color_scale.high_spin = self.spn_clim_high
         self.grp_color_scale.low_spin = self.spn_clim_low
+        # Read-only value at the middle of the bar, as on the LabVIEW panel.
+        self.lbl_clim_middle = QLabel(self.grp_color_scale)
+        self.lbl_clim_middle.setStyleSheet(".QLabel { font-size: 11px; font-weight: bold; color: #213547; }")
+        self.lbl_clim_middle.setToolTip("Middle of the color scale (ADU).")
+        self.grp_color_scale.middle_label = self.lbl_clim_middle
+        self._show_clim_middle()
 
 
         self.btn_auto_clim = QPushButton("Auto")
@@ -696,22 +704,26 @@ class CameraMainWindow(QMainWindow):
 
         self.lbl_motor_status = QLabel("—")
         self.lbl_motor_status.setStyleSheet(
-            ".QLabel { font-family: Consolas, monospace; font-size: 18px; font-weight: bold; color: #213547; }"
+            ".QLabel { font-size: 18px; font-weight: bold; padding: 0px 6px;"
+            " background: white; border: 1px solid #c8c8c8; border-radius: 3px; }"
         )
         self.lbl_motor_status.setToolTip("TC motor position (mm), read back from the controller.")
-        lay_motor.addWidget(self.lbl_motor_status, 0, 0, 1, 3)
+        self.lbl_motor_status.setFixedWidth(140)
+        lbl_position = QLabel("Current TCS position")
+        lbl_position.setStyleSheet("font-weight: bold;")
+        lay_motor.addWidget(lbl_position, 0, 0)
+        lay_motor.addWidget(self.lbl_motor_status, 1, 0)
         self.lbl_motor_state = QLabel("Connects with the camera (GO)")
         self.lbl_motor_state.setStyleSheet("font-size: 11px; color: #6c757d;")
-        lay_motor.addWidget(self.lbl_motor_state, 0, 3, 1, 3)
+        lay_motor.addWidget(self.lbl_motor_state, 0, 1, 1, 3)
         self.btn_motor_connect = QPushButton("Reconnect motor")
         self.btn_motor_connect.setToolTip(
             "The TC motor connects automatically with the camera. Use this "
             "only to retry after a failed motor connection. Connecting never moves it."
         )
         self.btn_motor_connect.clicked.connect(self._reconnect_motor)
-        lay_motor.addWidget(self.btn_motor_connect, 0, 6)
+        lay_motor.addWidget(self.btn_motor_connect, 0, 4, 1, 3, alignment=Qt.AlignmentFlag.AlignRight)
 
-        lay_motor.addWidget(QLabel("Go to:"), 1, 0)
         self.spn_motor_target = QDoubleSpinBox()
         self.spn_motor_target.setDecimals(4)
         self.spn_motor_target.setRange(-999.0, 999.0)  # out of range: a message, see _move_motor
@@ -719,7 +731,7 @@ class CameraMainWindow(QMainWindow):
         self.spn_motor_target.setMinimumWidth(100)
         self.spn_motor_target.setToolTip("Absolute target in mm, between 0 and 40.")
         lay_motor.addWidget(self.spn_motor_target, 1, 1)
-        self.btn_motor_move = QPushButton("Move")
+        self.btn_motor_move = QPushButton("GoTo")
         self.btn_motor_move.setToolTip("Move the TC motor to the target; arrival is confirmed by readback.")
         self.btn_motor_move.clicked.connect(lambda: self._move_motor(target_mm=self.spn_motor_target.value()))
         lay_motor.addWidget(self.btn_motor_move, 1, 2)
@@ -732,18 +744,20 @@ class CameraMainWindow(QMainWindow):
         self.spn_motor_step.setSingleStep(0.001)
         self.spn_motor_step.setKeyboardTracking(False)
         self.spn_motor_step.setMinimumWidth(90)
-        self.spn_motor_step.setToolTip("Relative step for the − and + buttons (mm).")
+        # No arrows in the box: the only up/down pair is the one that moves the motor.
+        self.spn_motor_step.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spn_motor_step.setToolTip("Step size for the ▲ and ▼ buttons (mm). Type a value.")
         lay_motor.addWidget(self.spn_motor_step, 1, 4)
-        self.btn_motor_minus = QPushButton("−")
-        self.btn_motor_minus.setFixedWidth(34)
-        self.btn_motor_minus.setToolTip("Move one step toward smaller mm.")
-        self.btn_motor_minus.clicked.connect(lambda: self._move_motor(delta_mm=-self.spn_motor_step.value()))
-        lay_motor.addWidget(self.btn_motor_minus, 1, 5)
-        self.btn_motor_plus = QPushButton("+")
+        self.btn_motor_plus = QPushButton("▲")
         self.btn_motor_plus.setFixedWidth(34)
-        self.btn_motor_plus.setToolTip("Move one step toward larger mm.")
+        self.btn_motor_plus.setToolTip("Move the motor one step toward larger mm.")
         self.btn_motor_plus.clicked.connect(lambda: self._move_motor(delta_mm=self.spn_motor_step.value()))
-        lay_motor.addWidget(self.btn_motor_plus, 1, 6, alignment=Qt.AlignmentFlag.AlignLeft)
+        lay_motor.addWidget(self.btn_motor_plus, 1, 5)
+        self.btn_motor_minus = QPushButton("▼")
+        self.btn_motor_minus.setFixedWidth(34)
+        self.btn_motor_minus.setToolTip("Move the motor one step toward smaller mm.")
+        self.btn_motor_minus.clicked.connect(lambda: self._move_motor(delta_mm=-self.spn_motor_step.value()))
+        lay_motor.addWidget(self.btn_motor_minus, 1, 6)
         lay_motor.setColumnStretch(3, 1)
         self._motor_move_controls = (self.spn_motor_target, self.btn_motor_move, self.spn_motor_step,
                                      self.btn_motor_minus, self.btn_motor_plus)
@@ -755,8 +769,8 @@ class CameraMainWindow(QMainWindow):
         lay_exp.setSpacing(4)
         lay_exp.setContentsMargins(6, 8, 6, 6)
 
-        # Six equal columns: Start | End share the first row, Step | Steps | Tests the second.
-        lay_exp.addWidget(QLabel("Start"), 0, 0, 1, 3)
+        # Six equal columns: Start | End share the first row, Step size | Number of steps | Tests the second.
+        lay_exp.addWidget(QLabel("Start:"), 0, 0, 1, 3)
         self.spn_start_val = QDoubleSpinBox()
         self.spn_start_val.setMinimumWidth(95)
         self.spn_start_val.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -778,7 +792,7 @@ class CameraMainWindow(QMainWindow):
         self.spn_end_val.valueChanged.connect(self._on_end_val_changed)
         lay_exp.addWidget(self.spn_end_val, 1, 3, 1, 3)
 
-        lay_exp.addWidget(QLabel("Step:"), 2, 0, 1, 2)
+        lay_exp.addWidget(QLabel("Step size:"), 2, 0, 1, 2)
         self.spn_step_size = QDoubleSpinBox()
         self.spn_step_size.setMinimumWidth(95)
         self.spn_step_size.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -788,7 +802,7 @@ class CameraMainWindow(QMainWindow):
         self.spn_step_size.valueChanged.connect(self._on_step_size_changed)
         lay_exp.addWidget(self.spn_step_size, 3, 0, 1, 2)
 
-        lay_exp.addWidget(QLabel("Steps:"), 2, 2, 1, 2)
+        lay_exp.addWidget(QLabel("Number of steps:"), 2, 2, 1, 2)
         self.spn_num_steps = QSpinBox()
         self.spn_num_steps.setMinimumWidth(70)
         self.spn_num_steps.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -804,9 +818,9 @@ class CameraMainWindow(QMainWindow):
         self.btn_scan_tests.clicked.connect(self._open_scan_phase_tests)
         lay_exp.addWidget(self.btn_scan_tests, 3, 4, 1, 2)
 
-        self.lbl_scan_progress = QLabel("Scan Progress: Ready (0 of 10 steps) | Delay Stage (mm): 0.0000")
+        self.lbl_scan_progress = QLabel()  # filled by _show_scan_progress
         self.lbl_scan_progress.setStyleSheet(
-            "font-weight: bold; font-size: 10px; color: #0d6efd; padding: 2px 0px;"
+            "font-weight: bold; font-size: 12px; color: #0d6efd;"
         )
         self.lbl_scan_progress.setWordWrap(True)
         lay_exp.addWidget(self.lbl_scan_progress, 4, 0, 1, 6)
@@ -2103,7 +2117,7 @@ class CameraMainWindow(QMainWindow):
         self.figure.clear()
         self.axis = self.figure.add_axes(IMAGE_AXIS_RECT)
         self.canvas.coordinate_axis = self.axis
-        self.axis.tick_params(axis="both", labelbottom=False, labelleft=False, colors="#263542")
+        self._show_empty_picture()
         self._image_artist = None
         self._colorbar = None
         self.grp_color_scale.hide()
@@ -2493,6 +2507,7 @@ class CameraMainWindow(QMainWindow):
         self.spn_clim_high.setValue(self._clim_high)
         self.spn_clim_low.blockSignals(False)
         self.spn_clim_high.blockSignals(False)
+        self._show_clim_middle()
         if self._image_artist is not None:
             with self._image_artist.norm.callbacks.blocked():
                 self._image_artist.set_clim(self._clim_low, self._clim_high)
@@ -2500,6 +2515,10 @@ class CameraMainWindow(QMainWindow):
             self._colorbar.set_ticks([])
             self._plot_background = None
             self.canvas.draw_idle()
+
+    def _show_clim_middle(self) -> None:
+        """Show the value (ADU) halfway between the color limits beside the bar."""
+        self.lbl_clim_middle.setText(f"– {(self._clim_low + self._clim_high) // 2}")
 
     def _on_clim_changed(self) -> None:
         """Apply color limits immediately whenever spinbox values change."""
@@ -2891,6 +2910,14 @@ class CameraMainWindow(QMainWindow):
             control.interpretText()
         return tuple(control.value() for control in controls)
 
+    def _show_empty_picture(self) -> None:
+        """Show the full sensor in black until the first frame, like the LabVIEW panel."""
+        sensor = self.camera.get_sensor_info()
+        self.axis.tick_params(axis="both", labelbottom=False, labelleft=False, colors="#263542")
+        self.axis.set_facecolor("black")
+        self.axis.set_xlim(0, int(sensor["width"]))
+        self.axis.set_ylim(int(sensor["height"]), 0)
+
     def _set_view_limits(self) -> None:
         """Apply independent view bounds without changing sensor or acquisition ROI."""
         bounds = self._view_roi or self._current_displayed_roi
@@ -3100,6 +3127,12 @@ class CameraMainWindow(QMainWindow):
         """Format a scan-point count for status text."""
         return f"{count} {'step' if count == 1 else 'steps'}"
 
+    def _show_scan_progress(self, state: str, param_name: str, value: float) -> None:
+        """Show the scan state and position; "(mm)" is left out here only, never in saved names."""
+        self.lbl_scan_progress.setText(
+            f"Scan Progress: {state} | {param_name.removesuffix(' (mm)')}: {value:.4f}"
+        )
+
     def _update_progress_display(self) -> None:
         if self.active_scan_task is not None and self.active_scan_task.isRunning():
             return
@@ -3108,9 +3141,7 @@ class CameraMainWindow(QMainWindow):
         start = self.spn_start_val.value()
         total_steps = self.spn_num_steps.value()
         param_name = self.txt_scan_param.text().strip() or "Setpoint"
-        self.lbl_scan_progress.setText(
-            f"Scan Progress: Ready (0 of {self._step_count_label(total_steps)}) | {param_name}: {start:.4f}"
-        )
+        self._show_scan_progress(f"Ready (0 of {self._step_count_label(total_steps)})", param_name, start)
 
     def _on_exposure_changed(self, value_ms: float) -> None:
         """Commit exposure in a worker after the live reader has stopped."""
@@ -3447,9 +3478,7 @@ class CameraMainWindow(QMainWindow):
         num_frames = self.spn_frames.value()
         curr_val = start_val + start_step * step_size
 
-        self.lbl_scan_progress.setText(
-            f"Scan Progress: Step {start_step + 1} of {num_steps} (Acquiring...) | {param_name}: {curr_val:.4f}"
-        )
+        self._show_scan_progress(f"Step {start_step + 1} of {num_steps} (Acquiring...)", param_name, curr_val)
         self.lbl_system_status.setText(
             f"Status: Scan in Progress [Step {start_step + 1} of {num_steps}]..."
         )
@@ -3645,9 +3674,7 @@ class CameraMainWindow(QMainWindow):
         param_name: str
     ) -> None:
         self._current_executing_step = step_idx
-        self.lbl_scan_progress.setText(
-            f"Scan Progress: Step {step_idx + 1} of {total_steps} (Acquiring...) | {param_name}: {param_val:.4f}"
-        )
+        self._show_scan_progress(f"Step {step_idx + 1} of {total_steps} (Acquiring...)", param_name, param_val)
         self.lbl_system_status.setText(
             f"Status: Scan in Progress [Step {step_idx + 1} of {total_steps}]..."
         )
@@ -3668,9 +3695,7 @@ class CameraMainWindow(QMainWindow):
         )
         # File progress must not force a repaint per file during acquisition.
         self._scan_final_frame = latest_frame
-        self.lbl_scan_progress.setText(
-            f"Scan Progress: Step {step_idx + 1} of {total_steps} (Saved) | {param_name}: {param_val:.4f}"
-        )
+        self._show_scan_progress(f"Step {step_idx + 1} of {total_steps} (Saved)", param_name, param_val)
 
     def _on_scan_finished(self, total_steps: int) -> None:
         self._scan_completed_successfully = True
@@ -3680,9 +3705,7 @@ class CameraMainWindow(QMainWindow):
         self._current_run_id = None
         end_val = self.spn_end_val.value()
         param_name = self._run_parameter_name()
-        self.lbl_scan_progress.setText(
-            f"Scan Progress: Completed all {self._step_count_label(total_steps)} | {param_name}: {end_val:.4f}"
-        )
+        self._show_scan_progress(f"Completed all {self._step_count_label(total_steps)}", param_name, end_val)
         self.lbl_system_status.setText(f"Status: Scan Completed Successfully ({self._step_count_label(total_steps)} saved)")
         self.lbl_system_status.setStyleSheet("font-weight: bold; font-size: 13px; color: #198754; padding-left: 8px;")
         self._append_log(
@@ -3707,9 +3730,7 @@ class CameraMainWindow(QMainWindow):
         elapsed_s = self._finish_scan_segment()
         self._paused_step = stopped_step_idx
         self._paused_run_id = self._current_run_id
-        self.lbl_scan_progress.setText(
-            f"Scan Progress: Stopped at Step {stopped_step_idx + 1} of {total_steps} | {param_name}: {param_val:.4f}"
-        )
+        self._show_scan_progress(f"Stopped at Step {stopped_step_idx + 1} of {total_steps}", param_name, param_val)
         self.lbl_system_status.setText(f"Status: Scan Stopped at Step {stopped_step_idx + 1} of {total_steps}")
         self.lbl_system_status.setStyleSheet("font-weight: bold; font-size: 13px; color: #d97706; padding-left: 8px;")
         self._append_log(
@@ -3735,9 +3756,7 @@ class CameraMainWindow(QMainWindow):
         total_steps = self.spn_num_steps.value()
         start_val = self.spn_start_val.value()
         param_name = self.txt_scan_param.text().strip() or "Setpoint"
-        self.lbl_scan_progress.setText(
-            f"Scan Progress: Ready (0 of {self._step_count_label(total_steps)}) | {param_name}: {start_val:.4f}"
-        )
+        self._show_scan_progress(f"Ready (0 of {self._step_count_label(total_steps)})", param_name, start_val)
         self.lbl_system_status.setText("Status: Idle / Ready")
         self.lbl_system_status.setStyleSheet("font-weight: bold; font-size: 13px; color: #198754; padding-left: 8px;")
         self._append_log(f"[SCAN FINALIZED] Scan cut at Step {stopped}. Next scan will start from Step 1.")
