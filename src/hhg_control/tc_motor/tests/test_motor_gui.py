@@ -61,14 +61,17 @@ def fake_sequencer(_settings=None):
 
 @pytest.fixture
 def motor_window(qtbot):
-    """Always finish asynchronous cleanup before pytest releases Qt widgets."""
+    """Delete each window only after its motor thread has ended.
+
+    Do not use ``qtbot.addWidget`` here: pytest-qt deletes its widgets before this
+    cleanup runs, and Qt aborts Python if the motor thread is still running.
+    """
     windows = []
     gates = []
 
     def build(factory=fake_sequencer):
         panel = MotorPanel(sequencer_factory=factory)
         windows.append(panel)
-        qtbot.addWidget(panel)
         panel.show()
         return panel
 
@@ -80,6 +83,7 @@ def motor_window(qtbot):
         if panel.worker.isRunning():
             panel.close()
             qtbot.waitUntil(lambda: not panel.worker.isRunning(), timeout=5000)
+        panel.deleteLater()
 
 
 def connect_mock(qtbot, panel):
@@ -126,7 +130,7 @@ def test_report_write_failure_keeps_connection_and_window(qtbot, motor_window, t
     qtbot.waitUntil(lambda: "FileNotFoundError" in panel.log.toPlainText())
     assert panel.isVisible()
     assert panel._connection.connected
-    qtbot.waitUntil(lambda: not panel.worker.is_busy)
+    qtbot.waitUntil(lambda: not panel.worker.is_busy and not panel._busy)  # thread and window idle
     assert panel.move_button.isEnabled()
     destination[0] = tmp_path / "TC motor דוח.json"
     qtbot.mouseClick(panel.report_button, Qt.MouseButton.LeftButton)
