@@ -1,6 +1,6 @@
 @echo off
-rem Records short full-sensor darks with different camera timing, to find what makes whole rows jump.
-rem Close LabVIEW and the new software first, block the laser, lights off. No motor moves.
+rem Records the same camera settings with the lights on and off: does subtracting a dark remove the row steps?
+rem Close LabVIEW and the new software first and block the laser. It asks for the lights. No motor moves.
 setlocal
 set "PYTHONIOENCODING=utf-8"
 chcp 65001 >nul
