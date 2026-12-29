@@ -1,3 +1,4 @@
-# Readings of read_camera_settings.py: they belong to this PC.
+# Readings of read_camera_settings.py and image_timing.py: they belong to this PC.
 camera_settings.txt
 camera_settings_*.json
+image_timing_*/

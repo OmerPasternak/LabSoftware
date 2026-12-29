@@ -1,7 +1,7 @@
 REMOVING THE PARITY CHECK
 
 Everything is in two folders: parity_check and tests\parity_check.
-Nothing else in LabSoftware uses them. Your measurements and reports are not in them.
+Nothing else in LabSoftware uses them. Your measurements and their reports are not in them.
 
 In PowerShell, in the LabSoftware folder, on the main branch:
 
@@ -15,7 +15,8 @@ In PowerShell, in the LabSoftware folder, on the main branch:
   3. Send both to GitHub:
        git push origin main parity-check-archive
 
-If an empty folder with only __pycache__ is left behind, delete it by hand.
+If a parity_check folder is left behind, it holds only __pycache__ and what was read on this PC
+(camera_settings files, image_timing_ folders). Keep what you want and delete the rest by hand.
 
 To get it back later:
        git checkout parity-check-archive -- parity_check tests/parity_check

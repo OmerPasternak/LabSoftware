@@ -30,5 +30,8 @@ LabVIEW's trigger delay and exposure are not in its files. To see them:
   record with LabVIEW, close it, leave the camera on, double-click read_camera_settings.bat, type 1.
   The same after the new software, type 2. Both are then shown next to each other.
 
+Why whole rows jump at full sensor, and which pause prevents it: close both programs, block the laser,
+  lights off, double-click image_timing_test.bat (about 3 minutes, no motor, no pictures saved).
+
 Close one program before opening the other.
 LabVIEW TC files: leave their names as they are (the motor position is in them).
