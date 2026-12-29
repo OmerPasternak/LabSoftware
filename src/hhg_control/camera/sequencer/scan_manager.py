@@ -25,6 +25,7 @@ from ..drivers.camera_defaults import describe_camera_configuration
 from ..payload import CameraPayload, combine_errors
 from ..strict_json import strict_dumps
 from .recovery import RecoveryJournal
+from ...program_version import PROGRAM_VERSION
 from ...safe_io import available_physical_memory_bytes, check_disk_space, filesystem_path
 
 
@@ -866,6 +867,7 @@ class CameraScanManager:
         step_attrs: Optional[Callable[[int, float], dict[str, Any]]] = None,
         after_frames: Optional[Callable[[int, float], dict[str, Any]]] = None,
         measurement_attrs: Optional[dict[str, Any]] = None,
+        standing_motor: Optional[dict[str, Any]] = None,
     ) -> Iterator[tuple[int, float, Path, np.ndarray]]:
         """Run steps with dedicated retrieval and overlapped durable pixel checks.
 
@@ -889,6 +891,10 @@ class CameraScanManager:
         step file (the operator's scan metadata). Unlike ``step_attrs`` they
         are allowed in continuous recording; they may not replace a camera or
         per-step key.
+        The first step's ``.verification.json`` also lists the measurement's
+        parameters (``step_parameters``), written by a storage worker.
+        ``standing_motor`` is the motor's position (``position_mm``, mm) for
+        that list when nothing moves the motor; it is not saved in the files.
         """
         if not self.camera.is_connected:
             raise RuntimeError("Cannot execute scan: Camera is disconnected.")
@@ -989,7 +995,9 @@ class CameraScanManager:
                             manifest = source.finish_manifest()
                             storage.submit(filepath, manifest, acquisition={"started_at": started_at,
                                 "capture_and_save_s": time.perf_counter() - started_at,
-                                "writer": writer.last_step_timing, "reader": source.summary()})
+                                "writer": writer.last_step_timing, "reader": source.summary()},
+                                describe={"program_version": PROGRAM_VERSION, "standing_motor": standing_motor}
+                                if step == 0 else None)
                         except FileVerificationError:
                             raise
                         except Exception as exc:

@@ -322,6 +322,7 @@ class ScanSequenceTask(QThread):
         motor_plan=None,
         motor_source: str = "unknown",
         motor_gate=None,
+        standing_motor: dict | None = None,
     ) -> None:
         """With a connected ``MotorSequencer`` and a ``MotorScanPlan`` the stage
         moves to every setpoint before that step is recorded. Without ``motor``
@@ -331,11 +332,14 @@ class ScanSequenceTask(QThread):
         ``exposure_s`` (seconds) is set on the camera before the first step;
         None keeps the camera's exposure.
         ``measurement_attrs`` (the operator's scan metadata) are written as
-        root attributes in every step file."""
+        root attributes in every step file.
+        ``standing_motor`` says where the motor stands (``position_mm``) when
+        nothing moves it, for the first step's ``.verification.json``."""
         super().__init__()
         self.motor, self.motor_plan, self.motor_source = motor, motor_plan, motor_source
         self.motor_gate = motor_gate if motor_gate is not None else nullcontext()
         self.measurement_attrs = dict(measurement_attrs or {})
+        self.standing_motor = standing_motor
         self.scan_mgr = scan_mgr
         self.exp_name = exp_name
         self.param_name = param_name
@@ -410,6 +414,7 @@ class ScanSequenceTask(QThread):
                 continuous=True,
                 preview=self.preview,
                 measurement_attrs=self.measurement_attrs,
+                standing_motor=self.standing_motor,
             ):
                 self._next_step = step + 1
                 self._saved_files.append(Path(filepath))

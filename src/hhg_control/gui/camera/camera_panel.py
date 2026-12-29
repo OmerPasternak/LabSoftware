@@ -14,7 +14,7 @@ from time import perf_counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timezone
 import numpy as np
 
 from PyQt6 import sip
@@ -78,6 +78,8 @@ MOVE_FAILED_NOTE = " — move failed; see log"
 
 # How often the shown TC motor position is read while nothing else uses the motor.
 MOTOR_POSITION_REFRESH_MS = 500
+# A shown position older than this is not saved as the motor's current one.
+MOTOR_POSITION_STALE_S = 5.0
 
 # Agent-editable acquisition backlog limit; intentionally absent from the GUI.
 APPLICATION_WRITER_QUEUE_GIB = 16.0
@@ -228,6 +230,8 @@ class CameraMainWindow(QMainWindow):
         # TC motor; all motor I/O runs in MotorCallTask or the scan worker.
         self.motor = None
         self._motor_position_mm: Optional[float] = None
+        self._motor_position_read_utc: Optional[str] = None
+        self._motor_position_read_at = 0.0  # perf_counter() of the same reading
         self.active_motor_task: Optional[MotorCallTask] = None
         # Keeps the shown position live. The gate gives the motor one user at a time:
         # a position read gives way to moves and motor scans, which wait for it to end.
@@ -1071,7 +1075,7 @@ class CameraMainWindow(QMainWindow):
             return
         state = ""
         if status is not None and status.position_mm is not None:
-            self._motor_position_mm = float(status.position_mm)
+            self._keep_motor_position(status.position_mm)
             state = str(status.state)
         if self._motor_position_mm is not None:
             # Shown without a unit by lab choice; the value is in mm.
@@ -1259,11 +1263,37 @@ class CameraMainWindow(QMainWindow):
         self._refresh_motor_controls()
 
     def _on_motor_disconnected(self, uncertain) -> None:
-        self.motor, self._motor_position_mm = None, None
+        self.motor, self._motor_position_mm, self._motor_position_read_utc = None, None, None
         note = " Release could not be fully verified; check the stage." if uncertain else ""
         self._append_log(f"[MOTOR] Disconnected.{note}")
         self._show_motor_status()
         self._refresh_motor_controls()
+
+    def _keep_motor_position(self, position_mm: float) -> None:
+        """Remember a position (mm) the motor just reported, and when."""
+        self._motor_position_mm = float(position_mm)
+        self._motor_position_read_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        self._motor_position_read_at = perf_counter()
+
+    def _standing_motor(self) -> dict:
+        """Where the TC motor stands (mm), for a measurement that does not move it.
+
+        Uses the last reading of the shown position, refreshed every
+        ``MOTOR_POSITION_REFRESH_MS`` until the measurement starts, so asking
+        the motor again would only cost time. A position that no longer
+        updates (``MOTOR_POSITION_STALE_S``) is not passed off as the current one.
+        """
+        if self.motor is None:
+            return {"position_mm": None, "note": "TC motor not connected"}
+        if self._motor_position_mm is None:
+            return {"position_mm": None, "note": "the TC motor has not reported a position"}
+        old = perf_counter() - self._motor_position_read_at > MOTOR_POSITION_STALE_S
+        problem = ("was busy" if self.active_motor_task is not None else
+                   "stopped answering" if self._motor_poll_failed or self.motor.communication_uncertain or old else "")
+        if problem:
+            return {"position_mm": None, "read_utc": self._motor_position_read_utc,
+                    "note": f"the TC motor {problem}; last known position {self._motor_position_mm:.5f} mm"}
+        return {"position_mm": self._motor_position_mm, "read_utc": self._motor_position_read_utc}
 
     def _read_motor_position(self, note: str = "") -> None:
         if self.motor is None:
@@ -1303,7 +1333,7 @@ class CameraMainWindow(QMainWindow):
                 failed(f"{status.state} (state {status.state_code}, error {status.error_code:#x}). "
                        "Press Disconnect, then GO, to reconnect the motor.")
                 return
-            self._motor_position_mm = float(status.position_mm)
+            self._keep_motor_position(status.position_mm)
             self.lbl_motor_status.setText(f"{self._motor_position_mm:.4f}")
             if MOVE_FAILED_NOTE not in self.lbl_motor_state.text():  # that note must stay readable
                 self.lbl_motor_state.setText(str(status.state))
@@ -1340,7 +1370,7 @@ class CameraMainWindow(QMainWindow):
             f"move+settle {meta.get('motor_move_confirm_settle_s', float('nan')):.3f} s{retries}{flag}"
         )
         if after == after:  # not NaN
-            self._motor_position_mm = after
+            self._keep_motor_position(after)
             self._show_motor_status()
 
     def _launch_analysis_script(
@@ -3510,6 +3540,7 @@ class CameraMainWindow(QMainWindow):
             measurement_attrs=measurement_attrs,
             motor=self.motor if motor_plan is not None else None,
             motor_plan=motor_plan, motor_source="physical", motor_gate=self._motor_gate,
+            standing_motor=self._standing_motor() if motor_plan is None else None,
         )
         self.active_scan_task.motor_step_recorded.connect(self._on_motor_step_recorded)
         self.active_scan_task.motor_status.connect(self._show_motor_status)

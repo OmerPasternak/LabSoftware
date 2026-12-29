@@ -4,6 +4,8 @@ It never silently records without moving: that needs an answer when the motor
 cannot do the scan.
 """
 
+import json
+
 import h5py
 import pytest
 
@@ -229,6 +231,62 @@ def test_start_too_close_for_the_approach_is_explained(window, moves, ask):
     assert "to -0.0200 mm" in ask.texts[0] and "a little further" in ask.texts[0]
 
 
+def _motor_in_json(tmp_path):
+    """The motor entry of the measurement's three .verification.json files: only the first has one."""
+    files = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(tmp_path.rglob("*.verification.json"))]
+    assert len(files) == 3 and all(item["status"] == "VERIFIED" for item in files)
+    assert ["parameters" in item for item in files] == [True, False, False]
+    return files[0]["parameters"]["motor"]
+
+
+def test_json_says_where_the_motor_was_moved_to(qtbot, window, moves, ask, tmp_path):
+    window.spn_start_val.setValue(12.0)
+    window.spn_step_size.setValue(0.5)
+    window.btn_take_measurement.click()
+    _finish(qtbot, window)
+    motor = _motor_in_json(tmp_path)
+    assert motor["moved_by_program"] and motor["target_mm"] == 12.0
+    assert motor["position_mm"] == pytest.approx(12.0, abs=1e-3)
+    assert motor["position_after_recording_mm"] == pytest.approx(12.0, abs=1e-3)
+
+
+def test_json_says_where_the_motor_stood_without_asking_it_again(qtbot, window, moves, ask, tmp_path, monkeypatch):
+    """The position on the screen is used: reading it once more would delay the recording."""
+    window.motor.driver._position = 5.0321  # moved by hand
+    qtbot.waitUntil(lambda: window.lbl_motor_status.text() == "5.0321", timeout=5000)
+    window._motor_poll_timer.stop()  # only the regular refresh may ask; from here on nobody does
+    qtbot.waitUntil(lambda: window._motor_poll_task is None, timeout=5000)
+    events, original = [], window.motor.snapshot
+    monkeypatch.setattr(window.motor, "snapshot", lambda: (events.append("motor asked"), original())[1])
+    ask.press = "Record without moving"
+    window.spn_start_val.setValue(-3.0)
+    window._toggle_measurement_scan()
+    window.active_scan_task.scan_finished.connect(lambda *_: events.append("recorded"))
+    _finish(qtbot, window)
+    assert events == ["recorded", "motor asked"]  # only afterwards, to refresh the shown position
+    motor = _motor_in_json(tmp_path)
+    assert moves == [] and motor["moved_by_program"] is False
+    assert motor["position_mm"] == pytest.approx(5.0321) and motor["read_utc"].startswith("20")
+
+
+@pytest.mark.parametrize("why", ["failed", "old", "busy"])
+def test_a_position_that_is_not_current_is_not_given_as_one(qtbot, window, why):
+    window._motor_poll_timer.stop()
+    qtbot.waitUntil(lambda: window._motor_poll_task is None, timeout=5000)
+    assert window._standing_motor()["position_mm"] == pytest.approx(5.0)
+    if why == "failed":
+        window._motor_poll_failed = True
+    elif why == "old":
+        window._motor_position_read_at -= camera_panel.MOTOR_POSITION_STALE_S + 1
+    else:
+        window.active_motor_task = object()
+    try:
+        found = window._standing_motor()
+    finally:
+        window.active_motor_task = None
+    assert found["position_mm"] is None and "last known position 5.0" in found["note"]
+
+
 def _disconnect_motor(qtbot, window):
     window._disconnect_motor()
     qtbot.waitUntil(lambda: window.motor is None and window.active_motor_task is None, timeout=5000)
@@ -246,6 +304,8 @@ def test_without_a_motor_it_asks_and_never_pretends(qtbot, window, ask, tmp_path
         return
     _finish(qtbot, window)
     assert len(list(tmp_path.rglob("*.h5"))) == 3
+    assert _motor_in_json(tmp_path) == {"position_mm": None, "moved_by_program": False,
+                                        "note": "TC motor not connected"}
 
 
 def test_one_click_measurement_waits_for_the_motor_to_connect(qtbot, monkeypatch, tmp_path):

@@ -236,6 +236,30 @@ independent sensor cadence. Reader counters are for the whole recording;
 writer counters are file-local. Overlapping stage times must not be summed. `complete=True` in
 HDF5 still means capture/write completion;
 the sidecar separately establishes durability request and source-pixel fidelity.
+
+The sidecar of the first step (`step_0000`, so once per measurement and once per
+TC scan) also has a `parameters` block near its top, for a quick look without
+opening the HDF5 file:
+
+| Group | Content |
+| --- | --- |
+| `measurement`, `run_id`, `recorded_utc`, `program_version` | Name, run, start time and the program's git commit (`unknown` if it cannot be read; uncommitted edits are not visible) |
+| `frames` | Frames per step, number of steps, frames in this file |
+| `roi` | `x`, `y` as in the window (from 0, end excluded), size, and the camera's own columns and rows counted from 1 |
+| `camera` | Exposure (read back and requested), delay, shutter, trigger, pixel rate, noise filter, timestamp mode, model, serial, and all settings the camera reported |
+| `motor` | `position_mm`: where the TC motor stood for the first step, and whether the program moved it |
+| `scan` | Parameter name, start, step, steps; `values_are_only_labels` is true when nothing moved |
+| `metadata` | The operator's scan metadata |
+
+The sync process reads it from the root attributes of the closed file after the
+fsync, so recording never waits for it and it always agrees with the file. A
+problem with it is written into the block and never fails the measurement. Only
+`program_version` and the position of a motor that was not moved are not in the
+HDF5 file. That position is the last one shown in the window when the
+measurement was launched (`read_utc` says when; it refreshes every 0.5 s), not a
+new query. It is null with a `note` if the motor was not connected, busy, not
+answering, or last read more than 5 s before. MATLAB:
+`s = jsondecode(fileread(file)); s.parameters.motor.position_mm`.
 Existing step-completed GUI signals mean the file has closed. The existing
 scan-finished signal is emitted only after every completed step passes sync
 and verification. Errors use the existing GUI error path. STOP stops retrieval

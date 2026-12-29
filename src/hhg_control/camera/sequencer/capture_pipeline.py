@@ -22,6 +22,7 @@ import numpy as np
 
 from ...safe_io import available_physical_memory_bytes, filesystem_path
 from ..payload import CameraPayload, PayloadLedger, combine_errors
+from .step_parameters import read_step_parameters
 
 
 # A reader queue up to this size may run without the GUI's memory reserve, as
@@ -408,10 +409,10 @@ class BufferedCamera:
 
 
 def _write_status(path, result, *, durable=False):
-    """Atomically replace this acquisition's status sidecar; never modify image pixels."""
+    """Atomically replace this acquisition's status sidecar (indented, to be read by people); never modify pixels."""
     temporary = Path(str(path) + ".tmp")
     with filesystem_path(temporary).open("w", encoding="utf-8") as handle:
-        json.dump(result, handle, separators=(",", ":"))
+        json.dump(result, handle, indent=2, ensure_ascii=False)
         handle.flush()
         if durable:
             os.fsync(handle.fileno())
@@ -493,9 +494,36 @@ def verify_file(path, manifest_path, *, read_bytes=64 * 2**20):
             "external_trigger_accounting": "NOT_TESTED"}
 
 
+def _parameters(source):
+    """The ``parameters`` entry of a status file or task, if it has one."""
+    return {"parameters": source["parameters"]} if "parameters" in source else {}
+
+
+def _describe(task):
+    """Read the measurement's parameters for a task that asks for them (first step) and show them at once.
+
+    Runs in the sync worker. A problem is written into the status file instead
+    of raised: the images are what matters, and the .h5 file has the parameters.
+    """
+    if task.get("describe") is None:
+        return {}
+    try:
+        found = {"parameters": read_step_parameters(task["path"], **task["describe"])}
+        # It also goes into the final status file, so be sure now that it can be written.
+        json.dumps(found, ensure_ascii=False).encode("utf-8")
+    except Exception as exc:
+        found = {"parameters": {"error": f"could not be read from the .h5 file: {exc}"}}
+    try:
+        _write_status(task["report"], {"status": "PENDING", "file": task["path"], **found})
+    except OSError:
+        pass  # written again with the final status, where a failure is reported
+    return found
+
+
 def _sync_files(tasks, results):
     """Sync closed HDF5 and source-reference files independently of pixel readback."""
     results.put(("ready_sync", None))
+    import h5py  # noqa: F401  (for _describe: loaded during the recording, so nothing waits for it after)
     while True:
         task = tasks.get()
         if task is None:
@@ -506,7 +534,9 @@ def _sync_files(tasks, results):
                 with filesystem_path(name).open("r+b", buffering=0) as handle:
                     os.fsync(handle.fileno())
             synced_at = time.perf_counter()
-            results.put(("synced", {**task, "sync_s": synced_at-began, "synced_at": synced_at}))
+            # After the images are safe on disk, and never a reason to fail the file.
+            described = _describe(task)
+            results.put(("synced", {**task, **described, "sync_s": synced_at-began, "synced_at": synced_at}))
         except BaseException:
             results.put(("error", {**task, "error": traceback.format_exc()}))
             return
@@ -521,7 +551,7 @@ def _verify_files(tasks, results):
             return
         try:
             checked = verify_file(task["path"], task["manifest"])
-            record = {"status": "VERIFIED", "file": task["path"], "sync_s": task["sync_s"], **checked}
+            record = {"status": "VERIFIED", "file": task["path"], **_parameters(task), "sync_s": task["sync_s"], **checked}
             acquisition = task.get("acquisition")
             if acquisition is not None:
                 durable_s = task["synced_at"] - acquisition["started_at"]
@@ -596,7 +626,8 @@ class ClosedFilePipeline:
                 break
             timeout = 0
             if kind == "error":
-                _write_status(task["report"], {"status": "FAILED", "file": task["path"], "error": task["error"]})
+                _write_status(task["report"], {"status": "FAILED", "file": task["path"], "error": task["error"],
+                                               **_parameters(task)})
                 self.failed = True
                 raise FileVerificationError("Acquisition file sync/pixel verification failed: " + task["error"])
             if kind == "synced":
@@ -631,8 +662,12 @@ class ClosedFilePipeline:
                 raise AcquisitionAborted("Stopped while awaiting a storage verification slot.")
             self.collect(timeout=0.05)
 
-    def submit(self, path, manifest, *, acquisition=None):
-        """Queue a closed file; sync includes its complete source manifest."""
+    def submit(self, path, manifest, *, acquisition=None, describe=None):
+        """Queue a closed file; sync includes its complete source manifest.
+
+        ``describe`` (keyword arguments of ``read_step_parameters``) asks the
+        sync worker to put the measurement's parameters into the status file.
+        """
         self.collect()
         if len(self.pending) >= self.limit:
             self.failed = True
@@ -642,7 +677,7 @@ class ClosedFilePipeline:
         timeout_s = max(120.0, filesystem_path(path).stat().st_size / 10e6 + 60.0)
         task = {"path": str(path), "manifest": str(manifest), "report": str(path.with_suffix(".verification.json")),
                 "timeout_s": timeout_s, "deadline": time.monotonic() + timeout_s,
-                "acquisition": acquisition}
+                "acquisition": acquisition, "describe": describe}
         _write_status(task["report"], {"status": "PENDING", "file": str(path)})
         self.pending[str(path)] = task
         self.peak_pending = max(self.peak_pending, len(self.pending))
@@ -706,4 +741,5 @@ class ClosedFilePipeline:
             existing = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
             if existing.get("status") in (None, "PENDING"):
                 _write_status(task["report"], {"status": "UNVERIFIED", "file": task["path"],
-                                              "error": "Acquisition ended before all background checks completed."})
+                                              "error": "Acquisition ended before all background checks completed.",
+                                              **_parameters(existing)})
