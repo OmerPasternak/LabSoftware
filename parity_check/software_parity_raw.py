@@ -228,6 +228,7 @@ class GraphPair:
     y_label: str
     curves: dict[str, list[tuple[np.ndarray, np.ndarray, str]]] = field(default_factory=dict)  # program -> x, y, name
     log: bool = False
+    log_x: bool = False
     steps: bool = False
     points: bool = False  # mark every value (few points, e.g. motor positions)
     one_after_the_other: bool = False  # repeats follow each other along x
@@ -288,6 +289,10 @@ def draw_graph_pairs(pairs: list[GraphPair]):
                     look["ls"] = ("-", "--", ":", "-.")[number % 4]
                 if pair.steps:
                     axis.step(x, y, where="mid", **look)
+                    if not pair.points:  # a value with empty neighbours is too narrow to see as a step
+                        filled = np.pad(np.isfinite(y), 1)
+                        alone = filled[1:-1] & ~filled[:-2] & ~filled[2:]
+                        axis.scatter(x[alone], y[alone], s=5, color=look["color"], clip_on=False)
                 else:
                     axis.plot(x, y, **look)
                 if pair.one_after_the_other and len(curves) > 1:
@@ -299,8 +304,10 @@ def draw_graph_pairs(pairs: list[GraphPair]):
             axis.set_ylim(*_padded(*span, pair.log))
             low, high = _range(everything, 0)
             margin = 0.01 * (high - low) if pair.points or pair.fits else 0.0
+            if pair.log_x:
+                axis.set_xscale("log")
             axis.set_xlim(low - margin, high + margin)
-            axis.set_xlabel(pair.x_label)
+            axis.set_xlabel(pair.x_label + (", logarithmic" if pair.log_x else ""))
             axis.set_ylabel(pair.y_label)
             if len(curves) > 1 and not pair.one_after_the_other:
                 axis.legend(frameon=False, fontsize=8, ncols=len(curves), loc="lower right",
@@ -337,7 +344,7 @@ def draw_images(firsts: list[BlockSummary], title: str,
 
 
 def _histogram(group: list[BlockSummary]) -> tuple[np.ndarray, np.ndarray] | None:
-    """Pixel values and how many pixels per image have them, without the brightest 0.01 %."""
+    """Every pixel value (ADU), darkest to brightest, and how many pixels per image have it."""
     group = [s for s in group if s.histogram is not None and s.native_frames]
     if not group:
         return None
@@ -345,8 +352,8 @@ def _histogram(group: list[BlockSummary]) -> tuple[np.ndarray, np.ndarray] | Non
     for s in group:
         counts[:len(s.histogram)] += s.histogram
     counts /= sum(s.native_frames for s in group)
-    stop = int(np.searchsorted(np.cumsum(counts), 0.9999 * counts.sum())) + 1
-    values = np.arange(int(np.flatnonzero(counts)[0]), stop)
+    used = np.flatnonzero(counts)
+    values = np.arange(int(used[0]), int(used[-1]) + 1)
     return values, np.where(counts[values] > 0, counts[values], np.nan)
 
 
@@ -359,8 +366,8 @@ def graph_pairs(summaries: list[BlockSummary], kind: str) -> list[GraphPair]:
     line = GraphPair(f"row y = {row + 1} of the first image", "x (px)", "pixel value (ADU)")
     columns = GraphPair(f"rows {rows[0] + 1} to {rows[1]} summed, average image", "x (px)", "counts per column (ADU)")
     every = GraphPair("total counts of every image", "image number", "total counts (ADU)", one_after_the_other=True)
-    histogram = GraphPair("how often each pixel value occurs", "pixel value (ADU)", "pixels per image",
-                          log=True, steps=True)
+    histogram = GraphPair("how often each pixel value occurs, up to the brightest", "pixel value (ADU)",
+                          "pixels per image", log=True, steps=True)
     for software, group in groups.items():
         start = 1
         for s in group:
@@ -374,6 +381,9 @@ def graph_pairs(summaries: list[BlockSummary], kind: str) -> list[GraphPair]:
         values = _histogram(group)
         if values is not None:
             histogram.add(software, *values, "")
+    if histogram.curves:  # one very bright pixel would squeeze all others into the edge of a linear axis
+        darkest, brightest = _range([curve for curves in histogram.curves.values() for curve in curves], 0)
+        histogram.log_x = 0 < 10 * darkest < brightest
     return [pair for pair in (line, columns, every, histogram) if pair.curves]
 
 

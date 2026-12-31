@@ -297,7 +297,9 @@ side gets its own scale and the titles say so.
   brightest column and row, frame rate.
 - **Images:** the first image as saved and the average image.
 - **Graphs:** one row of the first image; the counts summed over the rows; the
-  total counts of every single image; the histogram of all pixel values.
+  total counts of every single image; the histogram of all pixel values, up to
+  the brightest pixel (on a logarithmic axis if that one is more than 10 times
+  the darkest).
 - **TC scans:** the map of x pixel against motor position; against motor
   position, the total counts and the counts in the three brightest harmonics'
   columns; the average spectrum; the motor position at every step.

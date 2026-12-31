@@ -743,6 +743,28 @@ def test_raw_look_shows_the_saved_values(tmp_path):
     assert rows["Brightest column x (px)"]["new"] == column
 
 
+def test_the_pixel_value_graph_shows_every_pixel(tmp_path):
+    """One hot pixel in one image is on the graph: the line used to stop at the brightest 0.01 %."""
+    from parity_check import software_parity_raw as raw
+
+    plan = _session(tmp_path, plan=MINIMUM)
+    with h5py.File(tmp_path / "hhg_03_new" / "step_0000.h5", "r+") as h5:
+        h5["images"][2, HEIGHT // 2, WIDTH // 2] = 5000
+        saved = h5["images"][:, 1:]
+    summaries = [parity.summarize_block(block, parity.ParityOptions()) for block in parity.read_manifest(plan)]
+    pair = next(pair for pair in raw.graph_pairs(summaries, parity.HHG) if pair.x_label == "pixel value (ADU)")
+    values, per_image, _ = pair.curves[parity.NEW][0]
+    assert values[0] == saved.min() and values[-1] == saved.max() == 5000
+    assert per_image[-1] == pytest.approx(1 / len(saved))
+    assert np.nansum(per_image) == pytest.approx(saved[0].size)  # no pixel is left out
+    left, right = raw.draw_graph_pairs([pair]).axes
+    assert left.get_xlim() == right.get_xlim() and right.get_xlim()[1] >= 5000
+    assert right.get_xscale() == "log"  # so that the other pixels are not squeezed into the left edge
+    assert [5000, pytest.approx(1 / len(saved))] in right.collections[0].get_offsets().tolist()  # marked with a dot
+    usual = next(pair for pair in raw.graph_pairs(summaries, parity.DARK) if pair.x_label == "pixel value (ADU)")
+    assert {axis.get_xscale() for axis in raw.draw_graph_pairs([usual]).axes} == {"linear"}
+
+
 def test_every_raw_graph_is_a_pair_with_the_same_axes(tmp_path):
     from parity_check import software_parity_raw as raw
 
