@@ -218,8 +218,8 @@ def part_notes(part: str, recordings: Sequence[Recording], darks: Sequence[Recor
     notes = []
     if part in DARK_PART_OF:
         if not usable_darks(darks):
-            notes.append("No darks subtracted (they are needed from both programs), so the camera's dark level "
-                         "is part of every brightness.")
+            notes.append("No darks subtracted (they are needed from both programs). Only the level beside each "
+                         "harmonic is taken off.")
         order = [item.software for item in sorted(recordings, key=lambda item: item.recorded)]
         if sum(1 for before, after in zip(order, order[1:]) if before != after) < 2:
             notes.append("A brightness difference may be laser drift. One more "

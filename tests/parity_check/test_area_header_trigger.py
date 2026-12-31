@@ -327,8 +327,10 @@ def test_the_light_alone_does_not_give_a_place():
 
 def test_tc_scans_with_different_widths(tmp_path, monkeypatch):
     def scan_images(seed, step, roi):
-        images = _frames(seed + step, roi, light=True, times_us=np.arange(2) * 1000).astype(float)
-        return np.rint(images * (1 + 0.2 * np.cos(2 * np.pi * step / 5.8))).astype(np.uint16)
+        # Only the light changes with the motor position, not the camera's dark level under it.
+        steady = _frames(1, roi, light=True)[0].astype(float) - _frames(1, roi)[0]
+        dark = _frames(seed + step, roi, times_us=np.arange(2) * 1000)
+        return np.rint(dark + steady * (1 + 0.2 * np.cos(2 * np.pi * step / 5.8))).astype(np.uint16)
 
     folder = tmp_path / "l"
     folder.mkdir()

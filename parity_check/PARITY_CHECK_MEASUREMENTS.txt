@@ -29,9 +29,12 @@ New software: press "Take Measurement" for every box. The motor moves at once.
 To send the results: one file, ALL_IN_ONE_....zip, in the report folder (the last line in the window
 shows where). It also holds the reports made before it in the same window, so send only the newest.
 
-LabVIEW's trigger delay and exposure are not in its files. To see them:
+LabVIEW's trigger delay, exposure and noise filter are not in its files. To see them:
   record with LabVIEW, close it, leave the camera on, double-click read_camera_settings.bat, type 1.
-  The same after the new software, type 2. Both are then shown next to each other.
+  "Noise filter" must say off, and "ROI Y" the rows you set.
+  If the filter is on: open the new software, press GO, close it, and record with LabVIEW again.
+  Not needed for the new software: its settings are in its files and in the report.
+  (Type 2 reads the camera after it closed, when the exposure is already back at 100 ms.)
 
 Does subtracting a dark remove the camera's row steps? Close both programs, block the laser,
   double-click timing_and_subtraction_check.bat. It asks for the lights: first on, then off

@@ -83,17 +83,23 @@ Fill this in for **both** programs. Every line must be the same.
 
 The new software records most of these in every `.h5` file, and the report
 lists them. LabVIEW's `.txt` header is printed in the report for comparison by
-eye, but it holds neither the exposure nor the trigger delay. Read those back
-from the camera:
+eye, but it holds neither the exposure, the trigger delay nor the noise filter.
+Read those back from the camera:
 
 1. Record with LabVIEW, then close it. Leave the camera on and do not open the
    new software.
-2. Double-click `read_camera_settings.bat` and type 1. Do the same after a
-   recording with the new software and type 2. The two are shown next to each
-   other, and lines that differ are marked (also saved in `camera_settings.txt`).
+2. Double-click `read_camera_settings.bat` and type 1 (also saved in
+   `camera_settings.txt`).
 3. Check the ROI line. If it is the ROI set in LabVIEW, the delay and exposure
    are LabVIEW's too. If it is the whole sensor, LabVIEW reset the camera on
    closing and the reading says nothing.
+4. The noise filter must be off. If it is on, open the new software, press GO
+   and close it (it switches the filter off), then record with LabVIEW again.
+
+This is not needed for the new software: the settings it recorded with are in
+its files. Type 2 reads the camera after it closed, when the exposure is
+already back at 100 ms, so lines that differ there do not mean that the
+recordings differ.
 
 It only asks the camera; it changes no setting and records nothing. It shows
 the delay that was **set**. When the exposure really opens has to be measured
@@ -319,15 +325,16 @@ files.
 | Orientation (dark fixed pattern) | correlation of the per-pixel dark maps as saved vs flipped | mirrored images, even without light |
 | Frame count and order | `expected_frames`, the in-image camera counter, the `frame_id` metadata | dropped, repeated or reordered frames |
 | New-software settings constant | camera readback in every `.h5` | a setting changed during the session |
+| Noise filter off | new software: the setting in every `.h5`; LabVIEW: how many pixels of the average picture stick out from their neighbours by 12 ADU (about 130 of 100 000, with the filter 1) | a camera that replaces such pixels before they are saved |
 | Raw pixels within noise | difference of the average pictures between the harmonics, beyond the expected noise | anything done to the pixels, offsets |
 | Regions beyond noise | areas of 10 × 6 pixels (INFO) | where the pictures differ |
 | Camera gain | slope of the pixel variance against the light; INFO if there is too little light to tell | gain, scaling, bit shifts |
 | Dark mean and noise | per block, drift-corrected | offset or readout-mode differences |
-| Dark map, pixel by pixel | RMS difference between programs vs within one program | pixel shuffling, per-pixel corrections |
+| Dark map, pixel by pixel | RMS difference between programs vs within one program; if it is larger, by how many ADU | pixel shuffling, per-pixel corrections |
 | Hot pixels | same positions (Jaccard overlap) | geometry or a hot-pixel correction in one program |
 | Bit depth | odd-value fraction and unused codes in the dark histogram | bit shifts, 12- vs 16-bit handling |
 | Light of each harmonic | background beside the harmonic taken off, per harmonic | a change of the light, also without darks |
-| Harmonic yield, position, widths (x, y) | per window, dark-subtracted, drift-corrected | scaling, offsets, geometry |
+| Harmonic yield, position, widths (x, y) | per window, dark and the level beside the harmonic taken off, drift-corrected | scaling, offsets, geometry |
 | Shot-to-shot fluctuation, lag-1 autocorrelation | per harmonic and total | averaging, frame mixing, timing |
 | Harmonic–harmonic correlations | Pearson matrix between programs vs within one program | frame mixing, overlapping exposures |
 | Fluctuation spectrum | averaged periodogram of the total yield (INFO) | timing artifacts at specific frequencies |
@@ -393,12 +400,26 @@ LabVIEW's file names, the scans are compared by step number.
 | `tc_depth` | ±0.05 | oscillation amplitude / mean |
 | `tc_shift_um` | ±0.5 µm | shift along the motor axis (about a tenth of a period) |
 | `dark_map_rms_ratio` | ≤ 1.5 | between-program over within-program RMS |
+| `dark_map_drift_adu` | ≤ 0.5 ADU | how much of a larger ratio counts as dark drift |
 | `pearson_matrix_ratio` | ≤ 1.5 | the same for the harmonic correlation matrix |
 | `hot_pixel_jaccard` | ≥ 0.5 | overlap of hot-pixel positions |
 | `lsb_fraction_difference` | ≤ 0.1 | histogram traits |
 
 Example `tolerances.json`: `{"harmonic_yield_adu": 0.03, "dark_mean_adu": ["abs", 0.3]}`.
 A plain number keeps the kind (abs/rel) and changes the value.
+
+**Dark drift.** The camera's dark changes from one recording to the next, in both
+programs: two darks of the new software (2026-12-30 and 31) differed by 0.2 ADU
+per pixel beyond the noise. The report allows for it:
+
+- The dark map is DIFFERENT only if more than 0.5 ADU is left after the noise is
+  taken off.
+- The level beside each harmonic is taken off in every image, so a new dark level
+  or its flicker does not count as light.
+- What is left of the pixel pattern is measured in the same pictures, where they
+  have no light. A harmonic is DIFFERENT only if it differs by more than the
+  tolerance plus that. A harmonic of about 5000 counts is often too faint to check
+  its position and width; the report then says NOT CHECKED and which one.
 
 ## Reading the result
 
@@ -413,7 +434,9 @@ A plain number keeps the kind (abs/rel) and changes the value.
 - **INCONCLUSIVE:** the source scattered too much for the tolerance, or a
   brightness difference may be laser drift (the check says so). Record the
   first program's HHG once more, add rounds, or check that the tolerance is
-  realistic.
+  realistic. "Too faint for this limit": more light helps, more images hardly do.
+- **FAIL** on "Noise filter off": the camera changed pixels before saving. The top
+  of the report says what to do; record again with the filter off.
 
 The analysis is a derived copy. Dark subtraction, sums over windows and the
 flip used to line the programs up are applied to copies, never to the files.

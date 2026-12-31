@@ -102,7 +102,11 @@ DEFAULT_TOLERANCES: dict[str, tuple[str, float]] = {
     "tc_period_um": ("rel", 0.02),
     "tc_depth": ("abs", 0.05),
     "tc_shift_um": ("abs", 0.5),
+    # The average darks are compared pixel by pixel with what one program differs from itself. With thousands of
+    # images that is very little, so a dark that drifted counts only beyond the second limit. Two darks of the same
+    # program differed by 0.21 ADU (RMS, 2026-12-30 and 31), a noise filter in the camera made 1.16.
     "dark_map_rms_ratio": ("max", 1.5),
+    "dark_map_drift_adu": ("max", 0.5),
     "pearson_matrix_ratio": ("max", 1.5),
     "hot_pixel_jaccard": ("min", 0.5),
     "lsb_fraction_difference": ("max", 0.1),
@@ -945,20 +949,23 @@ def estimate_difference(orders: np.ndarray, is_new: np.ndarray, values: np.ndarr
     return result
 
 
-def judge_difference(delta: float, se: float, dof: int, tolerance: float) -> tuple[str, float, float]:
+def judge_difference(delta: float, se: float, dof: int, tolerance: float,
+                     leftover: float = 0.0) -> tuple[str, float, float]:
     """Verdict for a difference: PASS, DIFFERENT or INCONCLUSIVE, plus its 95 % interval.
 
+    ``leftover`` is what the camera alone can add (:func:`leftover_of_the_dark`); it widens the interval.
+
     PASS: the whole 95 % interval lies inside +-tolerance (equivalence).
-    DIFFERENT: the interval excludes zero and the estimate exceeds the tolerance.
+    DIFFERENT: the interval excludes zero and the estimate exceeds the tolerance plus ``leftover``.
     INCONCLUSIVE: anything else (too few blocks, or too much scatter to decide).
     """
     if not math.isfinite(delta) or dof < 1 or not math.isfinite(se) or not math.isfinite(tolerance):
         return INCONCLUSIVE, math.nan, math.nan
-    half = t_quantile_975(dof) * se
+    half = math.hypot(t_quantile_975(dof) * se, leftover)
     low, high = delta - half, delta + half
     if -tolerance <= low and high <= tolerance:
         return PASS, low, high
-    if (low > 0 or high < 0) and abs(delta) > tolerance:
+    if (low > 0 or high < 0) and abs(delta) > tolerance + leftover:
         return DIFFERENT, low, high
     return INCONCLUSIVE, low, high
 
@@ -972,13 +979,14 @@ def _part_error(values: list[float]) -> tuple[float, int]:
 
 
 def judge_few_recordings(values: np.ndarray, is_new: np.ndarray, errors: list[tuple[float, int]],
-                         tolerance: float, drift_excluded: bool) -> dict[str, Any]:
+                         tolerance: float, drift_excluded: bool, leftover: float = 0.0) -> dict[str, Any]:
     """Compare the programs when there are too few recordings for a drift fit.
 
     ``delta`` is the plain difference of the program means. Its 95 % interval
     has two parts: the scatter inside each recording (``errors``: standard
     error and degrees of freedom per recording), plus half the largest
-    difference between repeats of the same program. One recording per program
+    difference between repeats of the same program. ``leftover`` counts as in
+    :func:`judge_difference`. One recording per program
     says nothing about drift between recordings, so a difference beyond the
     tolerance only counts as DIFFERENT when ``drift_excluded`` is true (dark
     data, or one program recorded before and after the other).
@@ -998,12 +1006,12 @@ def judge_few_recordings(values: np.ndarray, is_new: np.ndarray, errors: list[tu
     result.update(delta=delta, dof=dof)
     if not math.isfinite(variance) or dof < 1 or not math.isfinite(tolerance):
         return result
-    half = t_quantile_975(dof) * math.sqrt(variance) + repeat
+    half = math.hypot(t_quantile_975(dof) * math.sqrt(variance), leftover) + repeat
     low, high = delta - half, delta + half
     result.update(ci95_low=low, ci95_high=high)
     if -tolerance <= low and high <= tolerance:
         result["verdict"] = PASS
-    elif (low > 0 or high < 0) and abs(delta) > tolerance:
+    elif (low > 0 or high < 0) and abs(delta) > tolerance + leftover:
         if drift_excluded:
             result["verdict"] = DIFFERENT
         else:
@@ -1129,6 +1137,105 @@ def _tolerance_value(options: ParityOptions, key: str, labview_mean: float) -> f
     return float(value)
 
 
+def line_beneath(values: np.ndarray, first: int, end: int) -> np.ndarray | None:
+    """The level under a harmonic in columns [first, end): a straight line between its two sides, for every row.
+
+    ``values`` is [row or image, x]. A side is the mean of the 2 to 10 outermost
+    columns of the window; at the edge of the picture only the other side
+    counts. None if the window is the whole picture, or so narrow (less than 6
+    columns) that the sides would be most of it.
+    """
+    side = max(2, min(10, (end - first) // 6))
+    if end - first < 3 * side:
+        return None
+    left = values[:, first:first + side].mean(axis=1) if first > 0 else None
+    right = values[:, end - side:end].mean(axis=1) if end < values.shape[1] else None
+    if left is None and right is None:
+        return None
+    left, right = right if left is None else left, left if right is None else right
+    along = np.linspace(0.0, 1.0, end - first)
+    return left[:, None] * (1 - along) + right[:, None] * along
+
+
+def light_in_window(values: np.ndarray, first: int, end: int) -> np.ndarray:
+    """A copy of columns [first, end) of ``values`` [row or image, x] minus the level beside the harmonic.
+
+    The camera's dark level changes from image to image and between a dark and
+    the light recording (0.1 to 0.4 ADU per pixel). Summed over a weak harmonic
+    that is up to 40 % of its light, so subtracting a dark is not enough.
+    """
+    level = line_beneath(values, first, end)
+    return np.array(values[:, first:end], dtype=float) if level is None else values[:, first:end] - level
+
+
+def shape_of_light(light: np.ndarray, first_x: int = 0, first_y: int = 0) -> dict[str, float]:
+    """Counts, centre and rms width (px, along x and y) of a harmonic.
+
+    ``light``: its pixels [row, x] from :func:`light_in_window`. ``first_x`` and
+    ``first_y``: column and row of the first one. Centre and width are NaN without light.
+    """
+    found = {"harmonic_yield_adu": float(light.sum())}
+    for axis, first, profile in (("x", first_x, light.sum(axis=0)), ("y", first_y, light.sum(axis=1))):
+        weights, places = np.clip(profile, 0, None), first + np.arange(len(profile), dtype=float)
+        total = weights.sum()
+        centre = spread = math.nan
+        if total > 0:
+            centre = float((places * weights).sum() / total)
+            spread = float(math.sqrt(max((np.square(places - centre) * weights).sum() / total, 0.0)))
+        found[f"harmonic_centroid_{axis}_px"], found[f"harmonic_width_{axis}_px"] = centre, spread
+    return found
+
+
+def leftover_of_the_dark(old: np.ndarray, new: np.ndarray, windows: list[tuple[int, int]]) -> list[dict[str, float]]:
+    """How much the camera alone can change each harmonic from one program to the other: half of a 95 % interval.
+
+    ``old`` and ``new`` are the programs' average pictures [row, x], each minus
+    its dark. Beside the harmonics their difference holds everything that is
+    not light: the noise of all pictures and darks, and what the camera's
+    pixels have changed since the dark. Each harmonic of ``old`` is put on top
+    of that difference at every place without light, and the RMS change of its
+    counts, centre and width gives the interval. Recording more often does not
+    make it smaller, because all recordings of a program share one dark. A
+    faint harmonic (5000 counts) moves by 0.2 to 0.7 px this way. Empty for a
+    harmonic with fewer than 5 such places: then light fills the picture.
+    """
+    lit = np.zeros(old.shape[1], dtype=bool)
+    for first, end in windows:
+        lit[max(0, first):end] = True
+    difference, result = new - old, []
+    for first, end in windows:
+        width = end - first
+        light = light_in_window(old, first, end)
+        alone = shape_of_light(light)
+        changes = []
+        for place in range(1, old.shape[1] - width, max(1, width // 2)):
+            if not lit[place:place + width].any():
+                moved = shape_of_light(light + light_in_window(difference, place, place + width))
+                changes.append([moved[key] - alone[key] for key in alone])
+        found = {}
+        if len(changes) >= 5:
+            half = t_quantile_975(len(changes) // 2) * np.sqrt(np.mean(np.square(changes), axis=0))  # they overlap by half
+            found = {key: float(value) for key, value in zip(alone, half) if math.isfinite(value)}
+        result.append(found)
+    return result
+
+
+def spectrum_as_drawn(mean: np.ndarray, windows: list[tuple[int, int]]) -> np.ndarray:
+    """A mean x spectrum for the graph: minus the level beside the harmonics, divided by the light of all harmonics.
+
+    Divided by the sum of the whole spectrum, equal harmonics would look different whenever the dark has drifted.
+    """
+    inside = [(max(0, first), min(len(mean), end)) for first, end in windows]
+    beside, light = np.ones(len(mean), dtype=bool), 0.0
+    for first, end in inside:
+        if first < end:
+            beside[first:end] = False
+            light += float(light_in_window(mean[np.newaxis], first, end).sum())
+    if windows and beside.any():
+        mean = mean - np.median(mean[beside])
+    return mean / (light if light > 0 else np.abs(mean).sum() or 1.0)
+
+
 def _programs_alternate(blocks: list[BlockSummary]) -> bool:
     """True when one program was recorded before and after the other, so drift can be told apart."""
     order = [s.block.software for s in sorted(blocks, key=lambda s: s.block.order)]
@@ -1144,14 +1251,16 @@ def _parts(summary: BlockSummary) -> list[BlockSummary]:
 
 def _compare_metric(blocks: list[BlockSummary], values: list[float], key: str, label: str,
                     options: ParityOptions, errors: list[tuple[float, int]] | None = None,
-                    drift_excluded: bool | None = None) -> dict[str, Any]:
+                    drift_excluded: bool | None = None, leftover: float = 0.0) -> dict[str, Any]:
     """Compare one per-recording value between the programs and judge the difference.
 
     ``errors``: standard error and degrees of freedom of each value from inside
     its recording, used when there are too few recordings for a drift fit.
     ``drift_excluded``: whether laser drift can be ruled out as the cause of a
     difference (default: for darks, or when one program was recorded before
-    and after the other).
+    and after the other). ``leftover``: what the camera alone can add, from
+    :func:`leftover_of_the_dark`. If that fills the tolerance, the value can
+    only be DIFFERENT or NOT CHECKED: it is not measured well enough to pass.
     """
     orders = np.array([summary.block.order for summary in blocks], dtype=float)
     is_new = np.array([summary.block.software == NEW for summary in blocks], dtype=float)
@@ -1161,18 +1270,21 @@ def _compare_metric(blocks: list[BlockSummary], values: list[float], key: str, l
     new_values = array[(is_new == 1) & np.isfinite(array)]
     lv_mean = float(lv_values.mean()) if len(lv_values) else math.nan
     tolerance = _tolerance_value(options, key, lv_mean)
-    verdict, low, high = judge_difference(estimate["delta"], estimate["se"], estimate["dof"], tolerance)
+    verdict, low, high = judge_difference(estimate["delta"], estimate["se"], estimate["dof"], tolerance, leftover)
     reason = ""
     if estimate["dof"] < 2 and errors is not None:
         if drift_excluded is None:
             drift_excluded = blocks[0].block.kind == DARK or _programs_alternate(blocks)
-        few = judge_few_recordings(array, is_new, errors, tolerance, drift_excluded)
+        few = judge_few_recordings(array, is_new, errors, tolerance, drift_excluded, leftover)
         estimate.update(delta=few["delta"], model=few["model"], dof=few["dof"])
         verdict, low, high, reason = few["verdict"], few["ci95_low"], few["ci95_high"], few["reason"]
+    if verdict == INCONCLUSIVE and leftover >= tolerance > 0 and math.isfinite(low):
+        verdict, reason = NOT_CHECKED, ""
     return {
         "metric": key, "label": label, "unit": METRIC_UNITS.get(key, ""),
         "labview_mean": lv_mean, "new_mean": float(new_values.mean()) if len(new_values) else math.nan,
         "delta": estimate["delta"], "ci95_low": low, "ci95_high": high, "tolerance": tolerance,
+        "leftover_of_the_dark": leftover,
         "model": estimate["model"], "dof": estimate["dof"], "n_labview": estimate["n_labview"],
         "n_new": estimate["n_new"], "verdict": verdict, "reason": reason,
         "per_block": {str(summary.block.order): float(value) for summary, value in zip(blocks, array)},
@@ -1289,7 +1401,6 @@ def _harmonic_block_metrics(summary: BlockSummary, windows: list[dict[str, Any]]
         dark_spectrum = dark_image[summary.rows[0]:summary.rows[1]].sum(axis=0)
         spectra = spectra - dark_spectrum
         image = image - dark_image
-    mean_spectrum = spectra.mean(axis=0)
     width = spectra.shape[1]
     metrics: dict[tuple[str, str], float] = {}
     yields = np.full((len(spectra), len(windows)), np.nan)
@@ -1303,23 +1414,11 @@ def _harmonic_block_metrics(summary: BlockSummary, windows: list[dict[str, Any]]
                         "harmonic_lag1_autocorrelation"):
                 metrics[(key, label)] = math.nan
             continue
-        per_image = spectra[:, start:stop].sum(axis=1)
+        per_image = light_in_window(spectra, start, stop).sum(axis=1)
         yields[:, column] = per_image
         mean_yield = float(per_image.mean())
-        x = np.arange(start, stop, dtype=float)
-        weight_x = np.clip(mean_spectrum[start:stop], 0, None)
-        profile_y = np.clip(image[rows, start:stop].sum(axis=1), 0, None)
-        y = np.arange(summary.rows[0], summary.rows[1], dtype=float)
-        for prefix, axis_values, weights, offset in (("x", x, weight_x, shift), ("y", y, profile_y, 0)):
-            total = weights.sum()
-            if total > 0:
-                centre = float((axis_values * weights).sum() / total)
-                spread = float(math.sqrt(max((np.square(axis_values - centre) * weights).sum() / total, 0.0)))
-                metrics[(f"harmonic_centroid_{prefix}_px", label)] = centre + offset
-                metrics[(f"harmonic_width_{prefix}_px", label)] = spread
-            else:
-                metrics[(f"harmonic_centroid_{prefix}_px", label)] = math.nan
-                metrics[(f"harmonic_width_{prefix}_px", label)] = math.nan
+        shape = shape_of_light(light_in_window(image[rows], start, stop), start + shift, summary.rows[0])
+        metrics.update({(key, label): value for key, value in shape.items()})
         metrics[("harmonic_yield_adu", label)] = mean_yield
         std = float(per_image.std(ddof=1)) if len(per_image) > 1 else math.nan
         metrics[("harmonic_rel_fluctuation", label)] = std / mean_yield if mean_yield > 0 else math.nan
@@ -1343,6 +1442,23 @@ def _harmonic_block_metrics(summary: BlockSummary, windows: list[dict[str, Any]]
     metrics[("saturated_pixel_fraction", "all pixels")] = (
         summary.saturated_fraction if summary.saturated_fraction is not None else math.nan)
     return metrics, yields
+
+
+def _leftover_by_metric(blocks: list[BlockSummary], windows: list[dict[str, Any]], dark: dict[str, Any],
+                        alignment: dict[str, Any]) -> dict[tuple[str, str], float]:
+    """:func:`leftover_of_the_dark` by (metric, window label), also for the total yield.
+
+    Empty if the programs' pictures do not lie on top of each other.
+    """
+    if len({(s.image_shape, s.rows) for s in blocks}) != 1 or alignment.get("flipped") or alignment.get("shift"):
+        return {}
+    rows = slice(*blocks[0].rows)
+    old, new = (np.mean([s.mean_image[rows] for s in blocks if s.block.software == software], axis=0, dtype=float)
+                - (dark[software]["image"][rows] if software in dark else 0.0) for software in (LABVIEW, NEW))
+    leftover = leftover_of_the_dark(old, new, [(window["x_start"], window["x_stop"]) for window in windows])
+    found = {(key, window["label"]): value for window, one in zip(windows, leftover) for key, value in one.items()}
+    found[("total_yield_adu", "all windows")] = math.hypot(*(one.get("harmonic_yield_adu", 0.0) for one in leftover))
+    return found
 
 
 def _psd(series: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
@@ -1443,9 +1559,12 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
     ``software_parity_area.match_areas``; ``noise_results`` are those of
     ``software_parity_noise.compare_noise`` per kind.
     """
+    from .software_parity_filter import filter_checks  # it imports this module
+
     checks: list[dict[str, Any]] = []
     results: dict[str, Any] = {"checks": checks}
     by_kind = {kind: [s for s in summaries if s.block.kind == kind] for kind in (DARK, HHG)}
+    filter_rows, results["filter_notes"] = filter_checks(summaries)  # also of darks that are only subtracted
     summaries = focused(summaries, options)
     programs = {s.block.software for s in summaries}
 
@@ -1567,6 +1686,7 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
         add_check("New-software settings constant", FAIL, "differ between blocks: " + ", ".join(differing))
     else:
         add_check("New-software settings constant", PASS, "exposure, ROI, readout and timestamp mode identical in every block")
+    checks.extend(filter_rows)
     above = sum(s.values_above_uint16 for s in summaries if s.block.software == LABVIEW)
     if above:
         add_check("LabVIEW values fit 16 bits", INFO, f"{above} value(s) above 65535 (sums?); "
@@ -1638,10 +1758,19 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
                 if not ratio["within_pairs"]:  # one dark per program: compare parts of the recordings
                     same = [(s.block.software, _masked(image)) for s in darks for image in s.part_images]
                     ratio = _pair_ratio(same, lambda a, b: _rms(a - b))
-                dark_info["map_rms"] = ratio
-                add_check("Dark map, pixel by pixel", _limit_verdict(ratio["ratio"], options, "dark_map_rms_ratio"),
-                          f"RMS difference between programs {ratio['between_median']:.3f} ADU vs within one "
-                          f"program {ratio['within_median']:.3f} ADU (ratio {ratio['ratio']:.2f})")
+                between, within = ratio["between_median"], ratio["within_median"]
+                beyond = math.sqrt(max(0.0, between ** 2 - within ** 2))  # NaN if either is
+                dark_info["map_rms"] = {**ratio, "beyond_noise_adu": beyond}
+                verdict = _limit_verdict(ratio["ratio"], options, "dark_map_rms_ratio")
+                detail = (f"RMS difference between programs {between:.3f} ADU vs within one program {within:.3f} ADU "
+                          f"(ratio {ratio['ratio']:.2f})")
+                if verdict == DIFFERENT:
+                    verdict = _limit_verdict(beyond, options, "dark_map_drift_adu")
+                    limit = options.tolerances["dark_map_drift_adu"][1]
+                    detail += f": {beyond:.2f} ADU beyond noise, " + (
+                        f"no more than the camera's dark can drift between two recordings (up to {limit:g})"
+                        if verdict == PASS else f"more than dark drift (up to {limit:g})")
+                add_check("Dark map, pixel by pixel", verdict, detail)
             histograms = {}
             for software in (LABVIEW, NEW):
                 group = [s.histogram for s in darks if s.block.software == software]
@@ -1719,7 +1848,8 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
         hhg_info["dark_subtracted"] = bool(hhg_darks)
         if not hhg_darks:
             add_check("Dark subtraction of HHG data", INFO,
-                      "not applied: usable darks are missing for one or both programs, so yields include the dark level")
+                      "not applied: usable darks are missing for one or both programs. The level beside each harmonic "
+                      "is taken off all the same, but not the camera's fixed pattern under it")
         for software, entry in hhg_darks.items():
             # Noise of each window sum in single dark images, for "above noise".
             spectra = []
@@ -1731,7 +1861,8 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
                 for aligned, shift in spectra:
                     start, stop = window["x_start"] - shift, window["x_stop"] - shift
                     if 0 <= start and stop <= aligned.shape[1]:
-                        sums.append(aligned[:, start:stop].sum(axis=1) - aligned[:, start:stop].sum(axis=1).mean())
+                        values = light_in_window(aligned, start, stop).sum(axis=1)
+                        sums.append(values - values.mean())
                 values = np.concatenate(sums) if sums else np.array([])
                 entry["window_noise"][window["label"]] = float(np.std(values, ddof=1)) if len(values) > 1 else math.nan
         if windows:
@@ -1746,6 +1877,12 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
             if len(hhg) < 5:
                 part_metrics = [[_harmonic_block_metrics(part, windows, hhg_darks, alignment)[0]
                                  for part in _parts(s)] for s in hhg]
+            leftover = _leftover_by_metric(hhg, windows, hhg_darks, alignment)
+            for (key, label), size in list(leftover.items()):  # a fluctuation is std / mean yield: it changes with the yield
+                if key.endswith("_yield_adu"):
+                    fluctuation = (key.replace("yield_adu", "rel_fluctuation"), label)
+                    leftover[fluctuation] = size * float(np.mean([
+                        m[fluctuation] / m[(key, label)] if m[(key, label)] else math.nan for m in per_block]))
             keys = sorted({key for metrics in per_block for key in metrics},
                           key=lambda item: (item[0], [w["label"] for w in windows].index(item[1])
                                             if item[1] in [w["label"] for w in windows] else -1))
@@ -1758,7 +1895,8 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
                 if part_metrics is not None:
                     errors = [_part_error([part.get((key, label), math.nan) for part in parts])
                               for parts in part_metrics]
-                metric_rows.append(_compare_metric(hhg, values, key, label, options, errors))
+                metric_rows.append(_compare_metric(hhg, values, key, label, options, errors,
+                                                   leftover=leftover.get((key, label), 0.0)))
 
             def correlation_matrix(yields: np.ndarray) -> np.ndarray | None:
                 usable = np.all(np.isfinite(yields), axis=0)
@@ -1827,11 +1965,15 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
     for kind, found in (noise_results or {}).items():
         lights = {order: values for order, _, values in found.get("light", [])}
         blocks = [s for s in by_kind[kind] if s.block.order in lights]
+        named = [{"label": name, "x_start": first, "x_stop": end}
+                 for name, (first, end, _) in zip(found["names"], found["windows"])]
+        leftover = _leftover_by_metric(blocks, named, {}, {}) if blocks else {}  # this light has no dark subtracted
         for number, name in enumerate(found["names"] if blocks else []):
             values = [lights[s.block.order][number] for s in blocks]
             metric_rows.append(_compare_metric(
                 blocks, [value for value, _, _ in values], "harmonic_light_adu", name, options,
-                [(error, dof) for _, error, dof in values], drift_excluded=_programs_alternate(blocks)))
+                [(error, dof) for _, error, dof in values], drift_excluded=_programs_alternate(blocks),
+                leftover=leftover.get(("harmonic_yield_adu", name), 0.0)))
 
     # Metric verdicts -------------------------------------------------------
     results["metrics"] = metric_rows
@@ -1839,15 +1981,21 @@ def compare_blocks(summaries: list[BlockSummary], options: ParityOptions,
     for row in metric_rows:
         groups.setdefault(row["metric"], []).append(row)
     for metric, rows in groups.items():
-        verdicts = [row["verdict"] for row in rows]
+        # A value that cannot be measured well enough here is named, but does not decide.
+        verdicts = [row["verdict"] for row in rows if row["verdict"] != NOT_CHECKED]
+        faint = [row["label"] for row in rows if row["verdict"] == NOT_CHECKED]
         if DIFFERENT in verdicts:
             verdict = DIFFERENT
-        elif all(v == PASS for v in verdicts):
+        elif verdicts and all(v == PASS for v in verdicts):
             verdict = PASS
         else:
             verdict = INCONCLUSIVE
-        labels = [f"{row['label']} ({row['verdict']})" for row in rows if row["verdict"] != PASS]
-        detail = f"{len(rows)} value(s); " + ("all within tolerance" if verdict == PASS else "not passing: " + ", ".join(labels[:8]))
+        labels = [f"{row['label']} ({row['verdict']})" for row in rows if row["verdict"] not in (PASS, NOT_CHECKED)]
+        detail = f"{len(rows)} value(s); " + (
+            "not passing: " + ", ".join(labels[:8]) if labels else "none can be measured well enough" if not verdicts
+            else f"{len(verdicts)} within tolerance" if faint else "all within tolerance")
+        if faint:
+            detail += f"; too faint for this limit, so not checked: {', '.join(faint[:8])}"
         reasons = sorted({row["reason"] for row in rows if row["reason"]})
         if reasons:
             detail += ". " + "; ".join(reasons)
@@ -1971,8 +2119,8 @@ def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folde
                 if s.block.software == LABVIEW and alignment.get("flipped"):
                     dark_map = dark_map[:, ::-1]
                 mean = mean - dark_map[s.rows[0]:s.rows[1]].sum(axis=0)
-            scale = np.abs(mean).sum() or 1.0
-            axis.plot(np.arange(len(mean)) + shift, mean / scale, color=colors[s.block.software], lw=0.8, alpha=0.7)
+            drawn = spectrum_as_drawn(mean, [(w["x_start"] - shift, w["x_stop"] - shift) for w in windows])
+            axis.plot(np.arange(len(mean)) + shift, drawn, color=colors[s.block.software], lw=0.8, alpha=0.7)
         for number, window in enumerate(windows):
             axis.axvspan(window["x_start"] - 0.5, window["x_stop"] - 0.5, color="0.85" if number % 2 else "0.93",
                          zorder=0)
@@ -1981,7 +2129,8 @@ def _write_figures(summaries: list[BlockSummary], results: dict[str, Any], folde
         axis.plot([], [], color=colors[LABVIEW], label="LabVIEW blocks")
         axis.plot([], [], color=colors[NEW], label="New-software blocks")
         axis.set_xlabel("x (px, new-software coordinates)")
-        axis.set_ylabel(f"mean spectrum{' - dark' if hhg.get('dark_subtracted') else ''}, / its sum")
+        axis.set_ylabel(f"mean spectrum{' - dark' if hhg.get('dark_subtracted') else ''} - level beside,\n"
+                        "/ light of all harmonics")
         axis.set_title("Mean x spectra per block (shaded: harmonic windows)", pad=14)
         axis.legend()
         save(figure, "hhg_mean_spectra.png")
@@ -2140,11 +2289,16 @@ def _markdown(summaries: list[BlockSummary], results: dict[str, Any], options: P
                   "new-software x pixels.", "", "| Label | x_start | x_stop |", "| --- | --- | --- |"]
         left = hhg["windows_first_column"]
         lines += [f"| {w['label']} | {w['x_start'] + left} | {w['x_stop'] + left} |" for w in hhg["windows"]]
+        lines += ["", "In every image, the level beside each harmonic (a straight line between the two sides of its window) "
+                  "is taken off" + (", after the dark" if hhg["dark_subtracted"] else "") + ". A dark level that drifts or "
+                  "flickers is therefore not counted as light."]
     if results["metrics"]:
         lines += ["", "## Metrics (new - LabVIEW)", "",
                   "The 95 % interval must lie inside the tolerance for PASS. With 5 or more recordings of a kind it "
                   "comes from a fit that removes a linear drift over the session; with fewer, from the scatter "
-                  "inside each recording plus the difference between repeats.", "",
+                  "inside each recording plus the difference between repeats. For the harmonics it also holds what "
+                  "the camera alone can change, measured where the pictures have no light. NOT CHECKED: the "
+                  "harmonic is so faint that this alone is as large as the tolerance.", "",
                   "| Metric | Label | Unit | LabVIEW mean | New mean | Difference | 95 % interval | Tolerance | Blocks (LV/new) | Verdict |",
                   "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for row in results["metrics"]:
@@ -2363,6 +2517,9 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
     noise = {kind: found for kind in kinds if (found := compare_noise(shown, kind, area.first_pixel_yx)) is not None}
     results = compare_blocks(summaries, options, area.checks, noise)
     results["camera_pixels"] = area.places
+    for note in results["filter_notes"]:
+        notes.append(note)
+        log(note)
     filesystem_path(output).mkdir(parents=True, exist_ok=True)
     raw_figures = write_raw_figures(shown, output / "figures") if options.make_figures else []
     figures = _write_figures(summaries, results, output / "figures", options) if options.make_figures else []
@@ -2379,7 +2536,7 @@ def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: Pari
     report = _markdown(summaries, results, options, source, figures, notes, motor_lines(motor) + raw, title)
     write_report_pages(output, report, f"{title}: {results['overall']}")
     stored = {"motor_position": motor,  # first, to be found at a glance
-              **{key: value for key, value in results.items() if key not in ("dark_histograms",)}}
+              **{key: value for key, value in results.items() if key not in ("dark_histograms", "filter_notes")}}
     stored["noise"] = {kind: stored_noise(found) for kind, found in noise.items()}
     stored["source"] = source
     stored["notes"] = notes

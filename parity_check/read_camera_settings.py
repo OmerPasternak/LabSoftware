@@ -1,12 +1,15 @@
-"""What did LabVIEW (or the new software) set in the camera? Reads it back: delay, exposure, trigger, ROI.
+"""What did LabVIEW set in the camera? Reads it back: delay, exposure, trigger, ROI, noise filter.
 
-LabVIEW's files do not hold the trigger delay or the exposure. The camera
-keeps its settings while it stays switched on, so they can be read after the
-program that made them was closed:
+LabVIEW's files do not hold the trigger delay, the exposure or the noise
+filter. The camera keeps its settings while it stays switched on, so they can
+be read after LabVIEW was closed:
 
 1. Record with LabVIEW, then close LabVIEW. Leave the camera on and do not open the new software.
 2. Double-click ``read_camera_settings.bat`` and answer 1 (LabVIEW).
-3. The same after recording with the new software, answer 2. Both are then shown next to each other.
+
+The new software does not need this: the settings it recorded with are in its
+``.h5`` files and in the report. Answer 2 reads what it left in the camera after
+closing, which is something else (100 ms exposure, for example).
 
 Whether these are really LabVIEW's settings shows in the ROI line: LabVIEW may
 reset the camera when it closes. If the ROI is the one set in LabVIEW, so are
@@ -30,6 +33,11 @@ FOLDER = Path(__file__).resolve().parent
 sys.path[:0] = [str(FOLDER.parent / "src")]  # this checkout's hhg_control
 PROGRAMS = {"1": ("labview", "LabVIEW"), "2": ("new", "New software")}
 NOT_AVAILABLE = "not available"
+NEW_NOTE = ("The new software was read after it closed. The exposure is then back at 100 ms, and the ROI and the trigger\n"
+            "may be back at the camera's own. The settings it recorded with are in its .h5 files and in the report\n"
+            "(\"Camera settings\"), so lines that differ here do not mean that the recordings differ.")
+FILTER_NOTE = ("The noise filter is ON: the camera changes pixels before they are saved. Open the new software, press GO,\n"
+               "close it, and record with LabVIEW again.")
 _TO_MS = {"ns": 1e-6, "us": 1e-3, "ms": 1.0}
 _SHUTTER = {1: "rolling", 2: "global", 4: "global reset"}
 
@@ -154,11 +162,16 @@ def main(ask: Callable[[str], str] = input, read: Callable[[], dict[str, str]] =
         if saved.is_file():
             readings[name] = json.loads(saved.read_text(encoding="utf-8"))
     text = "\n".join(comparison_lines(readings))
+    if "new" in readings:
+        text += "\n\n" + NEW_NOTE
     (folder / "camera_settings.txt").write_text(text + "\n", encoding="utf-8")
     print("\n" + text)
-    print(f"\nCheck the ROI: if it is the one you set in {title}, the delay and exposure are {title}'s too."
-          "\nIf it is the whole sensor (2560 x 2160), the camera was reset and this says nothing about that program."
-          f"\nSaved in {folder / 'camera_settings.txt'}")
+    if settings.get("Noise filter", "off") not in ("off", NOT_AVAILABLE):
+        print("\n" + FILTER_NOTE)
+    if key == "labview":
+        print(f"\nCheck the ROI: if it is the one you set in {title}, the delay and exposure are {title}'s too."
+              "\nIf it is the whole sensor (2560 x 2160), the camera was reset and this says nothing about that program.")
+    print(f"\nSaved in {folder / 'camera_settings.txt'}")
     return 0
 
 

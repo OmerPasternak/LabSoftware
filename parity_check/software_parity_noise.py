@@ -40,7 +40,7 @@ import numpy as np
 from hhg_control.safe_io import filesystem_path
 from .software_parity import (
     DARK, DIFFERENT, HHG, INFO, LABVIEW, NEW, PASS, SOFTWARE_COLORS, SOFTWARE_NAMES, BlockSummary, ParityOptions,
-    _fmt, _limit_verdict, _part_error, _pearson, t_quantile_975,
+    _fmt, _limit_verdict, _part_error, _pearson, line_beneath, t_quantile_975,
 )
 from .software_parity_area import SENSOR_SIZE
 
@@ -165,17 +165,10 @@ def find_light(average: np.ndarray) -> list[tuple[int, int, int]]:
 def _light_only(image: np.ndarray, windows: list[tuple[int, int, int]]) -> np.ndarray:
     """A copy with only the light: in every window a straight line between its two sides is taken off, row by row."""
     light = np.zeros_like(image, dtype=float)
-    width = image.shape[1]
     for first, end, _ in windows:
-        side = max(2, min(10, (end - first) // 6))
-        left = image[:, first:first + side].mean(axis=1) if first > 0 else None
-        right = image[:, end - side:end].mean(axis=1) if end < width else None
-        left = right if left is None else left
-        right = left if right is None else right
-        if left is None:
-            continue
-        along = np.linspace(0.0, 1.0, end - first)
-        light[:, first:end] = image[:, first:end] - (left[:, None] * (1 - along) + right[:, None] * along)
+        level = line_beneath(image, first, end)
+        if level is not None:
+            light[:, first:end] = image[:, first:end] - level
     return light
 
 

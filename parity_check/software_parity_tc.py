@@ -70,6 +70,7 @@ from .software_parity import (
     interrupted_files,
     labview_files_check,
     labview_image_size,
+    light_in_window,
     read_labview_file,
     subtracted_dark_problems,
     unconfirmed_pixels,
@@ -420,13 +421,15 @@ def _corrected_spectra(scan: ScanSummary, darks: dict[str, np.ndarray], alignmen
 def compare_scans(scans: list[ScanSummary], options: ParityOptions,
                   darks: dict[str, np.ndarray] | None = None,
                   dark_problems: list[str] | None = None,
-                  area_checks: list[dict[str, str]] | None = None) -> dict[str, Any]:
+                  area_checks: list[dict[str, str]] | None = None,
+                  filter_rows: list[dict[str, str]] | None = None) -> dict[str, Any]:
     """Every check on the scans.
 
     ``darks`` are the programs' dark counts per column (both or none);
     ``dark_problems`` says why the given darks do not fit the scans, and is
     None when no darks were given. ``area_checks`` say which camera pixels
-    are compared, from ``software_parity_area.match_areas``.
+    are compared, from ``software_parity_area.match_areas``; ``filter_rows``
+    whether the camera's noise filter was off, from ``software_parity_filter``.
     """
     darks = darks or {}
     checks: list[dict[str, str]] = []
@@ -459,6 +462,7 @@ def compare_scans(scans: list[ScanSummary], options: ParityOptions,
     if dark_problems is not None:
         add_check("Darks fit the scans", FAIL if dark_problems else PASS,
                   "; ".join(dark_problems) if dark_problems else "complete, same image size and camera settings")
+    checks.extend(filter_rows or [])
     readbacks = [s for s in groups[NEW] if s.readback_mm is not None and s.positions_mm is not None]
     if readbacks:
         worst = max(float(np.nanmax(np.abs(s.readback_mm - s.positions_mm))) for s in readbacks)
@@ -531,7 +535,7 @@ def compare_scans(scans: list[ScanSummary], options: ParityOptions,
         table = np.full((len(x), len(windows)), np.nan)
         for column, window in enumerate(windows):
             if window["x_stop"] <= corrected.shape[1]:
-                table[:, column] = corrected[:, window["x_start"]:window["x_stop"]].sum(axis=1)
+                table[:, column] = light_in_window(corrected, window["x_start"], window["x_stop"]).sum(axis=1)
         curves.append(table)
         usable = np.all(np.isfinite(table), axis=0)
         frequency = dominant_frequency(x, table[:, usable]) if usable.any() else None
@@ -806,8 +810,9 @@ def _markdown(scans: list[ScanSummary], results: dict[str, Any], options: Parity
     lines += [f"| {c['check']} | **{c['verdict']}** | {c['detail'].replace('|', '/')} |" for c in results["checks"]]
     if results["metrics"]:
         lines += ["", "## Oscillation of each harmonic", "",
-                  "From a line plus a cosine fitted to each harmonic's counts"
-                  + (", minus the dark" if results["dark_subtracted"] else "") + ". The 95 % interval must lie inside "
+                  "From a line plus a cosine fitted to each harmonic's counts, minus "
+                  + ("the dark and " if results["dark_subtracted"] else "") + "the level beside the harmonic (so a dark "
+                  "that drifted is not counted as light). The 95 % interval must lie inside "
                   "the tolerance for PASS. The shift is relative to the first LabVIEW scan.", "",
                   "| Quantity | Harmonic | Unit | LabVIEW | New software | Difference | 95 % interval | Tolerance | Verdict |",
                   "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
@@ -839,7 +844,8 @@ def run_tc_scan(blocks: list[Block], output_dir: str | Path, options: ParityOpti
     options = options or ParityOptions()
     output = Path(output_dir)
     check_report_folder(output, [block.data_folder for block in blocks])
-    from .software_parity_area import match_areas  # it needs software_parity, like this module
+    from .software_parity_area import match_areas  # these need software_parity, like this module
+    from .software_parity_filter import filter_checks
 
     area = match_areas(blocks, options, [block for block in blocks if block.kind != DARK], log)
     notes = [*(notes or []), *([area.note] if area.note else [])]
@@ -862,7 +868,12 @@ def run_tc_scan(blocks: list[Block], output_dir: str | Path, options: ParityOpti
             if columns:
                 darks[software] = np.mean(columns, axis=0)
     log("Comparing ...")
-    results = compare_scans(scans, options, darks if len(darks) == 2 else None, dark_problems, area.checks)
+    filter_rows, filter_notes = filter_checks(
+        [*scans, *dark_summaries], lambda block: block.name.replace(" hhg", " TC scan"))
+    for note in filter_notes:
+        notes.append(note)
+        log(note)
+    results = compare_scans(scans, options, darks if len(darks) == 2 else None, dark_problems, area.checks, filter_rows)
     filesystem_path(output).mkdir(parents=True, exist_ok=True)
     raw_figures, figures = _write_figures(scans, results, output / "figures") if options.make_figures else ([], [])
     _write_arrays(scans, output / "raw_look.h5")
