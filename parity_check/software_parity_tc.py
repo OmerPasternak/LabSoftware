@@ -70,7 +70,6 @@ from .software_parity import (
     interrupted_files,
     labview_files_check,
     labview_image_size,
-    light_in_window,
     read_labview_file,
     subtracted_dark_problems,
     unconfirmed_pixels,
@@ -78,6 +77,7 @@ from .software_parity import (
     write_report_pages,
     write_results_json,
 )
+from .software_parity_background import free_columns, light_in_window
 from .software_parity_raw import GraphPair, _hand_check_lines, _limits, _show, draw_graph_pairs, draw_images
 
 POSITION_TOLERANCE_MM = 0.0005  # commanded positions agree within half of the smallest step used (0.001 mm)
@@ -533,9 +533,10 @@ def compare_scans(scans: list[ScanSummary], options: ParityOptions,
         x = _axis_um(scan, by_step)
         corrected = _corrected_spectra(scan, darks, alignment)
         table = np.full((len(x), len(windows)), np.nan)
+        free = free_columns([(window["x_start"], window["x_stop"]) for window in windows], corrected.shape[1])
         for column, window in enumerate(windows):
             if window["x_stop"] <= corrected.shape[1]:
-                table[:, column] = light_in_window(corrected, window["x_start"], window["x_stop"]).sum(axis=1)
+                table[:, column] = light_in_window(corrected, window["x_start"], window["x_stop"], free).sum(axis=1)
         curves.append(table)
         usable = np.all(np.isfinite(table), axis=0)
         frequency = dominant_frequency(x, table[:, usable]) if usable.any() else None

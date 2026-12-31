@@ -330,11 +330,12 @@ files.
 | Regions beyond noise | areas of 10 × 6 pixels (INFO) | where the pictures differ |
 | Camera gain | slope of the pixel variance against the light; INFO if there is too little light to tell | gain, scaling, bit shifts |
 | Dark mean and noise | per block, drift-corrected | offset or readout-mode differences |
-| Dark map, pixel by pixel | RMS difference between programs vs within one program; if it is larger, by how many ADU | pixel shuffling, per-pixel corrections |
+| Dark map, pixel by pixel | the difference of the average darks beyond noise, split into single pixels and the smooth rest (rows, columns, patches of 8 × 8 pixels) | pixel shuffling, per-pixel corrections, row offsets |
+| Sensor pattern unchanged (darks) | the sensor's fixed pattern in one program against the other: its strength, how much of the neighbours is mixed into a pixel, whether it moved, the height of the hot pixels | filters, smoothing, interpolation, corrections, a gain, from about 2 % on |
 | Hot pixels | same positions (Jaccard overlap) | geometry or a hot-pixel correction in one program |
 | Bit depth | odd-value fraction and unused codes in the dark histogram | bit shifts, 12- vs 16-bit handling |
 | Light of each harmonic | background beside the harmonic taken off, per harmonic | a change of the light, also without darks |
-| Harmonic yield, position, widths (x, y) | per window, dark and the level beside the harmonic taken off, drift-corrected | scaling, offsets, geometry |
+| Harmonic yield, position, widths (x, y) | per window, dark and background taken off (see "Dark drift"), drift-corrected | scaling, offsets, geometry |
 | Shot-to-shot fluctuation, lag-1 autocorrelation | per harmonic and total | averaging, frame mixing, timing |
 | Harmonic–harmonic correlations | Pearson matrix between programs vs within one program | frame mixing, overlapping exposures |
 | Fluctuation spectrum | averaged periodogram of the total yield (INFO) | timing artifacts at specific frequencies |
@@ -399,9 +400,13 @@ LabVIEW's file names, the scans are compared by step number.
 | `tc_period_um` | ±2 % | oscillation period in µm of motor travel |
 | `tc_depth` | ±0.05 | oscillation amplitude / mean |
 | `tc_shift_um` | ±0.5 µm | shift along the motor axis (about a tenth of a period) |
-| `dark_map_rms_ratio` | ≤ 1.5 | between-program over within-program RMS |
-| `dark_map_drift_adu` | ≤ 0.5 ADU | how much of a larger ratio counts as dark drift |
-| `pearson_matrix_ratio` | ≤ 1.5 | the same for the harmonic correlation matrix |
+| `dark_pixels_adu` | ≤ 0.25 ADU | single pixels of the dark difference, beyond noise (equal darks: up to 0.14, 0.17 at 10 ms) |
+| `dark_smooth_adu` | ≤ 0.25 ADU | its rows, columns and patches (equal darks: up to 0.09) |
+| `dark_pattern_share` | ≤ 0.02 | change of the pattern's strength, or share of the neighbours mixed in (equal darks: up to 0.005, 0.009 at 10 ms) |
+| `dark_pattern_shift_px` | ≤ 0.02 px | movement of the pattern (equal darks: 0.001) |
+| `dark_hot_share` | ≤ 0.10 | change of the hot pixels' typical height (equal darks: up to 0.035) |
+| `dark_hot_changed_share` | ≤ 0.01 | share of the hot or cold pixels that changed by more than 30 % (equal darks: up to 0.002, 0.004 at 10 ms) |
+| `pearson_matrix_ratio` | ≤ 1.5 | difference of the harmonic correlation matrices between the programs over that within one; a difference that chance alone gives with this many images passes |
 | `hot_pixel_jaccard` | ≥ 0.5 | overlap of hot-pixel positions |
 | `lsb_fraction_difference` | ≤ 0.1 | histogram traits |
 
@@ -409,17 +414,29 @@ Example `tolerances.json`: `{"harmonic_yield_adu": 0.03, "dark_mean_adu": ["abs"
 A plain number keeps the kind (abs/rel) and changes the value.
 
 **Dark drift.** The camera's dark changes from one recording to the next, in both
-programs: two darks of the new software (2026-12-30 and 31) differed by 0.2 ADU
-per pixel beyond the noise. The report allows for it:
+programs. In the lab (2026-12-24 to 31, equal settings) that was one level for the
+whole picture (up to 0.36 ADU), an offset per row and a slow change along x
+(together 0.1 ADU), and single pixels (0.14 ADU). One dark per program is enough,
+because each of these is treated on its own
+(`parity_check/software_parity_background.py`):
 
-- The dark map is DIFFERENT only if more than 0.5 ADU is left after the noise is
-  taken off.
-- The level beside each harmonic is taken off in every image, so a new dark level
-  or its flicker does not count as light.
-- What is left of the pixel pattern is measured in the same pictures, where they
-  have no light. A harmonic is DIFFERENT only if it differs by more than the
-  tolerance plus that. A harmonic of about 5000 counts is often too faint to check
-  its position and width; the report then says NOT CHECKED and which one.
+- **Between two darks,** the smooth part and the single pixels have their own
+  limits. A program that changes pixels also changes the sensor's fixed pattern,
+  which drift does not: that check finds 2 %, far less than the drift itself.
+  Columns with light are left out.
+- **Under a harmonic,** every row's own offset comes from all columns without
+  light, and the level and its slope from the 60 nearest ones on each side. If the
+  two darks agree, their average is subtracted from both programs, so the dark's
+  own noise and drift cancel between them.
+- **Position and width** use the pixels with more than 5 % of the harmonic's peak,
+  the same ones for both programs.
+- **What is left** is measured in the same pictures, where they have no light. A
+  harmonic is DIFFERENT only if it differs by more than the tolerance plus that.
+  A harmonic of a few 1000 counts can be too faint to check its position; the
+  report then says NOT CHECKED and which one.
+
+Only a shift of the whole dark level by less than 0.5 ADU cannot be told from
+drift. It does not change the harmonics.
 
 ## Reading the result
 

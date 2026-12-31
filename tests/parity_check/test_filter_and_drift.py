@@ -21,6 +21,7 @@ import pytest
 
 from parity_check import read_camera_settings as reader
 from parity_check import software_parity as parity
+from parity_check import software_parity_background as background
 from parity_check import software_parity_filter as noise_filter
 from parity_check import software_parity_noise as noise
 from parity_check import software_parity_parts as parts
@@ -29,6 +30,7 @@ from tests.parity_check import test_software_parity_tc as scans
 from tests.parity_check.test_area_header_trigger import _check, _compare, _failing, _labview, _new
 from tests.parity_check.test_raw_against_noise import CORNER, HEIGHT, IMAGES, WIDTH, _light, _recording
 
+DARK_MAP, PATTERN = "Dark map, pixel by pixel", "Sensor pattern unchanged (darks)"
 ON_LABVIEW, ON_NEW = "Noise filter off (LabVIEW)", "Noise filter off (New software)"
 ROI = (0, 1016, 400, 1144)  # 128 rows x 400 columns, enough pixels to tell
 
@@ -181,12 +183,18 @@ def _dark_report(new_extra, labview_extra=0.0) -> dict:
                                  {parity.DARK: noise.compare_noise(darks, parity.DARK, CORNER)})
 
 
+def _drifted_pixels(seed: int = 3) -> np.ndarray:
+    """What is left of the lab's drift after level, rows and columns: single pixels, 0.1 ADU (RMS)."""
+    return np.random.default_rng(seed).normal(0, 0.1, (HEIGHT, WIDTH))
+
+
 def test_dark_drift_does_not_fail_the_dark_map():
-    found = _dark_report(_drift(0.45))
-    dark_map = _check(found, "Dark map, pixel by pixel")
-    assert found["dark"]["map_rms"]["ratio"] > 1.5  # far more than the noise of 1000 images: only drift explains it
-    assert dark_map["verdict"] == parity.PASS and "drift" in dark_map["detail"]
-    assert found["dark"]["map_rms"]["beyond_noise_adu"] == pytest.approx(0.45, abs=0.03)
+    found = _dark_report(_drift(0.45) + _drifted_pixels())
+    assert _check(found, DARK_MAP)["verdict"] == parity.PASS and _check(found, PATTERN)["verdict"] == parity.PASS
+    parts = found["dark"]["difference"]
+    assert parts["level"] == pytest.approx(_drift(0.45).mean(), abs=0.01)
+    assert parts["pixels"] == pytest.approx(0.1, abs=0.02)
+    assert parts["smooth"] == pytest.approx(_drift(0.45).std(), abs=0.03)
     assert found["overall"] == parity.PASS, _failing(found)
 
 
@@ -195,36 +203,114 @@ def _sensor() -> np.ndarray:
     return np.random.default_rng(7).normal(0, 1.5, (HEIGHT, WIDTH))
 
 
-@pytest.mark.parametrize("what, labview, new", [
-    ("a level beyond the limit", 0.0, 0.7),
-    ("a noise filter", 0.0, _odd_pixels((HEIGHT, WIDTH))),
-    ("pixels one column off", 0.0, np.roll(_sensor(), 1, axis=1) - _sensor()),
-    ("a correction of every pixel", 0.0, -0.6 * _sensor()),
-    ("rounding to steps of 4", 0.0, np.random.default_rng(5).uniform(-2, 2, (HEIGHT, WIDTH))),
+@pytest.mark.parametrize("what, labview, new, check", [
+    ("a level beyond the limit", 0.0, 0.7, "Metric dark_mean_adu"),
+    ("a noise filter", 0.0, _odd_pixels((HEIGHT, WIDTH)), PATTERN),
+    ("pixels one column off", 0.0, np.roll(_sensor(), 1, axis=1) - _sensor(), DARK_MAP),
+    ("a correction of every pixel", 0.0, -0.6 * _sensor(), DARK_MAP),
+    ("rounding to steps of 4", 0.0, np.random.default_rng(5).uniform(-2, 2, (HEIGHT, WIDTH)), DARK_MAP),
 ])
-def test_real_changes_of_the_pixels_still_fail_the_dark_map(what, labview, new):
+def test_real_changes_of_the_pixels_still_fail_the_dark_map(what, labview, new, check):
     found = _dark_report(new, labview)
-    assert _check(found, "Dark map, pixel by pixel")["verdict"] == parity.DIFFERENT, what
+    assert _check(found, check)["verdict"] == parity.DIFFERENT, what
     assert found["overall"] == parity.DIFFERENT
+
+
+def _hot(seed: int = 4) -> np.ndarray:
+    return np.where(_odd_pixels((HEIGHT, WIDTH), seed) > 0, _odd_pixels((HEIGHT, WIDTH), seed), 0.0)
+
+
+@pytest.mark.parametrize("what, change, check, named", [
+    ("a weaker pattern", lambda s: -0.04 * s, PATTERN, "strength -"),
+    ("pixels mixed with their neighbours", lambda s: 0.04 * ((np.roll(s, 1, 0) + np.roll(s, -1, 0) + np.roll(s, 1, 1)
+                                                              + np.roll(s, -1, 1)) / 4 - s), PATTERN, "neighbours +4."),
+    ("a picture moved by 0.05 px", lambda s: 0.05 * (np.roll(s, 1, 1) - s), PATTERN, "moved in x +0.05"),
+    ("one pixel in 8 off by 1 ADU", lambda s: 1.0 * (np.random.default_rng(6).random(s.shape) < 1 / 8), DARK_MAP, "0.3"),
+    ("rows off by 0.4 ADU", lambda s: 0.4 * np.sign(np.arange(HEIGHT) - 59.5)[:, None] * np.ones_like(s), DARK_MAP, "0.4"),
+])
+def test_small_changes_are_found_with_one_dark_each_in_spite_of_the_drift(what, change, check, named):
+    """All of these are less than the 0.5 ADU by which the dark may drift."""
+    drift = _drift(0.3) + _drifted_pixels()
+    size = change(_sensor())
+    assert np.sqrt(np.mean(np.square(size))) < 0.45
+    found = _dark_report(drift + size)
+    assert _check(found, check)["verdict"] == parity.DIFFERENT and named in _check(found, check)["detail"], what
+    assert found["overall"] == parity.DIFFERENT
+
+
+def test_hot_pixels_are_judged_on_their_own():
+    """Their height follows the sensor's temperature, so a few % are normal and do not count as changed pixels."""
+    for change, verdict in ((0.03, parity.PASS), (-0.15, parity.DIFFERENT)):
+        found = _dark_report((1 + change) * _hot(), _hot())
+        assert _check(found, PATTERN)["verdict"] == verdict and "hot pixels" in _check(found, PATTERN)["detail"]
+        assert _check(found, DARK_MAP)["verdict"] == parity.PASS
+
+
+def test_a_program_that_alters_only_some_hot_pixels_is_found():
+    """The typical hot pixel is unchanged then, so they are also counted."""
+    hot, rng = _hot(), np.random.default_rng(9)
+    corrected = np.where((hot > 0) & (rng.random(hot.shape) < 0.3), 0.0, hot)
+    clipped = np.where((hot > 45) & (rng.random(hot.shape) < 0.5), 30.0, hot)
+    broken = hot.copy()
+    broken.ravel()[rng.choice(hot.size, 40, replace=False)] += 500
+    for changed in (corrected, clipped, broken):
+        found = _dark_report(changed, hot)
+        assert abs(found["dark"]["difference"]["changes"]["hot"][0]) < 0.05
+        assert _check(found, PATTERN)["verdict"] == parity.DIFFERENT and found["overall"] == parity.DIFFERENT
+    few = _dark_report(np.where(np.arange(hot.size).reshape(hot.shape) == np.flatnonzero(hot)[5], 0.0, hot), hot)
+    assert _check(few, PATTERN)["verdict"] == parity.PASS  # one or two change by themselves
+
+
+def _pattern_check(**changes) -> dict:
+    parts = {f"{part}{bound}": 0.05 for part in ("pixels", "smooth") for bound in ("", "_at_least", "_at_most")}
+    known = {"strength": (0.0, 0.001), "neighbours": (0.0, 0.001), "shift_x": (0.0, 0.001), "shift_y": (0.0, 0.001)}
+    known = {name: value for name, value in {**known, "hot": (0.0, 0.001), **changes}.items() if value is not None}
+    found = {**parts, "level": 0.0, "hot_pixels": 500, "hot_changed": 0, "changes": known}
+    return parity.dark_checks(found, parity.ParityOptions())[1]
+
+
+def test_a_pattern_that_cannot_be_measured_never_passes():
+    assert _pattern_check()["verdict"] == parity.PASS
+    assert _pattern_check(strength=(0.05, 0.02))["verdict"] == parity.INCONCLUSIVE  # far over the limit, but uncertain
+    assert _pattern_check(strength=(0.07, 0.02))["verdict"] == parity.DIFFERENT
+    vague = _pattern_check(neighbours=(0.005, 0.015))
+    assert vague["verdict"] == parity.NOT_CHECKED and "mixed with neighbours" in vague["detail"]
+    assert _pattern_check(strength=None, neighbours=None, shift_x=None, shift_y=None)["verdict"] == parity.NOT_CHECKED
+    assert _pattern_check(strength=None, hot=(0.4, 0.01))["verdict"] == parity.DIFFERENT
+
+
+def test_noise_alone_does_not_look_like_a_changed_pattern():
+    """Few images in one program, many in the other: the noise must not pass for a stronger pattern."""
+    rng, sensor = np.random.default_rng(8), _sensor()
+    few, many = ([[sensor + rng.normal(0, size, sensor.shape) for _ in range(4)]] for size in (1.0, 0.1))
+    found = background.compare_darks(few, many)
+    assert abs(found["changes"]["strength"][0]) < 0.01 and found["pixels"] < 0.1
+    flat = [[rng.normal(0, 0.2, sensor.shape) for _ in range(4)] for _ in range(2)]  # a sensor without any pattern
+    checks = parity.dark_checks(background.compare_darks(flat[:1], flat[1:]), parity.ParityOptions())
+    assert [check["verdict"] for check in checks] == [parity.PASS, parity.NOT_CHECKED]
+    assert background.compare_darks([few[0][:1]], many) is None  # one image: its noise is not known
+    assert {check["verdict"] for check in parity.dark_checks(None, parity.ParityOptions())} == {parity.INCONCLUSIVE}
 
 
 # --- dark drift: the harmonics ----------------------------------------------------------------
 
-def _patches(size: float, seed: int = 21) -> np.ndarray:
-    """What the camera's pixels changed by since the dark was recorded: patches of 8 x 8 pixels (ADU, RMS).
+def _since_the_dark(size: float, seed: int = 21) -> np.ndarray:
+    """What the camera changed by since the dark was recorded (ADU), as between the lab's darks of 2026-12-30 and 31.
 
-    0.1 does to a harmonic what is left between the two darks of 2026-12-30 and 31: 2 % of 5000 counts, 0.6 px in y.
+    ``size``: RMS of the single pixels, 0.1 in the lab. Rows, columns and patches of 8 x 8 pixels have offsets of their own.
     """
-    patches = np.random.default_rng(seed).normal(0, size, (HEIGHT // 8, WIDTH // 8 + 1))
-    return np.kron(patches, np.ones((8, 8)))[:, :WIDTH]
+    rng = np.random.default_rng(seed)
+    patches = np.kron(rng.normal(0, 0.25, (HEIGHT // 8, WIDTH // 8 + 1)), np.ones((8, 8)))[:, :WIDTH]
+    return size * (rng.normal(0, 1, (HEIGHT, WIDTH)) + rng.normal(0, 0.7, (HEIGHT, 1)) + rng.normal(0, 0.25, (1, WIDTH))
+                   + patches)
 
 
-def _hhg_report(new_light=None, *, drift: float = 0.0, flicker: float = 0.0, patches: float = 0.0,
+def _hhg_report(new_light=None, *, drift: float = 0.0, flicker: float = 0.0, pixels: float = 0.0,
                 strength: float = 1.0) -> dict:
-    """LabVIEW, new, LabVIEW again, and a dark from each. ``drift`` and ``patches``: since the new software's dark
+    """LabVIEW, new, LabVIEW again, and a dark from each. ``drift`` and ``pixels``: since the new software's dark
     (ADU, RMS); ``flicker``: the level of its whole pictures changes from image to image (ADU)."""
     plan = [(parity.LABVIEW, parity.DARK, 0.0, 0.0), (parity.LABVIEW, parity.HHG, _light(), 0.0),
-            (parity.NEW, parity.HHG, _light() if new_light is None else new_light, _drift(1.0) * drift + _patches(patches)),
+            (parity.NEW, parity.HHG, _light() if new_light is None else new_light, _drift(1.0) * drift + _since_the_dark(pixels)),
             (parity.LABVIEW, parity.HHG, _light(), -_drift(1.0) * drift / 3), (parity.NEW, parity.DARK, 0.0, 0.0)]
     made = []
     for order, (software, kind, light, change) in enumerate(plan, start=1):
@@ -237,11 +323,41 @@ def _hhg_report(new_light=None, *, drift: float = 0.0, flicker: float = 0.0, pat
 
 
 def _compared(made: list[parity.BlockSummary]) -> dict:
-    """The HHG checks. 1000 images fix the correlation of consecutive ones only roughly, so it gets a loose limit."""
+    """The HHG checks. The error of the fluctuation comes from quarters of 1000 images, and that of the correlation of
+    consecutive images too: whether these are sure enough to pass is luck. So they get loose limits here, and
+    ``test_equal_programs_never_differ_at_the_usual_limits`` has the usual ones."""
     loose = dict(parity.DEFAULT_TOLERANCES, harmonic_lag1_autocorrelation=("abs", 1.0),
-                 total_lag1_autocorrelation=("abs", 1.0))
+                 total_lag1_autocorrelation=("abs", 1.0), harmonic_rel_fluctuation=("rel", 0.25))
     return parity.compare_blocks(made, parity.ParityOptions(focus=parity.HHG, tolerances=loose), None,
                                  {parity.HHG: noise.compare_noise(made, parity.HHG, CORNER)})
+
+
+def test_equal_programs_never_differ_at_the_usual_limits():
+    made = [replace(_recording(software, order, _light() if kind == parity.HHG else 0.0,
+                               _since_the_dark(0.1) if order == 3 else 0.0, kind=kind),
+                    rows=(0, HEIGHT)) for order, (software, kind) in enumerate([
+                        (parity.LABVIEW, parity.DARK), (parity.LABVIEW, parity.HHG), (parity.NEW, parity.HHG),
+                        (parity.LABVIEW, parity.HHG), (parity.NEW, parity.DARK)], start=1)]
+    found = parity.compare_blocks(made, parity.ParityOptions(focus=parity.HHG), None,
+                                  {parity.HHG: noise.compare_noise(made, parity.HHG, CORNER)})
+    assert parity.DIFFERENT not in set().union(*_harmonics(found).values()), _failing(found)
+    assert found["overall"] != parity.DIFFERENT
+
+
+@pytest.mark.parametrize("new_shares, verdict", [((0.3, 0.3), parity.PASS), ((0.95, 0.95), parity.PASS),
+                                                 ((0.3, 0.8), parity.DIFFERENT), ((0.95, 0.85), parity.DIFFERENT)])
+def test_correlations_between_harmonics(new_shares, verdict):
+    """``new_shares``: correlation of the harmonics' brightness from image to image in LabVIEW and in the new software."""
+    made, peaks = [], (200, 450, 700)
+    for order, software in enumerate((parity.LABVIEW, parity.NEW, parity.LABVIEW), start=1):
+        found = replace(_recording(software, order, 8 * _light()), rows=(0, HEIGHT))
+        rng, share = np.random.default_rng(100 + order), new_shares[software == parity.NEW]
+        common, own = rng.normal(0, 1, (IMAGES, 1)), rng.normal(0, 1, (IMAGES, 3))
+        factor = 0.1 * (np.sqrt(share) * common + np.sqrt(1 - share) * own)
+        near = np.argmin(np.abs(np.arange(WIDTH)[:, None] - np.array(peaks)), axis=1)
+        made.append(replace(found, spectra=found.spectra + factor[:, near] * (8 * _light()).sum(axis=0)))
+    found = _check(_compared(made), "Harmonic-harmonic correlations")
+    assert found["verdict"] == verdict, found["detail"]
 
 
 def _harmonics(results: dict) -> dict[str, set[str]]:
@@ -272,8 +388,9 @@ def test_real_changes_of_the_harmonics_are_still_found_in_spite_of_the_drift(met
 
 
 def test_a_harmonic_too_faint_for_the_limits_is_not_called_different(monkeypatch):
-    """What the camera's pixels change by after the dark moves a harmonic of 5000 counts by more than the limits."""
-    faint = {"strength": 0.25, "patches": 0.1}
+    """What the camera's pixels change by after the dark moves a harmonic of 2000 counts by more than the limits."""
+    assert parity.DIFFERENT not in set().union(*_harmonics(_hhg_report(strength=0.25, pixels=0.1)).values())
+    faint = {"strength": 0.1, "pixels": 0.15}
     found = _hhg_report(**faint)
     verdicts = _harmonics(found)
     assert parity.DIFFERENT not in set().union(*verdicts.values()), verdicts
@@ -281,25 +398,45 @@ def test_a_harmonic_too_faint_for_the_limits_is_not_called_different(monkeypatch
     assert "too faint" in _check(found, "Metric harmonic_centroid_y_px")["detail"]
     assert found["overall"] != parity.DIFFERENT, _failing(found)
     for metric, light in (("harmonic_yield_adu", _light(scale=0.7)), ("harmonic_centroid_x_px", _light(shift=4.0))):
-        assert parity.DIFFERENT in _harmonics(_hhg_report(light, **faint))[metric]  # what is really there is found
-    bright = _harmonics(_hhg_report(strength=4.0, patches=0.1))
+        assert parity.DIFFERENT in _harmonics(_hhg_report(light, strength=0.25, pixels=0.15))[metric]  # real ones are found
+    bright = _harmonics(_hhg_report(strength=4.0, pixels=0.1))
     assert all(verdict == {parity.PASS} for verdict in bright.values()), bright
-    monkeypatch.setattr(parity, "leftover_of_the_dark", lambda old, new, windows: [{} for _ in windows])
+    monkeypatch.setattr(parity, "leftover_of_the_dark", lambda old, new, windows, where: [{} for _ in windows])
     assert parity.DIFFERENT in set().union(*_harmonics(_hhg_report(**faint)).values())  # the false alarm it prevents
+
+
+def _light_of(image: np.ndarray, first: int, end: int, windows: list[tuple[int, int]]) -> np.ndarray:
+    free = background.free_columns(windows, image.shape[1])
+    return background.light_in_picture(background.without_row_offsets(image, free), first, end, free)
 
 
 def test_what_the_camera_alone_can_change_is_measured_beside_the_light():
     light, windows = _light(0.25), [(170, 230), (420, 480), (670, 730)]
-    same = parity.leftover_of_the_dark(light, light, windows)
+    where = parity.places_with_light(light, light, windows)
+    same = parity.leftover_of_the_dark(light, light, windows, where)
     assert len(same) == 3 and all(set(one.values()) == {0.0} for one in same)
     inside = []
     for seed in range(40):
-        changed = light + _patches(0.1, seed)
-        for (first, end), limits in zip(windows, parity.leftover_of_the_dark(light, changed, windows)):
-            before, after = (parity.shape_of_light(parity.light_in_window(image, first, end)) for image in (light, changed))
+        changed = light + _since_the_dark(0.1, seed)
+        for (first, end), lit, limits in zip(windows, where, parity.leftover_of_the_dark(light, changed, windows, where)):
+            before, after = (background.shape_of_light(_light_of(image, first, end, windows), where=lit)
+                             for image in (light, changed))
             inside += [abs(after[key] - before[key]) <= limit for key, limit in limits.items()]
     assert len(inside) == 40 * 3 * 5 and np.mean(inside) == pytest.approx(0.95, abs=0.04)  # a 95 % interval
-    assert parity.leftover_of_the_dark(light, light, [(0, 850)]) == [{}]  # light everywhere: no place to measure
+    assert parity.leftover_of_the_dark(light, light, [(0, 850)], [None]) == [{}]  # light everywhere: no place to measure
+
+
+def test_a_harmonic_that_was_not_found_does_not_count_as_the_camera():
+    """As wide as LabVIEW's pictures. The harmonic at X 1500 is in no window, and it became weaker."""
+    rng, columns = np.random.default_rng(3), np.arange(2500)
+    noise_only = rng.normal(0, 0.1, (HEIGHT, 2500))
+    rows = np.exp(-((np.arange(HEIGHT) - 60) ** 2) / (2 * 35.0 ** 2))[:, None]
+    peak = lambda place, height: height * rows * np.exp(-((columns - place) ** 2) / (2 * 14.0 ** 2))
+    old, windows = peak(500, 2.0) + peak(1500, 0.5), [(450, 550)]
+    limits = [parity.leftover_of_the_dark(old, old + noise_only - weaker, windows,
+                                          parity.places_with_light(old, old, windows))[0]["harmonic_yield_adu"]
+              for weaker in (0.0, peak(1500, 0.25))]
+    assert peak(1500, 0.25).sum() > 5 * limits[0] and limits[1] < 1.6 * limits[0]
 
 
 @pytest.mark.parametrize("delta, leftover, verdict", [
@@ -335,27 +472,70 @@ def test_yields_hold_the_light_only_even_without_darks():
     rows = [row for row in found["metrics"] if row["metric"] == "harmonic_yield_adu"]
     assert len(rows) == 3 and all(row["verdict"] == parity.PASS for row in rows)
     for row, height in zip(rows, (8.0, 5.0, 10.0)):
-        # 91 % of the light is in the picture, and its faint sides (about a tenth) go with the level beside it. The
-        # dark level alone would be 295 ADU x 120 rows x 100 columns = 3,500,000.
-        assert row["labview_mean"] == pytest.approx(0.8 * height * 14 * 35 * 2 * np.pi, rel=0.08)
+        # 91 % of the light is in the picture. The dark level alone would be 295 ADU x 120 rows x 100 columns = 3,500,000.
+        assert row["labview_mean"] == pytest.approx(0.91 * height * 14 * 35 * 2 * np.pi, rel=0.04)
 
 
-def test_light_in_a_window_is_what_stands_above_a_straight_line_between_its_sides():
-    x = np.arange(60.0)
-    peak = 100 * np.exp(-((x - 30) ** 2) / (2 * 3.0 ** 2))
+def test_light_in_a_window_is_what_stands_above_a_straight_line_between_the_columns_beside_it():
+    x = np.arange(100.0)
+    peak = 100 * np.exp(-((x - 50) ** 2) / (2 * 3.0 ** 2))
     slopes = np.array([[0.0, 0.0], [50.0, 0.4], [-7.0, -0.1]])  # level and slope of three images
     images = peak + slopes[:, :1] + slopes[:, 1:] * x
-    np.testing.assert_allclose(parity.light_in_window(images, 10, 50).sum(axis=1), peak.sum(), rtol=1e-4)
-    np.testing.assert_allclose(parity.light_in_window(images[:2, 25:] - slopes[:2, 1:] * x[25:], 0, 30).sum(axis=1),
-                               peak[25:55].sum(), rtol=1e-4)  # at the edge of the picture: a level, from the other side
-    for first, end in ((28, 33), (0, 60)):  # no room for sides: the counts as they are, never a silent zero
-        np.testing.assert_array_equal(parity.light_in_window(images, first, end), images[:, first:end])
+    light = lambda values, first, end, free: background.light_in_window(values, first, end, free)
+    free = background.free_columns([(35, 65)], 100)
+    np.testing.assert_allclose(light(images, 35, 65, free).sum(axis=1), peak.sum(), rtol=1e-4)
+    level = images[:2, 45:] - slopes[:2, 1:] * x[45:]  # at the edge of the picture: a level, from the other side
+    np.testing.assert_allclose(light(level, 0, 20, background.free_columns([(0, 20)], 55)).sum(axis=1), peak[45:65].sum(),
+                               rtol=1e-4)
+    crowded = np.zeros(100, dtype=bool)  # harmonics on both sides: the window's own outer columns
+    np.testing.assert_allclose(light(images, 30, 70, crowded).sum(axis=1), peak.sum(), rtol=1e-4)
+    for first, end in ((48, 53), (0, 100)):  # no room for sides: the counts as they are, never a silent zero
+        np.testing.assert_array_equal(light(images, first, end, crowded), images[:, first:end])
+
+
+def test_rows_that_drift_do_not_move_a_harmonic():
+    """Every row of the camera has its own offset. In y it would pull the centre of a faint harmonic."""
+    windows, light = [(150, 250), (400, 500), (650, 750)], _light(0.25)
+    rows = np.linspace(-0.3, 0.3, HEIGHT)[:, None] + np.random.default_rng(2).normal(0, 0.1, (HEIGHT, 1))
+    for first, end in windows:
+        before, after = (background.shape_of_light(_light_of(image, first, end, windows)) for image in (light, light + rows))
+        assert after == pytest.approx(before, rel=1e-9)
+
+
+def test_centre_and_width_use_the_pixels_that_hold_light():
+    light = _light(1.0)[:, 380:520]
+    lit = background.where_light(light + np.random.default_rng(5).normal(0, 0.1, light.shape))
+    assert 0.3 < lit.mean() < 0.8 and light[lit].sum() > 0.93 * light.sum()
+    exact, spread = background.shape_of_light(light), []
+    for seed in range(20):
+        noisy = light + np.random.default_rng(seed).normal(0, 0.3, light.shape)
+        for where in (None, lit):
+            found = background.shape_of_light(noisy, where=where)
+            spread.append(found["harmonic_centroid_x_px"] - exact["harmonic_centroid_x_px"])
+    everywhere, only_lit = np.std(spread[::2]), np.std(spread[1::2])
+    assert only_lit < 0.8 * everywhere and abs(np.mean(spread[1::2])) < 0.1
+    assert background.where_light(np.zeros((20, 40))) is None
+    for size in ((1, 1), (2, 4), (120, 4), (5, 300)):  # any size of picture and harmonic
+        assert background.where_light(np.ones(size)).shape == size
+
+
+def test_equal_darks_are_averaged_and_different_ones_are_not():
+    """With the same dark in both programs, its own noise and drift cancel between them."""
+    equal = _hhg_report(pixels=0.1)
+    assert equal["hhg"]["dark_shared"] and "average is subtracted" in _check(equal, "Darks fit the HHG recordings")["detail"]
+    made = [replace(_recording(software, order, light, extra, kind=kind), rows=(0, HEIGHT))
+            for order, (software, kind, light, extra) in enumerate([
+                (parity.LABVIEW, parity.DARK, 0.0, -0.3 * _sensor()), (parity.LABVIEW, parity.HHG, _light(), -0.3 * _sensor()),
+                (parity.NEW, parity.HHG, _light(), 0.0), (parity.NEW, parity.DARK, 0.0, 0.0)], start=1)]
+    own = _compared(made)
+    assert "dark_shared" not in own["hhg"] and own["hhg"]["dark_subtracted"]
+    assert _harmonics(own)["harmonic_yield_adu"] == {parity.PASS}  # each program's own pattern goes with its own dark
 
 
 def test_equal_harmonics_are_drawn_equally_high_although_the_dark_drifted():
     windows, light = [(150, 250), (400, 500), (650, 750)], _light().sum(axis=0)
     drawn = parity.spectrum_as_drawn(light, windows)
-    drifted = parity.spectrum_as_drawn(light + (_drift(0.36) + _patches(0.1)).sum(axis=0), windows)
+    drifted = parity.spectrum_as_drawn(light + (_drift(0.36) + _since_the_dark(0.1)).sum(axis=0), windows)
     peaks = [200, 450, 700]
     assert drifted[peaks] == pytest.approx(drawn[peaks], rel=0.05) and drawn[peaks].max() > 0.01
     for shifted in ([(-50, 40), (900, 990)], []):  # windows outside the picture, or none at all

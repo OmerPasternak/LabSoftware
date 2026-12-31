@@ -40,7 +40,11 @@ import numpy as np
 from hhg_control.safe_io import filesystem_path
 from .software_parity import (
     DARK, DIFFERENT, HHG, INFO, LABVIEW, NEW, PASS, SOFTWARE_COLORS, SOFTWARE_NAMES, BlockSummary, ParityOptions,
-    _fmt, _limit_verdict, _part_error, _pearson, line_beneath, t_quantile_975,
+    _fmt, _limit_verdict, _part_error, _pearson, t_quantile_975,
+)
+from .software_parity_background import (
+    free_columns, gaussian as _gaussian, level_beneath, light_in_picture, running_median as _running_median,
+    without_row_offsets,
 )
 from .software_parity_area import SENSOR_SIZE
 
@@ -96,23 +100,6 @@ def _program(group: list[BlockSummary]) -> Program | None:
 # Where the light is
 # --------------------------------------------------------------------------
 
-def _gaussian(values: np.ndarray, width: float, axis: int) -> np.ndarray:
-    """Gaussian smoothing of a copy along one axis, mirrored at the ends."""
-    reach = min(int(3 * width), values.shape[axis] - 1)
-    kernel = np.exp(-0.5 * (np.arange(-reach, reach + 1) / width) ** 2)
-    padding = [(0, 0)] * values.ndim
-    padding[axis] = (reach, reach)
-    padded = np.pad(values, padding, mode="reflect")
-    return np.apply_along_axis(lambda line: np.convolve(line, kernel / kernel.sum(), "valid"), axis, padded)
-
-
-def _running_median(values: np.ndarray, size: int) -> np.ndarray:
-    """Median over ``size`` neighbouring columns: removes hot pixels, keeps the harmonics."""
-    reach = size // 2
-    padded = np.pad(values, [(0, 0)] * (values.ndim - 1) + [(reach, reach)], mode="edge")
-    return np.median(np.lib.stride_tricks.sliding_window_view(padded, size, axis=-1), axis=-1)
-
-
 def _level_beside(profile: np.ndarray, widest: int) -> np.ndarray:
     """The level under a profile: follows slow changes, passes below anything narrower than ``widest`` columns."""
     reach = max(1, min(widest, len(profile) // 2) // 2)
@@ -162,14 +149,29 @@ def find_light(average: np.ndarray) -> list[tuple[int, int, int]]:
     return sorted(found)
 
 
-def _light_only(image: np.ndarray, windows: list[tuple[int, int, int]]) -> np.ndarray:
-    """A copy with only the light: in every window a straight line between its two sides is taken off, row by row."""
+def _light_only(image: np.ndarray, windows: list[tuple[int, int, int]], picture: bool = True) -> np.ndarray:
+    """A copy with only the light: in every window the background from the columns beside it is taken off, 0 elsewhere.
+
+    ``image`` is an average picture [row, x], or with ``picture=False`` spectra
+    [group of images, x], where every line has its own level and slope.
+    """
     light = np.zeros_like(image, dtype=float)
+    free = free_columns([(first, end) for first, end, _ in windows], image.shape[1])
+    flat = without_row_offsets(image, free) if picture else image
     for first, end, _ in windows:
-        level = line_beneath(image, first, end)
-        if level is not None:
-            light[:, first:end] = image[:, first:end] - level
+        if picture:
+            found = light_in_picture(flat, first, end, free)
+        else:
+            level = level_beneath(flat, first, end, free)
+            found = None if level is None else flat[:, first:end] - level
+        if found is not None:
+            light[:, first:end] = found
     return light
+
+
+def harmonics_in(average: np.ndarray) -> list[tuple[int, int, int]]:
+    """The windows (first, end, peak) of the harmonics in an average picture, with a margin for their faint sides."""
+    return _widened(find_light(average), average.shape[1])
 
 
 def _widened(windows: list[tuple[int, int, int]], width: int) -> list[tuple[int, int, int]]:
@@ -345,7 +347,7 @@ def light_along(summary: BlockSummary, windows: list[tuple[int, int, int]], refe
         return {}
     index = np.arange(count) * groups // count
     spectra = np.stack([summary.spectra[index == g].mean(axis=0, dtype=float) for g in range(groups)])
-    light = _light_only(spectra, windows)
+    light = _light_only(spectra, windows, picture=False)
     first, end, _ = max(windows, key=lambda w: reference[w[0]:w[1]].sum())
     model = np.stack([reference[first:end], -np.gradient(reference)[first:end], np.ones(end - first),
                       np.linspace(-1, 1, end - first)], axis=1)
@@ -430,7 +432,7 @@ def compare_noise(summaries: list[BlockSummary], kind: str,
     noise = np.sqrt(old.variance_of_mean + new.variance_of_mean)
     usable = noise > 0
     usable[0, :14] = False  # the camera timestamp, if this is the first row of a picture
-    windows = _widened(find_light((old.mean + new.mean) / 2), width)
+    windows = harmonics_in((old.mean + new.mean) / 2)
     if kind == DARK and not any(_brings_noise(program, windows, usable) for program in groups.values()):
         windows = []
     lit = _columns(windows, width)
