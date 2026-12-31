@@ -51,6 +51,8 @@ from hhg_control.camera.drivers.pco_timestamp import TIMESTAMP_PIXELS, decode_bc
 from hhg_control.camera.analysis.hdf5_io import get_scan_metadata, iter_scan_step_frames
 from hhg_control.camera.analysis.spectral import load_harmonic_regions
 
+from .single_file import add_single_file
+
 LABVIEW = "labview"
 NEW = "new"
 SOFTWARE_NAMES = {LABVIEW: "LabVIEW", NEW: "New software"}
@@ -2312,12 +2314,15 @@ def run_parity_comparison(manifest_path: str | Path, output_dir: str | Path | No
     """Read every block in the manifest, compare the programs and write the report.
 
     The report folder defaults to ``parity_report_<UTC time>`` next to the
-    manifest; see :func:`run_parity_blocks` for what it holds.
+    manifest; see :func:`run_parity_blocks` for what it holds. It also gets one
+    zip with everything (:mod:`parity_check.single_file`).
     """
     manifest = Path(manifest_path)
     blocks = read_manifest(manifest)
     output = Path(output_dir) if output_dir is not None else default_report_folder(manifest.parent)
-    return run_parity_blocks(blocks, output, options, source=[f"Manifest: `{manifest}`"], log=log)
+    results = run_parity_blocks(blocks, output, options, source=[f"Manifest: `{manifest}`"], log=log)
+    add_single_file(output, log=log)
+    return results
 
 
 def run_parity_blocks(blocks: list[Block], output_dir: str | Path, options: ParityOptions | None = None, *,

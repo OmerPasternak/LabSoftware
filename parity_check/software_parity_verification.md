@@ -208,7 +208,12 @@ data:
   `/scan_01_labview/counts_by_column`, the raw scan map, and `motor_position_mm`);
 - `figures/`: the graphs as PNG;
 - `results.json`: every number (MATLAB: `jsondecode(fileread('results.json'))`);
-- `harmonic_windows.json`: the windows used (HHG).
+- `harmonic_windows.json`: the windows used (HHG);
+- `ALL_IN_ONE_<report folder>.zip`: exact copies of all of the above in one file,
+  to pass on. It also holds the reports made earlier in the same window (so the
+  newest one is enough), the first `.verification.json` of each new-software
+  recording and the last `read_camera_settings.bat` reading. Its `START_HERE.md`
+  says what is inside. The recorded images are not in it.
 
 Notes about the recordings (no dark from one program, HHG not interleaved)
 appear at the top of the report. The exit code is 0 for PASS, 2 for DIFFERENT

@@ -326,7 +326,8 @@ def test_double_click_run_asks_for_the_lights_and_writes_the_report(tmp_path, ca
     code, asked = _main(camera, tmp_path, "", "off")
     assert code == 0 and "lights ON" in asked[0] and "lights OFF" in asked[1] and len(asked) == 2
     (folder,) = tmp_path.iterdir()
-    assert {path.name for path in folder.iterdir()} == {"report.txt", "row_levels.png", "row_levels.h5", "subtraction.png"}
+    assert {path.name for path in folder.iterdir()} == {"report.txt", "row_levels.png", "row_levels.h5", "subtraction.png",
+                                                        f"ALL_IN_ONE_{folder.name}.zip"}
     with h5py.File(folder / "row_levels.h5") as h5:
         assert len(h5["lights_on"]) == len(h5["lights_off"]) == len(timing.SETTINGS)
         assert h5["lights_off/01/row_levels_adu"].shape == (12, 2160) and h5["lights_off/02/row_levels_adu"].shape[0] == 24

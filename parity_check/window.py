@@ -63,9 +63,10 @@ class CompareTask(QThread):
     unsure = pyqtSignal(object)  # LabviewStartNeeded: only the user knows which pixels LabVIEW saved
 
     def __init__(self, part: str, recordings: list[Recording], darks: list[Recording],
-                 options: ParityOptions) -> None:
+                 options: ParityOptions, earlier_reports: tuple[Path, ...] = ()) -> None:
         super().__init__()
         self.part, self.recordings, self.darks, self.options = part, recordings, darks, options
+        self.earlier_reports = earlier_reports
 
     def _log(self, text: str) -> None:
         if self.isInterruptionRequested():
@@ -74,7 +75,8 @@ class CompareTask(QThread):
 
     def run(self) -> None:
         try:
-            results = run_part(self.part, self.recordings, self.darks, options=self.options, log=self._log)
+            results = run_part(self.part, self.recordings, self.darks, options=self.options, log=self._log,
+                               earlier_reports=self.earlier_reports)
         except Stopped:
             self.failed.emit("Stopped.")
         except LabviewStartNeeded as question:
@@ -276,6 +278,7 @@ class ParityWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("LabVIEW vs new software")
         self.task: CompareTask | None = None
+        self.reports: list[Path] = []  # folders of this window's reports, for the single file with everything
         self.question: LabviewStartNeeded | None = None
         self.closing = False
         central = QWidget()
@@ -370,7 +373,7 @@ class ParityWindow(QMainWindow):
         box.set_verdict("working…")
         self.question = None
         self.task = CompareTask(part, box.recordings(), darks, replace(self.options(), labview_starts=starts,
-                                                                      ask_labview_start=True))
+                                                                      ask_labview_start=True), tuple(self.reports))
         self.task.progress.connect(self.log)
         self.task.done.connect(lambda results, b=box: self.finished(b, results))
         self.task.failed.connect(lambda text, b=box: self.stopped(b, text))
@@ -387,6 +390,7 @@ class ParityWindow(QMainWindow):
 
     def finished(self, box: PartBox, results: dict) -> None:
         box.report = Path(results["report_html"])
+        self.reports.append(Path(results["output_dir"]))
         box.btn_report.setEnabled(True)
         text = results["overall"] + (f" ({results['scope']})" if results["scope"] else "")
         color = OTHER_VERDICT_COLOR if results["scope"] and results["overall"] == PASS \

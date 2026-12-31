@@ -51,6 +51,7 @@ from .software_parity import (
     labview_recordings,
     run_parity_blocks,
 )
+from .single_file import add_single_file
 
 PART_DARK, PART_HHG, PART_TC_DARK, PART_TC_SCAN, PART_TRIGGER = "dark", "hhg", "tc-dark", "tc-scan", "trigger"
 DEFAULT_TRIGGER_HZ = 1000.0  # the laser's repetition rate
@@ -242,12 +243,14 @@ def report_home(data_folders: Sequence[Path]) -> Path:
 
 def run_part(part: str, recordings: Sequence[Recording], darks: Sequence[Recording] = (),
              output_dir: str | Path | None = None, options: ParityOptions | None = None,
-             log=print) -> dict[str, Any]:
+             log=print, earlier_reports: Sequence[Path] = ()) -> dict[str, Any]:
     """Compare the recordings of one part and write its report; return the results.
 
     ``darks`` are the recordings of the matching dark part, for ``hhg`` and
     ``tc-scan``. They are subtracted only if both programs have one. The
-    results hold ``overall``, ``output_dir`` and ``report_html``.
+    results hold ``overall``, ``output_dir`` and ``report_html``. The report
+    folder also gets one zip with everything, including ``earlier_reports``
+    (report folders); see :mod:`parity_check.single_file`.
     """
     if part not in PART_TITLES:
         raise ValueError(f"Unknown part {part!r}; choose one of {', '.join(PART_TITLES)}.")
@@ -271,6 +274,9 @@ def run_part(part: str, recordings: Sequence[Recording], darks: Sequence[Recordi
     if part == PART_TC_SCAN:
         from .software_parity_tc import run_tc_scan
 
-        return run_tc_scan(blocks, output, options, notes=notes, log=log)
-    return run_parity_blocks(blocks, output, replace(options, focus=kind),
-                             notes=notes, title=PART_TITLES[part], log=log)
+        results = run_tc_scan(blocks, output, options, notes=notes, log=log)
+    else:
+        results = run_parity_blocks(blocks, output, replace(options, focus=kind),
+                                    notes=notes, title=PART_TITLES[part], log=log)
+    add_single_file(output, earlier_reports, log)
+    return results

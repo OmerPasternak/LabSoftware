@@ -37,7 +37,10 @@ from typing import Any, Callable, Iterator
 import numpy as np
 
 FOLDER = Path(__file__).resolve().parent
-sys.path[:0] = [str(FOLDER.parent / "src")]  # this checkout's hhg_control
+sys.path[:0] = [str(FOLDER.parent / "src"), str(FOLDER.parent)]  # this checkout's hhg_control and parity_check
+
+from parity_check.single_file import add_single_file  # noqa: E402  (here, so that a problem shows before the recording)
+
 IMAGES = 200  # full sensor: about 2.2 GB in memory
 SENSOR_ROWS = 2160
 HARMONIC_ROWS = (1016, 1144)  # as typed in the camera window
@@ -738,7 +741,9 @@ def main(ask: Callable[[str], str] = input, connect: Callable[[], Any] = open_ca
         table = subtract(lit, dark)
         text = "\n".join([*report_lines(lit, dark, table), *(f"[ERROR] {problem}" for problem in problems)])
         print("\n" + text)
-        print(f"\nSaved in {save(lit, dark, table, text, folder)}")
+        saved = save(lit, dark, table, text, folder)
+        print(f"\nSaved in {saved}")
+        add_single_file(saved, settings_folder=folder)
     for problem in problems:
         print(f"[ERROR] {problem}", file=sys.stderr)
     return 1 if problems else 0

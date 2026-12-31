@@ -26,6 +26,9 @@ New software: press "Take Measurement" for every box. The motor moves at once.
   boxes 1, 2, 5: Steps = 1, Start = the position shown under "TC Motor" (it opens there)
   boxes 3 and 4: Start, Step and Steps of the TC scan
 
+To send the results: one file, ALL_IN_ONE_....zip, in the report folder (the last line in the window
+shows where). It also holds the reports made before it in the same window, so send only the newest.
+
 LabVIEW's trigger delay and exposure are not in its files. To see them:
   record with LabVIEW, close it, leave the camera on, double-click read_camera_settings.bat, type 1.
   The same after the new software, type 2. Both are then shown next to each other.
